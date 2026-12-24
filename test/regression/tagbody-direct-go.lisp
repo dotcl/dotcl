@@ -23,8 +23,10 @@
     (tagbody
      top
        (incf k)
-       ;; A closure that is called through a variable: it can GO, so the switch stays.
-       (when (< k n) (let ((f (lambda () (go top)))) (funcall f))))
+       ;; A closure that is called through a variable: it can GO, so the switch stays. The variable is also
+       ;; passed on as a value (IDENTITY), which keeps it a real closure: a LET variable that is only
+       ;; FUNCALLed is a local function, and its GO is a direct jump.
+       (when (< k n) (let ((f (lambda () (go top)))) (identity f) (funcall f))))
     k))
 
 (defun %tdg-arg (n)

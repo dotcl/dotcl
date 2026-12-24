@@ -17,9 +17,7 @@
       (declare (fixnum i))
       (setf crc (logxor (aref table (logand (logxor crc i) #xff)) (logand #xffffffff (ash crc -8)))))))
 (defun iart-bytes (s n)
-  (let ((b0 (dotnet:static \"System.GC\" \"GetAllocatedBytesForCurrentThread\")))
-    (iart-sum s n)
-    (- (dotnet:static \"System.GC\" \"GetAllocatedBytesForCurrentThread\") b0)))
+  (min-allocated-bytes-logged (lambda () (iart-sum s n))))
 " leaves))
 
 (defun %iart-run (leaves)

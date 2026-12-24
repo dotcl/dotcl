@@ -153,13 +153,13 @@
           (%flr-count "Runtime.StructRefLK)" s)))
   (0 1))
 
-;; 1- of a FIXNUM slot does not, and is expected not to: the range algebra
-;; widens the full int64 range by one and it no longer fits. This is the
-;; limit that makes the clause answer the DECLARED type rather than FIXNUM --
-;; if it answered FIXNUM for everything, the test above would fail too.
-(deftest-emitting-only fixnum-leaf-range-struct-slot.decrement-of-fixnum-slot-stays-generic
-  (plusp (%flr-count "Runtime.Decrement)" (%flr-sil #'%flr-dec-head)))
-  t)
+;; 1- of a FIXNUM slot does not prove, but the slot is a raw int64 leaf, so it takes the
+;; promoting fixnum subtract (as (- slot 1) does) and not the generic decrement.
+(deftest-emitting-only fixnum-leaf-range-struct-slot.decrement-of-fixnum-slot-is-promoting-subtract
+  (let ((s (%flr-sil #'%flr-dec-head)))
+    (list (%flr-count "Runtime.Decrement)" s)
+          (%flr-count "Runtime.SubtractFixnum)" s)))
+  (0 1))
 
 ;; An untyped slot proves nothing and keeps the generic path, which is what
 ;; says the clause is reading the declaration rather than assuming.

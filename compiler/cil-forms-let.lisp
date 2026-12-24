@@ -50,6 +50,22 @@
                (when (symbolp v) (pushnew (var-name v) result :test #'string=))))))))
     result))
 
+(defun %character-alias-p (name)
+  "True when NAME is a DEFTYPE that expands, through other DEFTYPEs, to CHARACTER ((deftype rune () (quote character)),
+   as closure-common and cxml have it): a variable declared with it is a character as much as one declared CHARACTER."
+  (and name (symbolp name) (not (eq name (quote character)))
+       *known-type-name-p-fn* *typexpand-1-fn*
+       (eq (funcall *known-type-name-p-fn* name) :deftype)
+       (null (find-class name nil))
+       (let ((ty name))
+         (dotimes (i 8 nil)
+           (multiple-value-bind (e expanded)
+               (handler-case (funcall *typexpand-1-fn* ty) (error () (values nil nil)))
+             (unless (and expanded (not (eq e ty))) (return nil))
+             (when (eq e (quote character)) (return t))
+             (unless (and (symbolp e) e) (return nil))
+             (setq ty e))))))
+
 (defun extract-character-locals (body)
   "Scan (declare ...) forms at the head of BODY for CHARACTER type hints on
    locals, in both spellings: (declare (character c)) and
@@ -68,7 +84,14 @@
                (when (symbolp v) (pushnew (var-name v) result :test #'string=))))
             ((and (eq (car decl) 'type) (eq (cadr decl) 'character))
              (dolist (v (cddr decl))
-               (when (symbolp v) (pushnew (var-name v) result :test #'string=))))))))
+               (when (symbolp v) (pushnew (var-name v) result :test #'string=))))
+            ;; The DEFTYPE alias of CHARACTER, in both spellings: (type rune c) and (rune c).
+            ((and (eq (car decl) (quote type)) (%character-alias-p (cadr decl)))
+             (dolist (v (cddr decl))
+               (when (symbolp v) (pushnew (var-name v) result :test (function string=)))))
+            ((and (symbolp (car decl)) (%character-alias-p (car decl)))
+             (dolist (v (cdr decl))
+               (when (symbolp v) (pushnew (var-name v) result :test (function string=)))))))))
     result))
 
 (defun extract-u64-locals (body)
@@ -200,6 +223,17 @@
                             (arg-p (cdr form)))
                        t)
                       ((%inline-int-param-use-p form var) t)
+                      ;; The value stored into an element of an integer array of a known kind: the store
+                      ;; takes it raw ((setf (aref a i) v), or %AREF-SET).
+                      ((and (consp (cdr form)) (listp (cddr form)) (cddr form)
+                            (listp (cdr (last form)))
+                            (eq (car (last form)) var)
+                            (or (and (eq head 'setf) (= (length form) 3) (consp (cadr form))
+                                     (eq (car (cadr form)) 'aref)
+                                     (numeric-array-aref-info (cadr form)))
+                                (and (eq head '%aref-set) (>= (length form) 4) (symbolp (cadr form))
+                                     (numeric-array-aref-info `(aref ,(cadr form) ,@(butlast (cddr form)))))))
+                       t)
                       ;; Stored into a variable whose slot is a raw integer.
                       ((and (member head '(setq setf))
                             ;; BODY is unexpanded source: a SETF can have a backquote
@@ -220,6 +254,12 @@
                                     (and (consp b) (consp (cdr b))
                                          (eq (strip-value-wrappers (cadr b)) var)))
                                   (cadr form)))
+                       t)
+                      ;; A call of a global macro with VAR as a direct argument, read through its expansion
+                      ;; ((%and a mask) of a fixnum-macro library).
+                      ((and (arg-p (cdr form))
+                            (let ((exp (%avt-macro-expansion-for-uses form)))
+                              (and exp (walk exp))))
                        t)
                       (t (do ((r form (cdr r)))
                              ((not (consp r)) nil)
@@ -269,6 +309,26 @@
                                   (cadr form)))
                        t)
                       ((%inline-single-param-use-p form var) t)
+                      ;; The value stored into an element of a proven float array ((setf (aref a i)
+                      ;; v), or %AREF-SET, which INCF / DECF of an element can expand to):
+                      ;; the store takes it raw. Into an array of unknown type it would only
+                      ;; add a box, so the array has to be known.
+                      ((and (eq head '%aref-set) (consp (cdr form)) (consp (cddr form))
+                            (consp (cdddr form)) (listp (cdr (last form)))
+                            (eq (strip-value-wrappers (car (last form))) var)
+                            (symbolp (cadr form))
+                            (numeric-array-aref-float-kind
+                             `(aref ,(cadr form) ,@(butlast (cddr form)))))
+                       t)
+                      ;; (also one pair of several: (setf (aref a i) x (aref a j) v) is a swap)
+                      ((and (eq head 'setf) (consp (cdr form))
+                            (do ((a (cdr form) (cddr a)))
+                                ((not (and (consp a) (consp (cdr a)))) nil)
+                              (when (and (consp (car a)) (eq (car (car a)) 'aref)
+                                         (eq (strip-value-wrappers (cadr a)) var)
+                                         (numeric-array-aref-float-kind (car a)))
+                                (return t))))
+                       t)
                       ;; The value assigned to a variable declared DOUBLE-FLOAT.
                       ((and (member head '(setq psetq setf psetf)) (listp (cdr form))
                             (do ((a (cdr form) (cddr a)))
@@ -335,7 +395,7 @@
                            (when (walk (car r)) (return t)))))))))
     (some #'walk forms)))
 
-(defun infer-small-int-bindings (binding-info needs-boxing mutated)
+(defun/pass infer-small-int-bindings "infer:small-int" (binding-info needs-boxing mutated)
   "For plain lexical (non-special, non-boxed, non-mutated) let bindings whose
    init has a statically provable int64 range (expr-int-range), return an alist
    (SLOT-KEY . (LO . HI)) to extend *small-int-locals* for the body. This is
@@ -814,7 +874,7 @@
         (when (and vb lb (integerp (cadr vb)) (cadr lb)
                    (not (%avt-counter-assigned-p var (cdr (car forms)))))
           (let ((r (expr-int-range (cadr lb))))
-            (when (and (consp r) (<= (cdr r) (expt 2 40)))
+            (when (and (consp r) (range-fits-int64-p r))
               (let ((trips (max 0 (ceiling (- (cdr r) (cadr vb)) delta))))
                 ;; The counter itself runs from its init in steps of DELTA for TRIPS passes.
                 (when (and cells (plusp trips))
@@ -887,13 +947,34 @@
       (when (and e (eq (cadr e) form) (cddr e))
         (incf (svref (cddr e) 5))))))
 
+(defun %avt-macro-expansion-for-uses (form)
+  "The expansion of FORM when it is a call of a global macro that expands without asking about the
+   environment, else NIL."
+  (let ((head (car form)))
+    (and (symbolp head) head (listp (cdr form)) (null (cdr (last form)))
+         (not (member head (quote (the quote function lambda declare))))
+         (not (special-operator-p head))
+         (not (%avt-local-fn-p head))
+         (not (macrolet-shadowed-p head))
+         (let ((expander (find-macro-expander head)))
+           (and expander
+                (not (%global-macro-takes-environment-p head expander))
+                (multiple-value-bind (exp hits) (%walker-macroexpand form expander :none)
+                  (and exp (null hits) (not (equal exp form)) exp)))))))
+
 (defun %avt-only-the-int-uses-p (p forms)
   "True when P occurs in FORMS, and every occurrence is the operand of a
-   (THE <integer type> P): the expansion reads it raw."
-  (let ((seen nil))
+   (THE <integer type> P): the expansion reads it raw. A call of a global macro is looked through its
+   expansion ((%and a mask) is (the fixnum (logand (the fixnum a) ...)) in closure-common and cxml): this
+   only decides whether a raw slot pays, it proves nothing."
+  (let ((seen nil) (budget 400))
     (labels ((walk (f)
                (cond ((eq f p) (return-from %avt-only-the-int-uses-p nil))
                      ((atom f) nil)
+                     ((let ((exp (and (member p (cdr f) :test (function eq)) (%avt-macro-expansion-for-uses f))))
+                        (when (and exp (> (decf budget) 0))
+                          (walk exp)
+                          t)))
                      ((and (eq (car f) 'the) (consp (cdr f)) (consp (cddr f))
                            (eq (caddr f) p) (null (cdddr f))
                            (%avt-integer-type-range (cadr f)))
@@ -1021,8 +1102,35 @@
                   when (plusp (svref c 5)) do (%avt-mark-native a))
             ir))))))
 
+(defun %avt-struct-set-raw-int-p (args)
+  "True when ARGS are those of (DOTCL-INTERNAL::%STRUCT-SET OBJ INDEX VALUE 'NAME) and slot INDEX of structure NAME
+   is stored as a raw int64: the store takes a raw VALUE."
+  (and (= (length args) 4) (integerp (second args))
+       (let ((name (and (consp (fourth args)) (eq (car (fourth args)) 'quote) (cadr (fourth args)))))
+         (and name (symbolp name)
+              (let* ((info (gethash name *struct-info*))
+                     (slot (and info (nth (second args) (getf info :slots)))))
+                (and slot (eql (%slot-raw-kind slot) 0)))))))
+
+(defun %avt-check-slot-type-int-p (args)
+  "True when ARGS are those of (%CHECK-SLOT-TYPE VALUE 'TYPE ...) with TYPE an integer range within int64:
+   the check reads VALUE raw."
+  (and (>= (length args) 2) (consp (second args)) (eq (car (second args)) 'quote)
+       (let ((r (ignore-errors (declared-integer-range (cadr (second args))))))
+         (and r (range-fits-int64-p r)))))
+
+(defvar *avt-slot-range* nil)
+
 (defun %avt-call (head args)
   (cond
+    ((and (symbolp head) (string= (symbol-name head) "%STRUCT-SET") (%avt-struct-set-raw-int-p args))
+     (%avt-mark-native (third args))
+     (dolist (a args) (%avt-form a))
+     :top)
+    ((and (symbolp head) (string= (symbol-name head) "%CHECK-SLOT-TYPE") (%avt-check-slot-type-int-p args))
+     (%avt-mark-native (first args))
+     (dolist (a args) (%avt-form a))
+     :top)
     ((%avt-local-fn-p head)
      (let ((e (%avt-local-fn-entry head)))
        (or (and e (cddr e) (%avt-inline-call e args))
@@ -1041,6 +1149,11 @@
      (%avt-mark-native (cadr args))
      (%avt-form (cadr args))
      (list* :k 0 (1- (ash 1 (cadr (car args))))))
+    ;; (%AREF-SET ARRAY INDEX... VALUE), what (SETF (AREF ...)) expands to: the indices are read like AREF's.
+    ((and (symbolp head) (string= (symbol-name head) "%AREF-SET") (cddr args))
+     (mapc #'%avt-mark-native (cdr (butlast args)))
+     (dolist (a args) (%avt-form a))
+     :top)
     ((eq head 'aref)
      (let ((arr (car args)))
        (mapc #'%avt-mark-native (cdr args))
@@ -1052,6 +1165,15 @@
            :top)))
     ;; A read of an (UNSIGNED-BYTE 64) structure slot: the slot's declared type
     ;; bounds it, though the accessor's return type is not recorded.
+    ;; A read of a structure slot declared an integer type that fits int64: the slot's range.
+    ((and (symbolp head) head (= (length args) 1) (not (%avt-local-fn-p head))
+          (not (macrolet-shadowed-p head))
+          (boundp '*struct-accessor-types*)
+          (let ((ty (gethash head *struct-accessor-types*)))
+            (and ty (let ((r (ignore-errors (declared-integer-range ty))))
+                      (and r (range-fits-int64-p r) (setq *avt-slot-range* r))))))
+     (%avt-form (car args))
+     (%avt-k *avt-slot-range*))
     ((and (symbolp head) head (= (length args) 1) (symbolp (car args))
           (not (function-return-type head))
           (%u64-struct-slot-ref (cons head args)))
@@ -1231,7 +1353,15 @@
                           (let ((expander (find-macro-expander head)))
                             (and expander
                                  (if (%global-macro-takes-environment-p head expander)
-                                     (%avt-give-up)
+                                     ;; A macro that takes &ENVIRONMENT (ITERATE's ITER) is expanded
+                                     ;; with the walk's environment when its body does not ask the
+                                     ;; environment about declarations; an expansion that depended on
+                                     ;; more than that, or that resolved a global symbol macro, gives
+                                     ;; the walk up as before.
+                                     (multiple-value-bind (exp hits analysis-only)
+                                         (%walker-macroexpand-env form expander :none)
+                                       (when (or (null exp) hits analysis-only) (%avt-give-up))
+                                       exp)
                                      (multiple-value-bind (exp hits)
                                          (%walker-macroexpand form expander :none)
                                        ;; A global symbol macro resolved as a place:
@@ -1461,6 +1591,22 @@
                  ((%avt-small-range-p (%avt-eval s) +avt-step-init-bound+) (setf init t))
                  (t (return nil)))))))
 
+(defvar *avt-wide-step-vars* nil
+  "NIL, or a one-element list whose car collects the variables %AVT-COLLECT-DECLARATIONS finds to be steps
+   from an init that is only known to fit int64 (see %AVT-WIDE-STEP-CELL-P).")
+
+(defvar *in-guard-split* nil
+  "True while a LET rewritten by %GUARD-SPLIT-LET is being compiled: no second split inside it.")
+
+(defun %avt-wide-step-cell-p (c)
+  "Like %AVT-STEP-CELL-P, but the one init may be any expression."
+  (and (not (svref c 1)) (svref c 3) (not (svref c 7))
+       (let ((init nil) (steps 0))
+         (dolist (s (svref c 2) (and init (plusp steps)))
+           (cond ((%avt-step-source-p s c) (incf steps))
+                 (init (return nil))
+                 (t (setf init t)))))))
+
 (defun %avt-collect-declarations (binding-info cells dead cands)
   "The declarations the solved CELLS of BINDING-INFO call for, and the new inits
    of the dead (NIL-init) ones: the two values of %ASSIGNED-BINDING-DECLARATIONS."
@@ -1483,6 +1629,12 @@
                         (= (svref c 6) (svref c 5))
                         (%avt-step-cell-p c))
                (push `(type fixnum ,v) decls))
+             (when (and (null r) (not d) (member v cands) (consp *avt-wide-step-vars*)
+                        (plusp (svref c 5))
+                        (<= (- (svref c 6) (svref c 5))
+                            (1- (length (svref c 2))))
+                        (not (%avt-step-cell-p c)) (%avt-wide-step-cell-p c))
+               (push v (car *avt-wide-step-vars*)))
              (when (and (consp r)
                         (plusp (svref c 5))
                         (<= (- (svref c 6) (svref c 5))
@@ -1652,7 +1804,7 @@
                  (caddr init)))
            (t nil)))))
 
-(defun infer-dotnet-typed-bindings (binding-info mutated outer)
+(defun/pass infer-dotnet-typed-bindings "infer:dotnet-typed" (binding-info mutated outer)
   "Compute the .NET-typed-locals environment for a let/let* body. Start from OUTER
    (the enclosing environment), drop every name this let binds (so a rebinding
    shadows an outer typed local even when the new init is untyped), then add an
@@ -1739,6 +1891,103 @@
              (dolist (v (cddr decl))
                (when (symbolp v) (pushnew (var-name v) result :test #'string=))))))))
     result))
+
+(defun %tree-finds-sbit-p (form var &optional layout)
+  "T when FORM's tree contains (SBIT VAR ...) or (BIT VAR ...): a bit read, or the place of a bit write."
+  (declare (ignore layout))
+  (cond ((and (consp form) (symbolp (car form))
+              (member (symbol-name (car form)) '("SBIT" "BIT") :test #'string=)
+              (consp (cdr form)) (symbolp (cadr form)) (cadr form)
+              (string= (var-name (cadr form)) var))
+         t)
+        ((and (consp form) (eq (car form) 'quote)) nil)
+        ((consp form) (or (%tree-finds-sbit-p (car form) var) (%tree-finds-sbit-p (cdr form) var)))
+        (t nil)))
+
+(defun %bit-vector-decl-p (spec)
+  "SPEC names a rank-1 simple bit vector: SIMPLE-BIT-VECTOR, (SIMPLE-BIT-VECTOR [* | N]), (SIMPLE-ARRAY BIT (* | N))."
+  (cond ((and (symbolp spec) spec (string= (symbol-name spec) "SIMPLE-BIT-VECTOR")) t)
+        ((and (consp spec) (symbolp (car spec)) (string= (symbol-name (car spec)) "SIMPLE-BIT-VECTOR")
+              (or (null (cdr spec)) (and (consp (cdr spec)) (null (cddr spec)))))
+         t)
+        ((and (consp spec) (symbolp (car spec)) (string= (symbol-name (car spec)) "SIMPLE-ARRAY")
+              (consp (cdr spec)) (symbolp (cadr spec)) (cadr spec) (string= (symbol-name (cadr spec)) "BIT")
+              (consp (cddr spec)) (null (cdddr spec))
+              (consp (caddr spec)) (null (cdr (caddr spec))))
+         t)
+        (t nil)))
+
+(defun extract-bit-backing-locals (body)
+  "CSTATE-ARRAY-BACKING-LOCALS entries (NAME KEY BACK :BIT SIZE ...) for the variables the head declare forms of
+   BODY declare a simple bit vector, that BODY reads or writes with SBIT / BIT inside a loop. Not a variable that
+   is boxed or that BODY assigns (a SETQ installs another array). Must be called with *locals* bound."
+  (let ((cands '()))
+    (dolist (form body)
+      (unless (and (consp form) (eq (car form) 'declare)) (return))
+      (dolist (decl (cdr form))
+        (when (consp decl)
+          (let* ((typed (eq (car decl) 'type))
+                 (spec (if typed (cadr decl) (car decl)))
+                 (vars (if typed (cddr decl) (cdr decl))))
+            (when (%bit-vector-decl-p spec)
+              (dolist (v vars)
+                (when (and (symbolp v) v (lookup-local v) (not (boxed-var-p v))
+                           (%var-iterated-access-p body (var-name v) nil (function %tree-finds-sbit-p)))
+                  (pushnew v cands :test #'eq))))))))
+    (when cands
+      (let ((mutated (find-mutated-and-captured-vars body (mapcar #'var-name cands))))
+        (loop for v in cands
+              unless (member (var-name v) mutated :test #'string=)
+                collect (list (var-name v) (lookup-local v) (gen-local "BBACK") :bit (gen-local "BSIZE")
+                              nil nil nil nil nil nil nil))))))
+
+(defun %literal-bit-make-array-p (init)
+  "INIT is (MAKE-ARRAY DIM :ELEMENT-TYPE 'BIT [:INITIAL-ELEMENT X]) with DIM an expression that is no list literal: a
+   fresh bit vector, simple and one-dimensional when DIM is an integer (%LITERAL-BIT-MAKE-ARRAY-SURE-P)."
+  (and (consp init) (symbolp (car init)) (string= (symbol-name (car init)) "MAKE-ARRAY")
+       (not (local-function-entry (car init)))
+       (consp (cdr init))
+       (not (and (consp (cadr init)) (symbolp (car (cadr init)))
+                 (member (symbol-name (car (cadr init))) '("QUOTE" "LIST" "VECTOR") :test #'string=)))
+       (let ((keys (cddr init)) (et nil))
+         (and (evenp (length keys))
+              (loop for (k v) on keys by #'cddr
+                    always (and (keywordp k)
+                                (cond ((string= (symbol-name k) "ELEMENT-TYPE")
+                                       (setq et (and (consp v) (eq (car v) 'quote) (consp (cdr v))
+                                                     (symbolp (cadr v)) (cadr v)
+                                                     (string= (symbol-name (cadr v)) "BIT")))
+                                       t)
+                                      ((string= (symbol-name k) "INITIAL-ELEMENT") t)
+                                      (t nil))))
+              et))))
+
+(defun %literal-bit-make-array-sure-p (init)
+  "INIT is a literal bit MAKE-ARRAY whose DIM is computed as an integer: the vector is simple and rank 1."
+  (and (%literal-bit-make-array-p init) (fixnum-long-lowerable-p (cadr init))))
+
+(defun %mark-made-bit-entries (entries binding-info)
+  "ENTRIES, with the :NEVER-NULL mark on those of a binding whose init is the literal bit MAKE-ARRAY: the vector it
+   holds is the fresh simple one, so the fetch cannot decline and an access needs no test for a missing buffer."
+  (dolist (e entries entries)
+    (let ((b (find (first e) binding-info :key (lambda (b) (var-name (first b))) :test #'string=)))
+      (when (and b (not (third b)) (%literal-bit-make-array-sure-p (second b)))
+        (setf (nth 9 e) :never-null)))))
+
+(defun infer-bit-backing-bindings (binding-info mutated body)
+  "Entries for the LET bindings whose init is a literal bit MAKE-ARRAY (%LITERAL-BIT-MAKE-ARRAY-P) and that BODY
+   reads or writes with SBIT / BIT inside a loop; not a variable that is assigned or boxed."
+  (loop for b in binding-info
+        for var = (first b)
+        when (and (symbolp var) var (not (third b))
+                  (%literal-bit-make-array-p (second b))
+                  (lookup-local var)
+                  (eq (lookup-local var) (fourth b))
+                  (not (boxed-var-p var))
+                  (not (member (var-name var) mutated :test #'string=))
+                  (%var-iterated-access-p body (var-name var) nil (function %tree-finds-sbit-p)))
+          collect (list (var-name var) (lookup-local var) (gen-local "BBACK") :bit (gen-local "BSIZE")
+                        nil nil nil nil nil (and (%literal-bit-make-array-sure-p (second b)) :never-null) nil)))
 
 (defun extract-array-backing-locals (body)
   "Scan the head declare forms of BODY for variables declared
@@ -1868,11 +2117,16 @@
                               (and maybe checked maybe)))))))
 
 (defun %map-tree-symbols (fn tree)
-  (cond ((consp tree) (%map-tree-symbols fn (car tree)) (%map-tree-symbols fn (cdr tree)))
+  (cond ((%quote-form-p tree)
+         (%quoted-data-find (lambda (a) (when (and a (symbolp a)) (funcall fn a)) nil) (cdr tree))
+         nil)
+        ((consp tree) (%map-tree-symbols fn (car tree)) (%map-tree-symbols fn (cdr tree)))
         ((and tree (symbolp tree)) (funcall fn tree))))
 
 (defun %tree-mentions-any-p (tree names)
-  (cond ((consp tree) (or (%tree-mentions-any-p (car tree) names)
+  (cond ((%quote-form-p tree)
+         (%quoted-data-find (lambda (a) (and a (symbolp a) (member a names :test #'eq))) (cdr tree)))
+        ((consp tree) (or (%tree-mentions-any-p (car tree) names)
                           (%tree-mentions-any-p (cdr tree) names)))
         (t (and tree (symbolp tree) (member tree names :test #'eq) t))))
 
@@ -2099,7 +2353,19 @@
                              (%make-array-typed-element-name
                               (%integer-range-as-byte-spec
                                (%typexpand-for-range (cadr spec-form)))))))))
-    (cond ((and (not name) plist
+    (cond ;; (MAKE-ARRAY n): the direct entry, with no function lookup and no
+          ;; argument array. A dimension list or a bad dimension is the shared body.
+          ((and (consp args) (null keys) (not (local-function-entry 'make-array)))
+           `(,@(compile-value-args (list (first args)))
+             (:call "Runtime.MakeArray1")))
+          ;; (MAKE-ARRAY n :INITIAL-ELEMENT x): the same, with the one keyword the
+          ;; common call has.
+          ((and (consp args) (= (length keys) 2)
+                (eq (first keys) :initial-element)
+                (not (local-function-entry 'make-array)))
+           `(,@(compile-value-args (list (first args) (second keys)))
+             (:call "Runtime.MakeArrayInit")))
+          ((and (not name) plist
                 (= (length plist)
                    (length (remove-duplicates plist :key #'car :test #'string=)))
                 (consp spec-form) (eq (car spec-form) 'array-element-type)
@@ -2183,6 +2449,41 @@
         ,@(arg "DISPLACED-INDEX-OFFSET")
         (:call "Runtime.MakeArrayKw")))))
 
+(defvar *replace-subseq-rewrite-off* nil)
+
+(defun %replace-subseq-expansion (args)
+  "(REPLACE a (SUBSEQ b s [e]) [:START1 .. :END1 ..]) as a form that, when A and B are distinct
+   simple arrays, copies from B in place (:START2 / :END2) instead of through a copy of the
+   subseq (a jonathan string with an escape copied the rest of the whole document every time).
+   Distinct simple arrays cannot share storage, so the result is the same; anything else takes
+   the original call. NIL when ARGS is not that shape."
+  (let ((src (let ((s (and (consp (cdr args)) (second args))))
+                (if (and (consp s) (eq (car s) (quote the)) (consp (cdr s)) (consp (cddr s)) (null (cdddr s)))
+                    (caddr s)
+                    s))))
+    (when (and (not *cross-compiling*) (not *replace-subseq-rewrite-off*)
+               (not (local-function-entry 'subseq)) (not (local-function-entry 'replace))
+               (consp src) (eq (car src) 'subseq) (member (length (cdr src)) '(2 3))
+               (let ((keys (cddr args)))
+                 (and (evenp (length keys))
+                      (every (lambda (k) (member k '(:start1 :end1))) (loop for (k) on keys by #'cddr collect k))
+                      (= (length (loop for (k) on keys by #'cddr collect k))
+                         (length (remove-duplicates (loop for (k) on keys by #'cddr collect k))))
+                      ;; the bounds are evaluated before the source is copied here, after it in the
+                      ;; call as written: only forms that cannot tell
+                      (every #'%incf-pure-delta-p (loop for (nil v) on keys by #'cddr collect v)))))
+      (let* ((a (gensym "RA")) (b (gensym "RB")) (s (gensym "RS")) (e (gensym "RE"))
+             (keys (cddr args))
+             (vals (loop for nil in (loop for (k) on keys by #'cddr collect k) collect (gensym "RV")))
+             (names (loop for (k) on keys by #'cddr collect k)))
+        `(let* ((,a ,(first args)) (,b ,(second src)) (,s ,(third src)) (,e ,(fourth src))
+                ,@(loop for (nil v) on keys by #'cddr for g in vals collect `(,g ,v)))
+           (if (and (not (eq ,a ,b)) (typep ,a 'simple-array) (typep ,b 'simple-array))
+               (replace ,a ,b ,@(loop for n in names for g in vals append (list n g))
+                        :start2 ,s :end2 ,e)
+               (replace ,a (subseq ,b ,s ,e)
+                        ,@(loop for n in names for g in vals append (list n g)))))))))
+
 (defun compile-replace (args)
   "(REPLACE TARGET SOURCE &key START1 END1 START2 END2) with literal keywords, each
    at most once: Runtime.ReplaceKeys with the bounds in fixed positions (an absent
@@ -2193,9 +2494,40 @@
    arguments) is the generic call."
   (let* ((keys (cddr args))
          (names (loop for (k) on keys by #'cddr collect k))
-         (raw-copy (%raw-array-replace-form args)))
+         (raw-copy (%raw-array-replace-form args))
+         (sub-copy (and (not raw-copy) (%replace-subseq-expansion args))))
+    (if sub-copy
+        (let ((*replace-subseq-rewrite-off* t)) (compile-expr sub-copy))
     (if raw-copy
         (compile-expr raw-copy)
+    (if (and (>= (length args) 2)
+             (evenp (length keys))
+             (every (lambda (k) (and (keywordp k) (member (symbol-name k) '("START1" "END1" "START2" "END2") :test #'string=)))
+                    names)
+             (= (length names) (length (remove-duplicates names)))
+             (every (lambda (v) (fixnum-long-lowerable-p v)) (loop for (nil v) on keys by #'cddr collect v)))
+        ;; The bounds, each lowered to a raw int64: ReplaceBoundsL takes them unboxed (an absent end is
+        ;; the sentinel long.MinValue).
+        ;; The forms are evaluated in the order written.
+        (let* ((target (gen-local "RPT")) (source (gen-local "RPS"))
+               (key-temps (loop for k in names collect (cons (symbol-name k) (gen-local "RPK")))))
+          `((:declare-local ,target "LispObject")
+            ,@(let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr (first args)))
+            (:stloc ,target)
+            (:declare-local ,source "LispObject")
+            ,@(let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr (second args)))
+            (:stloc ,source)
+            ,@(loop for (nil v) on keys by #'cddr
+                    for kt in key-temps
+                    append `((:declare-local ,(cdr kt) "Int64")
+                             ,@(let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr-to-long v))
+                             (:stloc ,(cdr kt))))
+            (:ldloc ,target) (:ldloc ,source)
+            ,@(let ((k (cdr (assoc "START1" key-temps :test #'string=)))) (if k `((:ldloc ,k)) '((:ldc-i8 0))))
+            ,@(let ((k (cdr (assoc "END1" key-temps :test #'string=)))) (if k `((:ldloc ,k)) '((:ldc-i8 -9223372036854775808))))
+            ,@(let ((k (cdr (assoc "START2" key-temps :test #'string=)))) (if k `((:ldloc ,k)) '((:ldc-i8 0))))
+            ,@(let ((k (cdr (assoc "END2" key-temps :test #'string=)))) (if k `((:ldloc ,k)) '((:ldc-i8 -9223372036854775808))))
+            (:call "Runtime.ReplaceBoundsL")))
     (if (and (>= (length args) 2)
              (evenp (length keys))
              (every (lambda (k)
@@ -2231,7 +2563,7 @@
               ,@(arg "START2" 0)
               ,@(arg "END2" nil)
               (:call "Runtime.ReplaceKeys"))))
-        (compile-named-call 'replace args)))))
+        (compile-named-call 'replace args)))))))
 
 (defun %raw-array-replace-form (args)
   "For (REPLACE A B) where A and B are different variables with element buffers
@@ -2258,6 +2590,25 @@
                                      `(min ,dl ,sl)))
                      (setf (aref ,dst ,i) (aref ,src ,i)))
                    ,dst)))))))))
+
+(defun %make-string-init-p (init)
+  "True for (MAKE-STRING N [:INITIAL-ELEMENT C] [:ELEMENT-TYPE 'T]) whose result is a simple
+   string of CHARACTER: no element type, or a quoted one that names CHARACTER (a DEFTYPE alias
+   included). BASE-CHAR strings are another representation and give NIL."
+  (and (consp init) (eq (car init) 'make-string)
+       (not (local-function-entry 'make-string))
+       (consp (cdr init))
+       (do ((tail (cddr init) (cddr tail)))
+           ((null tail) t)
+         (let ((k (car tail)))
+           (unless (and (symbolp k) k (consp (cdr tail))) (return nil))
+           (cond ((string= (symbol-name k) "INITIAL-ELEMENT"))
+                 ((string= (symbol-name k) "ELEMENT-TYPE")
+                  (let ((f (cadr tail)))
+                    (unless (and (consp f) (eq (car f) 'quote) (consp (cdr f)) (symbolp (cadr f))
+                                 (eq (%typexpand-for-range (cadr f)) 'character))
+                      (return nil))))
+                 (t (return nil)))))))
 
 (defun %make-array-simple-spec (init &optional elt-of)
   "If INIT is (MAKE-ARRAY DIMS ...) whose result is a rank-1 simple array with a
@@ -2345,16 +2696,6 @@
                 (list :unknown)))
            (t (list :unknown))))))
 
-(defun %form-leaves-return-from-p (x fname)
-  (let ((budget 20000))
-    (labels ((walk (x)
-               (cond ((<= (decf budget) 0) t)
-                     ((atom x) nil)
-                     ((eq (car x) 'quote) nil)
-                     ((and (eq (car x) 'return-from) (consp (cdr x)) (eq (cadr x) fname)) t)
-                     (t (or (walk (car x)) (walk (cdr x)))))))
-      (walk x))))
-
 (defun %infer-array-return-type (name params body)
   "The SIMPLE-ARRAY type every result of the DEFUN body BODY of NAME has, when each is a global
    proclaimed to that same type; else NIL."
@@ -2362,7 +2703,7 @@
     (when (and last-form
                (listp params)
                (not (and (consp last-form) (eq (car last-form) 'declare)))
-               (not (%form-leaves-return-from-p body name))
+               (not (%may-exit-block-p (if (consp name) (cadr name) name) body))
                (boundp '*proclaimed-variable-types*))
       (let ((leaves (%array-return-leaves last-form name))
             (type nil))
@@ -2431,9 +2772,12 @@
                         (not (macrolet-shadowed-p (car init)))
                         (not (macro-function (car init))))
                    (%inferred-array-return-type (car init))))))
-    (and ty (consp ty) (%simple-array-decl-spec-p ty) ty)))
+    ;; A DEFTYPE name stands for its expansion: a slot declared (:TYPE SIMPLE-OCTET-VECTOR) holds a
+    ;; (SIMPLE-ARRAY (UNSIGNED-BYTE 8) (*)) exactly as one written out does.
+    (let ((ty (and ty (%expand-array-type ty))))
+      (and ty (consp ty) (%simple-array-decl-spec-p ty) ty))))
 
-(defun infer-array-backing-bindings (binding-info mutated body declared)
+(defun/pass infer-array-backing-bindings "infer:array-backing" (binding-info mutated body declared)
   "CSTATE-ARRAY-BACKING-LOCALS entries, in the shape EXTRACT-ARRAY-BACKING-LOCALS
    returns, for LET bindings with no type declaration whose init is a MAKE-ARRAY
    that %MAKE-ARRAY-SIMPLE-SPEC recognises: the binding is treated as declared
@@ -2494,7 +2838,7 @@
                 result))))
     (nreverse result)))
 
-(defun infer-array-spec-bindings (binding-info mutated &optional sequential-p)
+(defun/pass infer-array-spec-bindings "infer:array-spec" (binding-info mutated &optional sequential-p)
   "CSTATE-ARRAY-SPEC-LOCALS entries for the unassigned lexical bindings whose
    init is a variable with an entry, a MAKE-ARRAY %MAKE-ARRAY-SIMPLE-SPEC
    recognises, or one whose :ELEMENT-TYPE is (ARRAY-ELEMENT-TYPE V) for such a
@@ -2580,6 +2924,9 @@
    of +ITERATION-OPERATORS+."
   (cond ((symbolp tree)
          (and tree (member (symbol-name tree) +iteration-operators+ :test #'string=) t))
+        ;; A template may be quoted, and a quoted constant may be circular.
+        ((and (consp tree) (eq (car tree) (quote quote)))
+         (%quoted-data-find (lambda (a) (and (symbolp a) (%tree-has-iteration-operator-p a))) (cdr tree)))
         ((consp tree)
          (or (%tree-has-iteration-operator-p (car tree))
              (%tree-has-iteration-operator-p (cdr tree))))
@@ -2613,6 +2960,7 @@
   "T when FORM's tree contains a raw slot access on VAR. Walks CAR and CDR
    rather than mapping, so a dotted form in quoted data cannot break it."
   (cond ((%raw-slot-access-of-p form var layout) t)
+        ((and (consp form) (eq (car form) 'quote)) nil)
         ((consp form) (or (%tree-finds-raw-access-p (car form) var layout)
                           (%tree-finds-raw-access-p (cdr form) var layout)))
         (t nil)))
@@ -2631,6 +2979,7 @@
               (cadr form)
               (string= (var-name (cadr form)) var))
          t)
+        ((and (consp form) (eq (car form) 'quote)) nil)
         ((consp form) (or (%tree-finds-schar-p (car form) var)
                           (%tree-finds-schar-p (cdr form) var)))
         (t nil)))
@@ -2688,6 +3037,7 @@
                     thereis (let ((a (car tail)))
                               (and (symbolp a) a (string= (var-name a) var)))))
          t)
+        ((and (consp form) (eq (car form) (quote quote))) nil)
         ((consp form) (or (%tree-finds-aref-p (car form) var)
                           (%tree-finds-aref-p (cdr form) var)))
         (t nil)))
@@ -2709,6 +3059,7 @@
    pay a fetch on every call to save nothing, and both are what asking only
    whether the body iterates got wrong."
   (cond ((not (consp form)) nil)
+        ((eq (car form) 'quote) nil)
         ((and (symbolp (car form))
               (or (member (symbol-name (car form)) +iteration-operators+
                           :test #'string=)
@@ -2733,6 +3084,7 @@
 
 (defun %tree-has-arith-on-p (form var)
   (cond ((not (consp form)) nil)
+        ((eq (car form) 'quote) nil)
         ((and (symbolp (car form))
               (member (symbol-name (car form)) '("+" "-" "*" "1+" "1-") :test #'string=)
               (loop for tail on (cdr form)
@@ -2748,6 +3100,7 @@
    on VAR."
   (declare (ignore layout))
   (cond ((not (consp form)) nil)
+        ((eq (car form) 'quote) nil)
         ((and (symbolp (car form))
               (member (symbol-name (car form))
                       '("AREF" "ROW-MAJOR-AREF" "SVREF" "SCHAR" "CHAR" "BIT" "SBIT")
@@ -2809,12 +3162,15 @@
 
 (defun %tree-mentions-symbol-p (tree sym)
   (cond ((eq tree sym) t)
+        ((%quote-form-p tree) (%quoted-data-find (lambda (a) (eq a sym)) (cdr tree)))
         ((consp tree) (or (%tree-mentions-symbol-p (car tree) sym)
                           (%tree-mentions-symbol-p (cdr tree) sym)))
         (t nil)))
 
 (defun %tree-mentions-name-p (tree name)
   (cond ((and (symbolp tree) tree (string= (symbol-name tree) name)) t)
+        ((%quote-form-p tree)
+         (%quoted-data-find (lambda (a) (and a (symbolp a) (string= (symbol-name a) name))) (cdr tree)))
         ((consp tree) (or (%tree-mentions-name-p (car tree) name)
                           (%tree-mentions-name-p (cdr tree) name)))
         (t nil)))
@@ -2908,7 +3264,41 @@
       (walk forms))
     (cons owner indexes)))
 
-(defun infer-struct-backing-bindings (binding-info mutated body declared)
+(defun %symbol-occurrences (name forms &optional only-as-search-seq)
+  "How many times the symbol named NAME occurs in FORMS (quoted data excluded). With ONLY-AS-SEARCH-SEQ,
+   only the occurrences that are the sequence argument of a POSITION or FIND call."
+  (let ((n 0))
+    (labels ((walk (x)
+               (cond ((and (symbolp x) x (not (keywordp x)))
+                      (when (and (not only-as-search-seq) (string= (var-name x) name)) (incf n)))
+                     ((and (consp x) (not (member (car x) '(quote declare))))
+                      (when (and only-as-search-seq (member (car x) '(position find))
+                                 (consp (cdr x)) (consp (cddr x))
+                                 (symbolp (caddr x)) (caddr x) (string= (var-name (caddr x)) name))
+                        (incf n))
+                      (loop for y on x while (consp y) do (walk (car y)))))))
+      (walk forms))
+    n))
+
+(defun %note-literal-string-bindings (binding-info mutated needs-boxing body)
+  "Mark the slot key of each LET variable that is bound to a literal simple string, is never assigned or
+   boxed, and is used in BODY only as the sequence argument of POSITION / FIND: those searches can then be
+   compiled as searches of a literal string (%POSITION-LITERAL-STRING). Because the only uses are reads
+   by those two, nothing can modify or compare the string's identity, so the table built from the
+   literal stays right."
+  (dolist (b binding-info)
+    (let* ((var (first b)) (name (and (symbolp var) var (var-name var))) (init (second b)) (key (fourth b)))
+      (when (and name (stringp init) (typep init 'simple-string) (symbolp key) key
+                 (not (third b))
+                 (eq (lookup-local var) key)
+                 (not (boxed-var-p var))
+                 (not (member name mutated :test #'string=))
+                 (not (member name needs-boxing :test #'string=))
+                 (let ((total (%symbol-occurrences name body)))
+                   (and (plusp total) (= total (%symbol-occurrences name body t)))))
+        (setf (get key 'literal-string) init)))))
+
+(defun/pass infer-struct-backing-bindings "infer:struct-backing" (binding-info mutated body declared)
   "CSTATE-STRUCT-BACKING-LOCALS entries, in the shape EXTRACT-STRUCT-BACKING-LOCALS returns, for
    LET bindings no declaration covers whose body reaches the raw slots of one structure at least
    +STRUCT-BACKING-MIN-ACCESSES+ times: the variable is treated as declared to hold that structure.
@@ -2929,7 +3319,6 @@
                    (symbolp var) var
                    (lookup-local var)
                    (not (boxed-var-p var))
-                   (not (member name mutated :test #'string=))
                    (not (find name declared :key #'car :test #'string=)))
           (let* ((uses (%struct-accesses-on name body))
                  (owner (car uses))
@@ -2940,9 +3329,15 @@
                                        (and cell (>= (car cell) 0))))
                                    (cdr uses))))
                 (when (>= raw +struct-backing-min-accesses+)
-                  (push (list* name (lookup-local var) (gen-local "SBACK")
-                               owner (car info) (cdr info))
-                        result))))))))
+                  (let ((back (gen-local "SBACK")))
+                    ;; A variable the body assigns (a LOOP variable) is fetched again at each assignment:
+                    ;; COMPILE-SETQ does it (STRUCT-BACKING-REFRESH-INSTRS), and every store to a local
+                    ;; goes through it.
+                    (when (member name mutated :test #'string=)
+                      (setf (get back 'struct-backing-assigned) t))
+                    (push (list* name (lookup-local var) back
+                                 owner (car info) (cdr info))
+                          result)))))))))
     (nreverse result)))
 
 (defun struct-backing-prologue (entries)
@@ -2956,15 +3351,30 @@
    also the code that reports the errors. Signalling here would turn an
    instance that reads perfectly well today into an error."
   (loop for e in entries
-        for k = (struct-backing-inline-count e)
-        append `((:declare-local ,(struct-backing-slot e) ,(if k "LispObject" "Int64[]"))
-                 (:ldloc ,(second e))
-                 ,@(compile-quoted-cached (struct-backing-type e))
-                 (:ldc-i4 ,(struct-backing-version e))
-                 ,@(if k
-                       `((:ldc-i4 ,k) (:call "Runtime.StructRawInline"))
-                       '((:call "Runtime.StructRawBacking")))
-                 (:stloc ,(struct-backing-slot e)))))
+        append `((:declare-local ,(struct-backing-slot e) ,(if (struct-backing-inline-count e) "LispObject" "Int64[]"))
+                 ,@(struct-backing-fetch e))))
+
+(defun struct-backing-fetch (e)
+  "The instructions that fetch E's variable's raw slot array (or the instance itself, for a structure
+   that keeps its raw slots in fields) into E's local."
+  (let ((k (struct-backing-inline-count e)))
+    `((:ldloc ,(second e))
+      ,@(compile-quoted-cached (struct-backing-type e))
+      (:ldc-i4 ,(struct-backing-version e))
+      ,@(if k
+            `((:ldc-i4 ,k) (:call "Runtime.StructRawInline"))
+            '((:call "Runtime.StructRawBacking")))
+      (:stloc ,(struct-backing-slot e)))))
+
+(defun struct-backing-refresh-instrs (var)
+  "After a store to the local VAR: the fetch again of its raw slot array when VAR has an entry and the
+   body assigns it. The fetch answers null for an object that is not an instance of the structure at
+   that layout version, and an access then takes the arm it took before there was a fetch. Stack neutral."
+  (when (boundp '*cstate*)
+    (let ((e (assoc (var-name var) (cstate-struct-backing-locals) :test #'string=)))
+      (when (and e (struct-backing-assigned e) (eq (lookup-local var) (second e))
+                 (not (boxed-var-p var)))
+        (struct-backing-fetch e)))))
 
 (defun extract-numeric-array-locals (body)
   "Scan the head declare forms of BODY for variables declared with an
@@ -3043,6 +3453,21 @@
                 (when (symbolp v) (push (cons v dtype) types))))))))
     types))
 
+(defun %nonneg-double-expr-p (expr)
+  "True when EXPR, a form whose value is a double, is provably not negative (so that its SQRT is
+   a real number): a square of one operand, an ABS, a non-negative literal, a sum, product or
+   quotient of such forms, or the larger of such forms."
+  (cond ((typep expr 'double-float) (>= expr 0d0))
+        ((atom expr) nil)
+        ((not (symbolp (car expr))) nil)
+        ((and (eq (car expr) '*) (= (length expr) 3) (equal (cadr expr) (caddr expr))
+              (symbolp (cadr expr)))
+         t)
+        ((and (eq (car expr) 'abs) (= (length expr) 2)) t)
+        ((member (car expr) '(+ * / max))
+         (and (cdr expr) (every #'%nonneg-double-expr-p (cdr expr))))
+        (t nil)))
+
 (defun infer-expr-return-type (expr var-types self-name)
   "Conservatively infer the return type of EXPR.
   VAR-TYPES is an alist (sym . type). SELF-NAME is the mangled fn name for
@@ -3052,6 +3477,7 @@
   (cond
     ((integerp expr)
      (when (<= most-negative-fixnum expr most-positive-fixnum) 'fixnum))
+    ((typep expr 'double-float) 'double-float)
     ((symbolp expr)
      (cdr (assoc expr var-types)))
     ((and (consp expr) (eq (car expr) 'the) (symbolp (cadr expr)))
@@ -3093,6 +3519,35 @@
                    (eq 'fixnum (infer-expr-return-type a var-types self-name)))
                  (cdr expr)))
      (if (fixnum-arith-unboxed-safe-p expr) 'fixnum 'integer))
+    ;; + - * / of operands that are each a fixnum or a double, one of them a double: a double
+    ;; (a fixnum operand is converted to the double's format, as the generic operation does).
+    ((and (consp expr) (symbolp (car expr))
+          (member (car expr) '(+ - * /))
+          (cdr expr)
+          (let ((tys (mapcar (lambda (a) (infer-expr-return-type a var-types self-name)) (cdr expr))))
+            (and (every (lambda (ty) (member ty '(fixnum double-float))) tys)
+                 (member 'double-float tys))))
+     'double-float)
+    ;; Functions of doubles that return a double: ABS, MIN, MAX, 1+, 1-, SIN, COS, TAN, ATAN, EXP
+    ;; (real for every real argument); EXPT of a double and an integer literal; FLOAT of a fixnum or
+    ;; double with a double prototype; SQRT of a form that is never negative (SQRT of a negative
+    ;; double is a complex number, LOG too, so those are not inferred).
+    ((and (consp expr) (symbolp (car expr)) (cdr expr)
+          (let ((op (car expr)) (args (cdr expr)))
+            (flet ((dbl (a) (eq 'double-float (infer-expr-return-type a var-types self-name))))
+              (cond ((member op '(abs 1+ 1- sin cos tan exp))
+                     (and (null (cdr args)) (dbl (car args))))
+                    ((member op '(min max)) (every #'dbl args))
+                    ((eq op 'atan) (and (<= (length args) 2) (every #'dbl args)))
+                    ((eq op 'expt) (and (= (length args) 2) (dbl (car args)) (integerp (cadr args))))
+                    ((eq op 'float)
+                     (and (= (length args) 2) (typep (cadr args) 'double-float)
+                          (member (infer-expr-return-type (car args) var-types self-name)
+                                  '(fixnum integer double-float))))
+                    ((eq op 'sqrt)
+                     (and (null (cdr args)) (dbl (car args)) (%nonneg-double-expr-p (car args))))
+                    (t nil)))))
+     'double-float)
     ;; ash: a non-negative shift can overflow int64, so only infer fixnum when
     ;; the value provably fits: negative shift (right shift), or a constant base
     ;; and shift whose folded result is in int64 range. Must match fixnum-typed-p
@@ -3119,7 +3574,7 @@
     ((eq t2 :self-recursive) t1)
     (t nil)))
 
-(defun infer-body-return-type (body self-name)
+(defun/pass infer-body-return-type "infer:return-type" (body self-name block-name)
   "Infer the return type of a function with BODY and mangled name SELF-NAME.
   Returns a concrete type symbol (e.g. 'fixnum) or NIL if unknown.
   The walk asks for a range proof (FIXNUM-ARITH-UNBOXED-SAFE-P) at every
@@ -3132,7 +3587,9 @@
       (let ((ty (let ((*int-type-memo* (or *int-type-memo*
                                            (make-hash-table :test 'eq))))
                   (infer-expr-return-type last-form var-types self-name))))
-        (when (and ty (not (eq ty :self-recursive)))
+        (when (and ty (not (eq ty :self-recursive))
+                   ;; An early exit can deliver a value of another type.
+                   (not (%may-exit-block-p block-name body)))
           ty)))))
 
 ;;; A LET whose every variable is read once, where nothing the body evaluates
@@ -3141,7 +3598,7 @@
 
 (defparameter +let-subst-ops+
   '(+ - * = /= < > <= >= 1+ 1- identity values mod rem logand logior logxor ash
-    min max abs))
+    min max abs aref))
 
 (defun %let-subst-spine (form vars)
   "FORM's operands in evaluation order, as far as it is made of calls to
@@ -3267,6 +3724,20 @@
                             (setf x (cdr x))))))))
       (size form limit))))
 
+(defun %let-subst-effectless-p (init)
+  "True for a call of integer arithmetic on variables, constants and other such calls: it changes
+   nothing and answers a number, so evaluating it later (at its one read) or earlier is unobservable.
+   Not an array, so a LET that binds it and reads it once may be substituted into an AREF subscript."
+  (and (consp init)
+       (member (car init) (quote (+ - 1+ 1- * logand logior logxor ash)))
+       (not (local-function-entry (car init)))
+       (not (macrolet-shadowed-p (car init)))
+       (null (cdr (last init)))
+       (every (lambda (a) (or (%let-subst-pure-p a) (%let-subst-effectless-p a))) (cdr init))))
+
+(defun %let-subst-movable-p (init)
+  (or (%let-subst-pure-p init) (%let-subst-effectless-p init)))
+
 (defun %let-subst-pure-p (init)
   (or (and (atom init) (not (symbolp init)))
       (and (consp init) (eq (car init) 'quote))
@@ -3346,6 +3817,10 @@
              (and (cdr args) (list (if (eq v :true) t nil))))
             ((and (integerp v) (< (integer-length v) 62)) (list v))))))
 
+(defun %let-const-literal-p (x)
+  "T for a literal a LET variable is substituted by: a small integer or a character."
+  (or (typep x '(signed-byte 61)) (characterp x)))
+
 (defun %let-const-subst (form var val)
   "FORM with the reads of VAR replaced by VAL, or :FAIL when VAR occurs
    anywhere but as an operand of the plain operations walked here."
@@ -3358,6 +3833,16 @@
                     (if (eql (%count-symbol var x 2000) 0) x (fail)))
                    ((and (eq (car x) 'the) (consp (cdr x)) (consp (cddr x)) (null (cdddr x)))
                     (list 'the (cadr x) (walk (caddr x))))
+                   ;; (block name form): the body of an inlined function
+                   ((and (eq (car x) 'block) (consp (cdr x)) (symbolp (cadr x)) (consp (cddr x))
+                         (null (cdddr x)))
+                    (list 'block (cadr x) (walk (caddr x))))
+                   ;; (char-code #\c) is its code
+                   ((and (eq (car x) 'char-code) (consp (cdr x)) (null (cddr x))
+                         (not (local-function-entry 'char-code))
+                         (not (macrolet-shadowed-p 'char-code)))
+                    (let ((a (walk (cadr x))))
+                      (if (characterp a) (char-code a) (list 'char-code a))))
                    ((and (eq (car x) 'if) (listp (cdr x)) (<= 2 (length (cdr x)) 3)
                          (null (cdr (last x))))
                     (let* ((test (walk (cadr x)))
@@ -3390,7 +3875,7 @@
              (consp bindings)
              (every (lambda (b) (and (consp b) (symbolp (car b)) (consp (cdr b)) (null (cddr b))))
                     bindings)
-             (some (lambda (b) (typep (cadr b) '(signed-byte 61))) bindings))
+             (some (lambda (b) (%let-const-literal-p (cadr b))) bindings))
     (let* ((decls (loop for f in body while (and (consp f) (eq (car f) 'declare)) collect f))
            (forms (nthcdr (length decls) body))
            (vars (mapcar #'car bindings)))
@@ -3402,7 +3887,7 @@
                                  (cdr d)))
                         decls)
                  (some (lambda (b)
-                         (and (typep (cadr b) '(signed-byte 61))
+                         (and (%let-const-literal-p (cadr b))
                               (let ((n (%count-symbol (car b) (car forms) 2000)))
                                 (and n (> n 0)))))
                        bindings)
@@ -3411,7 +3896,7 @@
         (let ((rest '()) (new (car forms)) (did nil))
           (dolist (b bindings)
             (let ((v (car b)))
-              (if (and (typep (cadr b) '(signed-byte 61))
+              (if (and (%let-const-literal-p (cadr b))
                        (let ((n (%count-symbol v new 2000))) (and n (> n 0)))
                        (not (constant-binding-name-p v))
                        (not (special-var-p v))
@@ -3441,6 +3926,51 @@
   (or (%let-substitute-constants bindings body)
       (%let-substitute-single-reads-1 bindings body)))
 
+(defun %let-subst-reorder-safe-p (inits pure pos)
+  "True when no variable that a movable init of INITS reads can change between the two places it
+   would be read: an unmovable init that the substituted form evaluates on the other side of it
+   (PURE and POS give which inits are movable and where each one ends up in the spine) does not
+   mention the variable, calls no local function and hides no read or write behind a macro, and the
+   variable is not one a closure assigns."
+  (flet ((reads (form)
+           (let ((acc '()))
+             (labels ((walk (x)
+                        (cond ((symbolp x)
+                               (when (and x (not (eq x t)) (not (keywordp x))) (pushnew x acc)))
+                              ((atom x))
+                              ((eq (car x) 'quote))
+                              (t (loop (walk (car x))
+                                       (setf x (cdr x))
+                                       (unless (consp x) (return)))))))
+               (walk (if (and (consp form) (not (eq (car form) (quote quote)))) (cdr form) form)))
+             acc))
+         (calls-local-p (form)
+           (labels ((walk (x)
+                      (cond ((symbolp x) (and x (local-function-entry x) t))
+                            ((atom x) nil)
+                            ((eq (car x) 'quote) nil)
+                            (t (or (walk (car x)) (walk (cdr x)))))))
+             (walk form))))
+    (loop for i from 0
+          for init in inits
+          for pure-i in pure
+          for at in pos
+          always
+          (or (not pure-i)
+              (let ((vars (reads init)))
+                (or (null vars)
+                    (loop for j from 0
+                          for other in inits
+                          for pure-j in pure
+                          for other-at in pos
+                          always
+                          (or pure-j
+                              (if (< i j) (< at other-at) (< other-at at))
+                              (and (notany #'boxed-var-p vars)
+                                   (every (lambda (v) (eql (%count-symbol v other 2000) 0)) vars)
+                                   (not (calls-local-p other))
+                                   (not (%let-subst-hidden-reads-p other)))))))))))
+
 (defun %let-substitute-single-reads-1 (bindings body)
   (when (and (not *emit-source-lines*)
              (consp bindings)
@@ -3464,6 +3994,11 @@
                                  (cdr d)))
                         decls)
                  (%let-subst-size (car forms) 2000)
+                 ;; AREF is a substituted operation only for inits that are variables or
+                 ;; constants: an allocation bound here may be held as a bare array (a
+                 ;; LET whose init is a MAKE-ARRAY) and substituting it would lose that.
+                 (or (every (function %let-subst-movable-p) inits)
+                     (eql (%count-symbol 'aref (car forms) 2000) 0))
                  (%let-subst-reachable-p (car forms) vars)
                  (not (%let-subst-hidden-reads-p (car forms)))
                  (progn (setf forms (list (%let-subst-normalize (car forms))))
@@ -3471,16 +4006,20 @@
         (let* ((spine (%let-subst-spine (car forms) vars))
                (pos (mapcar (lambda (i) (position (list :v i) spine :test #'equal))
                             (loop for i below (length vars) collect i)))
-               (pure (mapcar #'%let-subst-pure-p inits)))
+               (pure (mapcar (function %let-subst-movable-p) inits)))
           (when (and (notany #'null pos)
+                     (%let-subst-reorder-safe-p inits pure pos)
                      (loop for i from 0 for p in pos for pure-p in pure for init in inits
                            always
                            (if pure-p
-                               (or (not (symbolp init))
+                               (or (and (not (symbolp init)) (not (%let-subst-effectless-p init)))
+                                   (and (consp init) (%let-subst-effectless-p init)
+                                        (not (member :opaque (subseq spine 0 p))))
+                                   (and (symbolp init)
                                    (and (loop for e in inits for e-pure in pure
                                               never (and (not e-pure)
                                                          (not (eql (%count-symbol init e 2000) 0))))
-                                        (not (member :opaque (subseq spine 0 p)))))
+                                        (not (member :opaque (subseq spine 0 p))))))
                                (loop for e in (subseq spine 0 p)
                                      always (or (eq e :const)
                                                 (and (consp e) (eq (car e) :v)
@@ -3626,6 +4165,24 @@
                            (consp (cdr (cadr x))) (null (cddr (cadr x)))
                            (alias-p (cadr (cadr x)) aliases)
                            (gethash (car (cadr x)) *struct-accessors*))
+                      (fail))
+                     ;; A place macro whose place is the accessor of a :READ-ONLY slot has to reach the
+                     ;; ordinary expansion, which signals the undefined SETF function; rewritten to
+                     ;; the slot variable it would assign it silently.
+                     ((and (symbolp (car x))
+                           (member (car x) '(push pushnew pop incf decf rotatef shiftf psetf remf))
+                           (not (local-function-entry (car x)))
+                           (not (macrolet-shadowed-p (car x)))
+                           (some (lambda (a)
+                                   (and (consp a) (symbolp (car a)) (consp (cdr a)) (null (cddr a))
+                                        (alias-p (cadr a) aliases)
+                                        (gethash (car a) *struct-accessors*)
+                                        (let* ((owner (gethash (car a) *struct-accessor-owners*))
+                                               (idx (ldb (byte +slot-version-shift+ 0)
+                                                         (gethash (car a) *struct-accessors*)))
+                                               (slot (and owner (nth idx (getf (gethash owner *struct-info*) :slots)))))
+                                          (or (null slot) (getf (cddr slot) :read-only)))))
+                                 (cdr x)))
                       (fail))
                      ((and (symbolp (car x)) (consp (cdr x)) (null (cddr x))
                            (alias-p (cadr x) aliases)
@@ -3848,6 +4405,7 @@
                                     while (and (consp form) (eq (car form) 'declare))
                                     never (let ((first-vars (subseq vars 0 k)))
                                             (labels ((mentions (x) (cond ((symbolp x) (member x first-vars :test #'eq))
+                                                                         ((and (consp x) (eq (car x) (quote quote))) nil)
                                                                          ((consp x) (or (mentions (car x)) (mentions (cdr x)))))))
                                               (mentions (cdr form))))))
                      (return (cons (subseq bindings 0 k)
@@ -3969,8 +4527,453 @@
   (and (not *emit-source-lines*)
        (not *cross-compiling*)
        (symbolp var)
-       (member (var-name var) (extract-fixnum-locals body) :test #'string=)
+       (or (member (var-name var) (extract-fixnum-locals body) :test #'string=)
+           (and (not (compiling-at-safety-3-p))
+                (%declared-narrow-integer-p (%declared-type-spec body var))))
        t))
+
+(defun %declared-narrow-integer-p (spec)
+  "True when SPEC is an integer range inside 32 bits, such as (INTEGER 0 N) or (UNSIGNED-BYTE 16):
+   a captured, assigned variable of such a type keeps a raw long in its cell, like a FIXNUM one."
+  ;; A DEFTYPE name (ARRAY-INDEX, ARRAY-LENGTH) is read through its expansion.
+  (when (and spec (symbolp spec)) (setq spec (%typexpand-for-range spec)))
+  (and (consp spec)
+       (let ((r (ignore-errors (declared-integer-range spec))))
+         (and (consp r) (integerp (car r)) (integerp (cdr r))
+              (<= (- (expt 2 32)) (car r)) (<= (cdr r) (expt 2 32))))))
+
+(defun %string-store-to-p (tree var)
+  "True when TREE holds a store into the string VAR: (SETF (SCHAR VAR ...) ...), the same for CHAR
+   and AREF, or the %CHAR-SET / %SET-CHAR / %AREF-SET forms they expand to."
+  (and (consp tree)
+       (not (eq (car tree) (quote quote)))
+       (or (and (consp (cdr tree)) (member (car tree) '(%char-set %set-char %aref-set))
+                (eq (cadr tree) var))
+           (and (eq (car tree) 'setf)
+                (loop for (place nil) on (cdr tree) by (function cddr)
+                      thereis (and (consp place) (member (car place) '(schar char aref))
+                                   (consp (cdr place)) (eq (cadr place) var))))
+           (loop for x on tree while (consp x) thereis (%string-store-to-p (car x) var)))))
+
+(defun %declare-make-string-bindings (bindings body)
+  "(values BINDINGS BODY) of a LET with, for each binding (V (make-string ...)) that is a simple string
+   of CHARACTER (%MAKE-STRING-INIT-P), a plain lexical V no form of BODY assigns or lets a closure
+   assign, BODY declares nothing about, and BODY stores into: (declare (type (simple-array character
+   (*)) V)) in front of BODY, which is then true for as long as V lives and lets the stores go to
+   V's hoisted char[] buffer like those into a declared string, and the init made char[]-backed
+   (%MAKE-STRING-CHARS) so that buffer exists from the start. Both unchanged when there is none.
+   An init written (THE SPEC (MAKE-STRING ...)) with SPEC a simple string of CHARACTER is the same
+   thing: MAKE-STRING of a character string always answers one, so the THE is dropped for it."
+  (setf bindings
+        (mapcar (lambda (b)
+                  (if (and (consp b) (consp (cdr b)) (null (cddr b))
+                           (consp (cadr b)) (eq (car (cadr b)) 'the) (consp (cdr (cadr b)))
+                           (consp (cddr (cadr b))) (null (cdddr (cadr b)))
+                           (not (local-function-entry 'the))
+                           (%simple-string-backing-kind (cadr (cadr b)))
+                           (%make-string-init-p (caddr (cadr b))))
+                      (list (car b) (caddr (cadr b)))
+                      b))
+                bindings))
+  (let ((names (let ((own (loop for f in body
+                                while (and (consp f) (eq (car f) (quote declare)))
+                                append (loop for d in (cdr f)
+                                             when (and (consp d) (eq (car d) (quote type))
+                                                       (%simple-string-backing-kind (cadr d)))
+                                               append (copy-list (cddr d))))))
+                 ;; A store makes the string worth a buffer; so does the declaration of the variable itself, which
+                 ;; hoists the buffer for its reads too and takes the slow arm of the whole function when the string
+                 ;; has none (a source string that is only read).
+                 (loop for b in bindings
+                       when (and (consp b) (symbolp (car b)) (car b) (consp (cdr b)) (null (cddr b))
+                                 (not (special-var-p (car b)))
+                                 (%make-string-init-p (cadr b))
+                                 (or (%string-store-to-p body (car b)) (member (car b) own)))
+                         collect (car b)))))
+    (if (null names)
+        (values bindings body)
+        (let* ((mutated (find-mutated-and-captured-vars body (mapcar (function var-name) names)))
+               (declared (loop for f in body
+                               while (and (consp f) (eq (car f) (quote declare)))
+                               append (loop for d in (cdr f)
+                                            when (consp d) append (copy-list (cdr d)))))
+               ;; A variable the body declares a simple string of CHARACTER itself (a (SIMPLE-ARRAY CHARACTER (*))
+               ;; or SIMPLE-STRING declaration) gets the char[]-backed init too: the generic MAKE-STRING call's
+               ;; result has no buffer to hoist, so every store of the loop took the slow SetCharCode (4x slower than
+               ;; the same loop with no declaration). Only the init changes for it; the declaration is its own.
+               (self-declared (loop for f in body
+                                    while (and (consp f) (eq (car f) (quote declare)))
+                                    append (loop for d in (cdr f)
+                                                 when (and (consp d) (eq (car d) (quote type))
+                                                           (%simple-string-backing-kind (cadr d)))
+                                                   append (copy-list (cddr d)))))
+               (undeclared (remove-if (lambda (v) (or (member (var-name v) mutated :test (function string=))
+                                                      (member v declared)))
+                                      names))
+               (vars (append undeclared
+                             (remove-if (lambda (v) (member (var-name v) mutated :test (function string=)))
+                                        (intersection names self-declared)))))
+          (if (null vars)
+              (values bindings body)
+              (values (mapcar (lambda (b)
+                                (if (and (consp b) (member (car b) vars))
+                                    (list (car b) (%make-string-chars-form (cadr b)))
+                                    b))
+                              bindings)
+                      (if undeclared
+                          (cons `(declare (type (simple-array character (*)) ,@undeclared)) body)
+                          body)))))))
+
+(defvar *u64-let-infer-off* nil)
+
+(defun %u64-typed-use-head-p (head)
+  "True for the operators whose operands the 64-bit / fixnum lane takes as raw words: an occurrence of a
+   u64 variable as a direct operand of one of them makes no box."
+  (and (symbolp head)
+       (member head '(+ - * 1+ 1- logand logior logxor lognot ash ldb logbitp integer-length logcount
+                      < > <= >= = /= zerop))
+       (not (local-function-entry head)) (not (macrolet-shadowed-p head))
+       t))
+
+(defun %u64-tree-mentions-p (var tree)
+  (cond ((eq tree var) t)
+        ((and (consp tree) (eq (car tree) (quote quote))) nil)
+        ((consp tree) (or (%u64-tree-mentions-p var (car tree)) (%u64-tree-mentions-p var (cdr tree))))
+        (t nil)))
+
+(defun %inline-u64-param-p (op position)
+  "True when OP is a function proclaimed INLINE (with its definition recorded) whose required parameter at
+   POSITION (from 0) is declared (UNSIGNED-BYTE 64) at the head of its body: an argument written there
+   is bound to a raw word, so a u64 variable passed as it is not boxed."
+  (let ((def (and (symbolp op) op (not (local-function-entry op)) (not (macrolet-shadowed-p op))
+                  (gethash op *inline-defs*))))
+    (and def (listp (car def))
+         (let ((p (nth position (car def))))
+           (and p (symbolp p) (not (member p lambda-list-keywords))
+                (loop for f in (cdr def)
+                      while (and (consp f) (eq (car f) 'declare))
+                      thereis (loop for d in (cdr f)
+                                    thereis (and (consp d) (eq (car d) 'type) (consp (cdr d))
+                                                 (%u64-declared-type-p (cadr d))
+                                                 (member p (cddr d))))))))))
+
+(defun %u64-uses-typed-only-p (var forms)
+  "True when every occurrence of VAR in FORMS is a direct operand of a typed operator
+   (%U64-TYPED-USE-HEAD-P), after the macros in the way are expanded. A bare occurrence anywhere else (an
+   argument of an ordinary call, a returned or stored value, a binding's init, a closure's capture) makes
+   it NIL: a raw word slot would be boxed at each of those."
+  (labels ((ok (x depth)
+             (cond ((> depth 80) nil)
+                   ((eq x var) nil)
+                   ((atom x) t)
+                   ((member (car x) '(quote declare)) t)
+                   ((member (car x) '(function lambda)) (not (%u64-tree-mentions-p var x)))
+                   ((%u64-typed-use-head-p (car x))
+                    (loop for tail = (cdr x) then (cdr tail)
+                          while (consp tail)
+                          always (or (eq (car tail) var) (ok (car tail) (1+ depth)))))
+                   ((and (member (car x) '(let let*)) (consp (cdr x)) (listp (cadr x))
+                         (not (local-function-entry (car x))) (not (macrolet-shadowed-p (car x)))
+                         (loop for b in (cadr x) always (or (symbolp b) (and (consp b) (symbolp (car b)) (listp (cdr b)) (null (cddr b))))))
+                    ;; (LET ((P VAR)) (DECLARE (TYPE (UNSIGNED-BYTE 64) P)) ...): what an inline call of a function
+                    ;; with such a parameter is made into; P holds the word, VAR is not boxed for it
+                    (let ((declared (loop for f in (cddr x)
+                                          while (and (consp f) (eq (car f) 'declare))
+                                          append (loop for d in (cdr f)
+                                                       when (and (consp d) (eq (car d) 'type) (consp (cdr d))
+                                                                 (%u64-declared-type-p (cadr d)))
+                                                         append (copy-list (cddr d))))))
+                      (and (loop for b in (cadr x)
+                                 always (cond ((atom b) t)
+                                              ((eq (cadr b) var) (and (member (car b) declared) t))
+                                              (t (ok (cadr b) (1+ depth)))))
+                           (loop for f in (cddr x) always (ok f (1+ depth))))))
+                   ((and (symbolp (car x)) (car x) (not (macro-function (car x)))
+                         (gethash (car x) *inline-defs*) (listp (cdr x)) (null (cdr (last x))))
+                    (loop for tail = (cdr x) then (cdr tail)
+                          for i from 0
+                          while (consp tail)
+                          always (if (eq (car tail) var)
+                                     (%inline-u64-param-p (car x) i)
+                                     (ok (car tail) (1+ depth)))))
+                   ((and (symbolp (car x)) (car x) (not (local-function-entry (car x)))
+                         (find-macro-expander (car x)))
+                    (let ((e (ignore-errors (funcall (find-macro-expander (car x)) x))))
+                      (and e (not (eq e x)) (ok e (1+ depth)))))
+                   (t (loop for tail = x then (cdr tail)
+                            while (consp tail)
+                            always (ok (car tail) (1+ depth)))))))
+    (every (lambda (f) (ok f 0)) forms)))
+
+(defun %u64-init-bound (init)
+  "The largest value the u64 word expression INIT can take, when the 64-bit lane's plan of it shows a
+   bound below 2^62 (a right shift of a word, a mask), else NIL."
+  (ignore-errors
+   (let* ((expr (fold-typed-operand init))
+          (*u64-leaves* nil)
+          (plan (and (consp expr) (u64-plan-compound expr :mod)))
+          (b (and plan (not (eq (car plan) :leaf)) (%u64-plan-bound plan))))
+     (and b (< b (ash 1 62)) b))))
+
+(defun %declare-u64-word-bindings (bindings body)
+  "(values BINDINGS BODY) of a LET / LET* with, for each binding (V init) whose INIT is always an integer in
+   [0, 2^64) but not a fixnum (%U64-WORD-OPERAND-P: a LOGAND / LDB with a u64 mask, an unsigned-byte 64
+   element or local), for a plain lexical V that no form of BODY assigns or lets a closure assign and that BODY
+   declares nothing about: (declare (type (unsigned-byte 64) V)) in front of BODY, the declaration the
+   variable would have if written. Its slot is then a raw word instead of an object boxed as a bignum."
+  (if (or *cross-compiling* *u64-let-infer-off*)
+      (values bindings body)
+      (let* ((word-p (lambda (b)
+                      (and (consp b) (symbolp (car b)) (car b) (consp (cdr b)) (null (cddr b))
+                           (not (special-var-p (car b)))
+                           (not (keywordp (car b)))
+                           (%u64-word-operand-p (cadr b)))))
+              ;; a name with at least one init that can be 2^62 or more
+              (names (loop for b in bindings
+                           when (and (funcall word-p b)
+                                     (not (integerp (fold-typed-operand (cadr b))))
+                                     (not (fixnum-typed-p (cadr b)))
+                                     (%u64-wide-word-init-p (cadr b)))
+                             collect (car b))))
+        (if (null names)
+            (values bindings body)
+            (let* ((mutated (find-mutated-and-captured-vars body (mapcar (function var-name) names)))
+                   (declared (loop for f in body
+                                   while (and (consp f) (eq (car f) (quote declare)))
+                                   append (loop for d in (cdr f)
+                                                when (consp d) append (copy-list (cdr d)))))
+                   (vars (remove-duplicates
+                          (remove-if (lambda (v) (or (member (var-name v) mutated :test (function string=))
+                                                     (member v declared)
+                                                     (not (%u64-uses-typed-only-p
+                                                           v (append (loop for b in bindings when (consp b) collect (cadr b)) body)))
+                                                     ;; the same name bound again to something else
+                                                     (find-if (lambda (b) (and (consp b) (eq (car b) v) (not (funcall word-p b))))
+                                                              bindings)))
+                                     names))))
+              (if (null vars)
+                  (values bindings body)
+                  (values bindings
+                          (cons `(declare ,@(loop for v in vars
+                                                  for bd = (let ((bs (loop for b in bindings
+                                                                           when (and (consp b) (eq (car b) v))
+                                                                             collect (%u64-init-bound (cadr b)))))
+                                                             (and bs (every #'identity bs) (reduce #'max bs)))
+                                                  collect (if bd
+                                                              `(type (integer 0 ,bd) ,v)
+                                                              `(type (unsigned-byte 64) ,v))))
+                                body))))))))
+
+(defun %make-string-chars-form (init)
+  "(MAKE-STRING N [:INITIAL-ELEMENT C] ...), a %MAKE-STRING-INIT-P form, as (%MAKE-STRING-CHARS N C)."
+  (let ((c (getf (cddr init) :initial-element)))
+    (list '%make-string-chars (cadr init) c)))
+
+(defun %alias-occurrences (form var)
+  "Two values for the tree FORM: how many times the symbol VAR occurs in it, and how many of
+   those are the function position of a (FUNCALL VAR ...) call or the variable of a harmless
+   declaration (TYPE FUNCTION VAR), (IGNORABLE VAR), (IGNORE VAR), (DYNAMIC-EXTENT VAR))."
+  (let ((all 0) (ok 0))
+    (labels ((walk (x)
+               (cond ((eq x var) (incf all))
+                     ((atom x))
+                     ;; a quoted constant is data, not a use of VAR; it may also be circular (a macro can expand to one)
+                     ((eq (car x) 'quote))
+                     ((and (eq (car x) 'funcall) (consp (cdr x)) (eq (cadr x) var))
+                      (incf all) (incf ok)
+                      (mapc #'walk (cddr x)))
+                     ((and (eq (car x) '%check-arg-decl) (consp (cdr x)) (eq (cadr x) var))
+                      ;; the check a (DECLARE (TYPE FUNCTION VAR)) leaves: VAR is the function
+                      (incf all) (incf ok))
+                     ((eq (car x) 'declare)
+                      (dolist (spec (cdr x))
+                        (cond ((and (consp spec) (member (car spec) '(ignorable ignore dynamic-extent))
+                                    (member var spec))
+                               (let ((n (count var spec))) (incf all n) (incf ok n)))
+                              ((and (consp spec) (eq (car spec) 'type) (equal (cadr spec) 'function)
+                                    (member var (cddr spec)))
+                               (let ((n (count var (cddr spec)))) (incf all n) (incf ok n))
+                               (dolist (e (cddr spec)) (unless (eq e var) (walk e))))
+                              (t (walk spec)))))
+                     (t (loop for c on x
+                              do (walk (car c))
+                                 (when (and (cdr c) (atom (cdr c))) (walk (cdr c))))))))
+      (walk form))
+    (values all ok)))
+
+(defun %binds-function-name-p (form name)
+  "True when the tree FORM has an FLET / LABELS / MACROLET that binds the function NAME."
+  (labels ((walk (x)
+             (and (consp x)
+                  (not (eq (car x) (quote quote)))
+                  (or (and (member (car x) '(flet labels macrolet)) (consp (cdr x)) (listp (cadr x))
+                           (some (lambda (b) (and (consp b) (eq (car b) name))) (cadr x)))
+                      (loop for c on x thereis (walk (car c)))))))
+    (walk form)))
+
+(defun %resolve-function-alias-calls (bindings body)
+  "BODY with (FUNCALL V ARG...) rewritten to (FUNCALL #'F ARG...) for each binding (V #'F) of
+   BINDINGS where F is a local function in scope and V is used only as that function position
+   (so it is never assigned, closed over as a value, or rebound): the call is then a direct
+   local call, whose fixnum arguments need no box. Else BODY itself."
+  (let ((result body))
+    (dolist (b bindings)
+      (when (and (consp b) (symbolp (car b)) (car b) (consp (cdr b)) (null (cddr b))
+                 (consp (cadr b)) (eq (car (cadr b)) 'function)
+                 (consp (cdr (cadr b))) (null (cddr (cadr b)))
+                 (symbolp (cadr (cadr b))) (cadr (cadr b))
+                 (local-function-entry (cadr (cadr b)))
+                 (not (macrolet-shadowed-p (cadr (cadr b))))
+                 (not (member 'funcall *notinline-functions* :test #'equal))
+                 (not (local-function-entry 'funcall))
+                 (not (%binds-function-name-p result (cadr (cadr b)))))
+        (let ((var (car b)) (fname (cadr (cadr b))))
+          (multiple-value-bind (all ok) (%alias-occurrences result var)
+            (when (and (plusp ok) (= all ok)
+                       (not (member var (list t nil)))
+                       (not (special-var-p var)))
+              (setq result
+                    (labels ((rw (x)
+                               (cond ((atom x) x)
+                                     ((member (car x) '(declare quote)) x)
+                                     ((and (eq (car x) 'funcall) (consp (cdr x)) (eq (cadr x) var))
+                                      (list* 'funcall (list 'function fname) (mapcar #'rw (cddr x))))
+                                     ((null (cdr (last x))) (let ((r (mapcar #'rw x))) (if (every #'eq r x) x r)))
+                                     (t x))))
+                      (rw result))))))))
+    result))
+
+
+(defun %lambda-init-form (init)
+  "The (LAMBDA PARAMS . BODY) form INIT is, written as LAMBDA, #'(LAMBDA ...) or (FUNCTION (LAMBDA ...)), else NIL."
+  (cond ((and (consp init) (eq (car init) 'lambda) (consp (cdr init)) (listp (cadr init))) init)
+        ((and (consp init) (eq (car init) 'function) (consp (cdr init)) (null (cddr init))
+              (consp (cadr init)) (eq (car (cadr init)) 'lambda)
+              (consp (cdr (cadr init))) (listp (cadr (cadr init))))
+         (cadr init))))
+
+(defun %quoted-mention-p (forms var)
+  "True when a quoted constant in FORMS holds the symbol VAR: a macro that quotes its argument form
+   would show the call after it is rewritten."
+  (let ((seen (make-hash-table :test 'eq)))
+    (labels ((walk (x)
+               (and (consp x)
+                    (not (gethash x seen))
+                    (setf (gethash x seen) t)
+                    (if (eq (car x) 'quote)
+                        (%tree-mentions-p (cdr x) (list var))
+                        (or (walk (car x)) (walk (cdr x)))))))
+      (walk forms))))
+
+(defun %defines-local-macros-p (tree)
+  "True when TREE holds a MACROLET or SYMBOL-MACROLET form: what it expands to is not known before the
+   form is compiled."
+  (let ((seen (make-hash-table :test 'eq)))
+    (labels ((walk (x)
+               (and (consp x)
+                    (not (eq (car x) 'quote))
+                    (not (gethash x seen))
+                    (setf (gethash x seen) t)
+                    (or (member (car x) '(macrolet symbol-macrolet))
+                        (walk (car x))
+                        (walk (cdr x))))))
+      (and (walk tree) t))))
+
+(defun %lambda-var-visible-p (var body)
+  "True when every use of the variable VAR in the forms of BODY, after the macros in them are expanded, is the
+   function position of a (FUNCALL VAR ...) call, and the expansion shows VAR exactly as many times as the written
+   forms do: a macro that names VAR in its expansion only (an anaphoric one), or uses it as a value, or repeats a
+   form that mentions it, makes the answer NIL, as does an expansion that fails. Then the binding stays a
+   variable. The declarations at the top of BODY are not looked at (the caller has checked them)."
+  (handler-case
+      (let* ((env (%lexical-macro-environment))
+             (forms (loop for f in body unless (and (consp f) (eq (car f) 'declare)) collect f))
+             (expanded (mapcar (lambda (f) (%macroexpand-all f env)) forms)))
+        (multiple-value-bind (written-all written-ok) (%alias-occurrences forms var)
+          (declare (ignore written-ok))
+          (multiple-value-bind (all ok) (%alias-occurrences expanded var)
+            (and (= all ok) (= all written-all)
+                 (not (%quoted-mention-p expanded var))))))
+    (error () nil)))
+
+(defun %lambda-bindings-to-flet (bindings body sequential-p)
+  "Two values, BINDINGS and BODY, with every binding (V (LAMBDA ...)) of BINDINGS whose variable V BODY uses
+   only as the function position of (FUNCALL V ...) turned into a local function: the binding is dropped, BODY is
+   wrapped in an FLET of the lambda, and each (FUNCALL V ARG...) becomes a call of it. A call through a variable
+   built a closure and went through a function lookup and a generic invoke on every call; a local function is a
+   direct call, and the closure is only built if something else needs it. V must not be special, and no other
+   binding of the same LET may be named in the lambda (the FLET sits inside the LET, where the siblings are
+   visible, and the lambda must not see them). Returns the arguments unchanged when nothing qualifies."
+  (if (or (member 'funcall *notinline-functions* :test #'equal)
+          (local-function-entry 'funcall)
+          (not (listp bindings))
+          ;; A special declaration of the body does not reach the init forms. As a local function of
+          ;; the FLET the lambda would be inside it and read the dynamic binding.
+          (loop for f in body
+                while (or (stringp f) (and (consp f) (eq (car f) 'declare)))
+                thereis (and (consp f) (assoc 'special (cdr f)) t)))
+      (values bindings body)
+      (let ((defs '()) (new-bindings '()) (rewritten body))
+        (dolist (b bindings)
+          (let ((lam (and (consp b) (symbolp (car b)) (car b) (consp (cdr b)) (null (cddr b))
+                          (%lambda-init-form (cadr b)))))
+            (if (and lam
+                     (not (member (car b) (list t nil)))
+                     (not (special-var-p (car b)))
+                     (not (constantp (car b)))
+                     ;; a macro or symbol macro in the lambda can read a name the body binds again
+                     ;; around a call
+                     (not (%let-subst-hidden-reads-p (cdr lam)))
+                     (not (%defines-local-macros-p (cdr lam)))
+                     ;; a second binding of the name is the variable the body sees
+                     (= 1 (count (car b) bindings :key (lambda (o) (if (consp o) (car o) o))))
+                     ;; and a later init of a LET* can read V through a macro
+                     (notany (lambda (o)
+                               (and sequential-p (consp o) (%let-subst-hidden-reads-p (cdr o))))
+                             (cdr (member b bindings :test #'eq)))
+                     (let ((siblings (loop for o in bindings
+                                           for v = (if (consp o) (car o) o)
+                                           unless (eq o b) collect v)))
+                       (notany (lambda (s) (%tree-mentions-p lam (list s))) siblings))
+                     ;; a later init of a LET* that mentions V (a call of it, say) is outside BODY, where the
+                     ;; rewrite is made: the binding stays
+                     (notany (lambda (o) (and (consp o) (not (eq o b)) (%tree-mentions-p (cdr o) (list (car b)))))
+                             bindings)
+                     (multiple-value-bind (all ok) (%alias-occurrences rewritten (car b))
+                       (and (plusp ok) (= all ok)
+                            (%lambda-var-visible-p (car b) rewritten))))
+                (let* ((var (car b))
+                       (fname (make-symbol (concatenate 'string "LET-LAMBDA-" (symbol-name var)))))
+                  (push (list* fname (cadr lam) (cddr lam)) defs)
+                  (setq rewritten
+                        (labels ((rw (x)
+                                   (cond ((atom x) x)
+                                         ((eq (car x) 'quote) x)
+                                         ((eq (car x) 'declare)
+                                          (cons 'declare
+                                                (loop for spec in (cdr x)
+                                                      for kept = (if (and (consp spec) (member (car spec) '(ignorable ignore dynamic-extent type))
+                                                                          (member var spec))
+                                                                     (let ((rest (remove var spec)))
+                                                                       (if (member (car spec) '(type)) (and (cddr rest) rest) (and (cdr rest) rest)))
+                                                                     spec)
+                                                      when kept collect kept)))
+                                         ((and (eq (car x) '%check-arg-decl) (consp (cdr x)) (eq (cadr x) var))
+                                          nil)
+                                         ((and (eq (car x) 'funcall) (consp (cdr x)) (eq (cadr x) var))
+                                          (cons fname (mapcar #'rw (cddr x))))
+                                         ((null (cdr (last x))) (mapcar #'rw x))
+                                         (t x))))
+                          (mapcar #'rw rewritten))))
+                (push b new-bindings))))
+        (if (null defs)
+            (values bindings body)
+            (let* ((decls (loop for f in rewritten
+                                while (and (consp f) (eq (car f) 'declare))
+                                collect f))
+                   (forms (nthcdr (length decls) rewritten)))
+              (values (nreverse new-bindings)
+                      (append decls (list `(flet ,(nreverse defs) ,@forms)))))))))
 
 (defun compile-let (bindings body sequential-p &optional boolean-tail)
   "Compile (let/let* ...), wrapping the result in a debug scope so its lexical
@@ -3982,6 +4985,11 @@
     (when split
       (return-from compile-let
         (compile-let (car split) (cdr split) t boolean-tail))))
+  (unless sequential-p
+    (multiple-value-setq (bindings body) (%declare-make-string-bindings bindings body)))
+  (multiple-value-setq (bindings body) (%declare-u64-word-bindings bindings body))
+  (setq body (%resolve-function-alias-calls bindings body))
+  (multiple-value-setq (bindings body) (%lambda-bindings-to-flet bindings body sequential-p))
   (let ((result (let ((*function-safety* (or (body-declared-safety body) *function-safety*)))
                   (%compile-let bindings body sequential-p boolean-tail))))
     (if *emit-source-lines*
@@ -4124,7 +5132,12 @@
    is a statement, and there is no value form for it to precede."
   (when real-body
     (let ((checks (simple-decl-check-forms body let-bound-names)))
-      (when checks (setq real-body (append checks real-body)))))
+      (when checks (setq real-body (append checks real-body))))
+    (let ((decls (loop for f in body while (and (consp f) (eq (car f) 'declare)) collect f)))
+      (when decls
+        (let* ((required (loop for b in binding-info unless (third b) collect (first b)))
+               (wrapped (%scope-assigned-array-params (append decls real-body) required)))
+          (setq real-body (nthcdr (length decls) wrapped))))))
   (let* ((vals (%let-body-scope-values body binding-info let-bound-names needs-boxing
                                        mutated special-syms declared-specials
                                        sequential-p))
@@ -4144,11 +5157,16 @@
     ;; the numeric-array table handles a shadow.
     (multiple-value-bind (backing aliases)
         (%alias-array-backing-bindings
-         (let ((declared (extract-array-backing-locals body)))
+         (let* ((declared (extract-array-backing-locals body))
+                (bits (extract-bit-backing-locals body)))
            (append declared
                    (infer-array-backing-bindings
-                    binding-info mutated body declared)))
+                    binding-info mutated body declared)
+                   (%mark-made-bit-entries bits binding-info)
+                   (remove-if (lambda (e) (find (first e) bits :key (function first) :test (function string=)))
+                              (infer-bit-backing-bindings binding-info mutated body))))
          binding-info mutated body)
+    (%note-literal-string-bindings binding-info mutated needs-boxing body)
     (let* ((sbacking (let ((declared (extract-struct-backing-locals body)))
                        (append declared
                                (infer-struct-backing-bindings binding-info mutated body declared))))
@@ -4184,7 +5202,10 @@
                     (struct-backing-prologue sbacking)
                     (unswitch-array-backing (remove-if #'%raw-array-entry-p
                                                        (append backing aliases))
-                                            real-body emit-body sbacking))))))))
+                                            real-body emit-body
+                                            ;; An entry guarded at its access is not the same array for the
+                                            ;; whole loop: no test at the head can stand for it.
+                                            (remove-if (function struct-backing-assigned) sbacking)))))))))
 
 (defvar *let-backing-sources* '()
   "Alist (BINDING-KEY . ENTRY) for the LET being compiled: the bindings whose
@@ -4264,7 +5285,14 @@
                                                     (eq (cdar e) (fourth b))))
                                    *let-backing-sources*)))
                 (decl (%declared-type-spec body var)))
-            (when (and src (or (eq decl :none) (eq decl (fourth src))))
+            (when (and src (or (eq decl :none) (eq decl (fourth src)))
+                       ;; The source is a variable the body assigns (its array is fetched again at each
+                       ;; assignment): the alias is the same instance only while nothing in this LET assigns
+                       ;; the source, in a binding or in the body (the expansion of INCF / DECF of a slot).
+                       (or (not (struct-backing-assigned src))
+                           (null (find-mutated-and-captured-vars
+                                  (append body (mapcar (function second) binding-info))
+                                  (list (first src))))))
               (push (list* (var-name var) (fourth b) (third src) (fourth src)
                            (fifth src) (nthcdr 5 src))
                     aliases))))))
@@ -4292,6 +5320,7 @@
        (let ((e (assoc (var-name init) (cstate-array-backing-locals)
                        :test #'string=)))
          (and e
+              (not (eq (fourth e) :bit))
               (eq (lookup-local init) (second e))
               (not (boxed-var-p init))
               e))))
@@ -4505,6 +5534,20 @@
                      (%induction-signed ,v ,sign ,typed)
                      ,generic)))))))
 
+(defun compile-induction-limit-version (expr)
+  "(%INDUCTION-LIMIT-VERSION N EXP): EXP, a DO counted up to the variable N. When N has no known range, is a lexical
+   variable that EXP neither assigns nor captures and is not a special variable, the loop is compiled twice: once
+   with N declared FIXNUM, entered when N is a fixnum, and once as written."
+  (destructuring-bind (lim exp) (cdr expr)
+    (cond ((or (not (lookup-local lim)) (expr-int-range lim) (fixnum-exact-p lim)
+               (boxed-var-p lim) (global-special-p lim) (nth-value 1 (lookup-symbol-macro lim))
+               (find-mutated-and-captured-vars (list exp) (list (var-name lim))))
+           (compile-expr exp))
+          (t (compile-expr
+              `(if (typep ,lim 'fixnum)
+                   (locally (declare (fixnum ,lim)) ,exp)
+                   ,exp))))))
+
 (defun compile-induction-signed (expr)
   (destructuring-bind (v sign form) (cdr expr)
     (let ((*induction-delta-signs* (if (lookup-local v)
@@ -4538,6 +5581,10 @@
    storing (*INDUCTION-OVERFLOW-EXITS*). Only when the step has an exit form
    that does not read VAR, nothing captures VAR, and VAR has no declared type."
   (destructuring-bind (&optional var delta limit inclusive &rest more) (cdr spec)
+    ;; A LIMIT that names a constant (a DEFCONSTANT or a symbol macro of an integer) is the integer it stands for.
+    (let ((f (and limit (symbolp limit) (not (assoc limit binding-info :test #'eq))
+                  (fold-constant-symbol limit))))
+      (when (integerp f) (setq limit f)))
     (let ((b (and (symbolp var) var (assoc var binding-info :test #'eq)))
           (rd (cond ((integerp delta) (and (/= delta 0) (cons delta delta)))
                     ((member :until-equal more) nil)
@@ -4732,16 +5779,223 @@
                     (let ((r (expr-int-range (second b))))
                       (and (eql (car r) (cdr r)) (car r)))))))))))
 
+(defun %maybe-guard-split (vars bindings body real-body sequential-p boolean-tail)
+  "The LET rewritten as a pair of copies of its body chosen by a guard on the values of VARS, or NIL.
+   VARS are undeclared variables the body only steps (INCF / DECF by a small constant) whose init is only
+   known to fit int64. Each init is evaluated once into a FIXNUM temporary (a long slot: no box is made
+   for it). When every temporary is within +AVT-STEP-INIT-BOUND+, the first copy binds the variables
+   declared FIXNUM (long slots), as for any step counter that starts small; otherwise the second copy runs,
+   the body as written over variables bound to the same values. Both copies are the same code, so the
+   answer is the same. NIL when a declaration of the body names one of the variables."
+  (declare (ignorable real-body))
+  (when (and vars (not sequential-p) (not boolean-tail) (not *in-guard-split*)
+             (< (%form-size body 401) 401)
+             (every (lambda (v) (and (symbolp v) v)) vars))
+    (let ((rest body) (decls '()))
+      (loop while (and (consp rest) (consp (car rest)) (eq (caar rest) 'declare))
+            do (push (pop rest) decls))
+      (setf decls (nreverse decls))
+      (when (and rest
+                 (notany (lambda (v) (%tree-mentions-p decls (list v))) vars))
+        (let* ((bound +avt-step-init-bound+)
+               (temps (mapcar (lambda (v) (gensym (symbol-name v))) vars))
+               (new-bindings
+                 (mapcar (lambda (b)
+                           (let* ((name (if (consp b) (car b) b))
+                                  (pos (position name vars)))
+                             (if pos
+                                 (list (nth pos temps) (and (consp b) (cadr b)))
+                                 b)))
+                         bindings)))
+          `(let ,new-bindings
+             (declare (type fixnum ,@temps))
+             ,@decls
+             (if (and ,@(mapcar (lambda (tmp) `(<= ,(- bound) ,tmp ,bound)) temps))
+                 (let ,(mapcar #'list vars temps)
+                   (declare (type fixnum ,@vars))
+                   ,@rest)
+                 (let ,(mapcar #'list vars temps)
+                   ,@rest))))))))
+
+(defvar *in-dim-guard* nil
+  "True while a LET rewritten by %MAKE-ARRAY-DIM-GUARD is being compiled: no second rewrite inside it.")
+
+(defun %make-array-dim-guard (bindings body sequential-p)
+  "The LET rewritten with a guard on the dimension of its (MAKE-ARRAY D :ELEMENT-TYPE 'T ...) inits, or NIL.
+   D is a plain variable of no known type, so the result might be an array of any rank (D could hold a list of
+   dimensions) and the arrays are not known: every AREF of them is generic and boxes the element. When D is a
+   fixnum, which is the case a program means, the first copy of the LET binds a FIXNUM variable of the same value
+   as D for the dimension, which makes the arrays rank-1 simple arrays of a known element type; otherwise the
+   second copy is the LET as written. Both copies are the same code, so the answer is the same. NIL for a LET*,
+   when no init has that shape, when D is a special, is assigned, or is named by a declaration of the body, or for
+   a large body."
+  (when (and (not sequential-p) (not *in-dim-guard*) (not *in-guard-split*)
+             (< (%form-size body 401) 401))
+    (let ((dims '()))
+      (dolist (b bindings)
+        (when (and (consp b) (consp (cdr b)))
+          (let ((init (cadr b)))
+            (when (and (consp init) (eq (car init) 'make-array)
+                       (not (local-function-entry 'make-array))
+                       (consp (cdr init))
+                       (let ((d (cadr init)))
+                         (and (symbolp d) d (not (keywordp d)) (not (eq d t))
+                              (not (global-special-p d))
+                              ;; the guard reads D before every init: nothing evaluated ahead of
+                              ;; this MAKE-ARRAY may give it another value
+                              (not (boxed-var-p d))
+                              (loop for before in bindings
+                                    until (eq before b)
+                                    never (and (consp before) (consp (cdr before))
+                                               (let ((form (cadr before)))
+                                                 (or (%let-subst-hidden-reads-p form)
+                                                     (%tree-mentions-p
+                                                      (if (and (consp form) (eq (car form) 'make-array)
+                                                               (consp (cdr form)) (eq (cadr form) d))
+                                                          (cddr form)
+                                                          form)
+                                                      (list d))))))
+                              (not (fixnum-typed-p d))
+                              (not (nth-value 1 (lookup-symbol-macro d)))))
+                       ;; a constant :ELEMENT-TYPE that is the only thing deciding the array's type
+                       (loop for tail on (cddr init) by #'cddr
+                             thereis (and (symbolp (car tail)) (string= (symbol-name (car tail)) "ELEMENT-TYPE")
+                                          (consp (cdr tail)) (consp (cadr tail)) (eq (car (cadr tail)) 'quote))))
+              (pushnew (cadr init) dims)))))
+      (when (and dims
+                 (null (find-mutated-and-captured-vars (append (mapcar (lambda (b) (and (consp b) (cdr b))) bindings) body)
+                                                       (mapcar #'var-name dims)))
+                 (let ((rest body))
+                   (loop while (and (consp rest) (consp (car rest)) (eq (caar rest) 'declare)) do (pop rest))
+                   (notany (lambda (d) (%tree-mentions-p (ldiff body rest) (list d))) dims)))
+        (let* ((dims (reverse dims))
+               (temps (mapcar (lambda (d) (gensym (symbol-name d))) dims))
+               (fast-bindings
+                 (mapcar (lambda (b)
+                           (let ((init (and (consp b) (consp (cdr b)) (cadr b))))
+                             (if (and (consp init) (eq (car init) 'make-array) (consp (cdr init))
+                                      (member (cadr init) dims))
+                                 (list* (car b) (list* 'make-array (nth (position (cadr init) dims) temps) (cddr init))
+                                        (cddr b))
+                                 b)))
+                         bindings)))
+          `(let ,(mapcar #'list temps dims)
+             (if (and ,@(mapcar (lambda (tmp) `(typep ,tmp 'fixnum)) temps))
+                 (let ,(mapcar #'list temps temps)
+                   (declare (type fixnum ,@temps))
+                   (let ,fast-bindings ,@body))
+                 (let ,bindings ,@body))))))))
+
+(defun %literal-typed-array-init-p (init)
+  "True for (MAKE-ARRAY ... :ELEMENT-TYPE 'SPEC) with a quoted SPEC other than T: the one form whose binding a
+   later binding of the same LET can use for type inference (the element type is the variable's type)."
+  (and (consp init) (eq (car init) 'make-array)
+       (not (local-function-entry 'make-array))
+       (not (macrolet-shadowed-p 'make-array))
+       (loop for tail on (cddr init) by #'cddr
+             thereis (and (eq (car tail) :element-type) (consp (cdr tail))
+                          (let ((spec (cadr tail)))
+                            (and (consp spec) (eq (car spec) 'quote) (consp (cdr spec))
+                                 (not (eq (cadr spec) t))))))))
+
+(defun %let*-nested-form (bindings body &optional (sequential-p t))
+  "The LET* BINDINGS BODY as nested single-binding LETs, each with the declarations of its variable, when a
+   later init reads an earlier variable that has a type declaration: (let* ((h (aref v i)) (s (ash h 24))) (declare
+   (type (unsigned-byte 8) h)) ...). The inits of a LET* see their earlier siblings, which the range
+   analyses of a parallel LET cannot assume, so S stayed a boxed variable of unknown range; as nested LETs
+   each init is evaluated in the scope with the declared H bound, and each variable is analysed on its own. Same
+   meaning. NIL (no change) for anything else: a special, a declaration of another kind or of a variable this
+   LET* does not bind.
+   Also, with or without declarations, when a binding is (MAKE-ARRAY ... :ELEMENT-TYPE 'SPEC) and a later binding
+   follows (the accumulator next to the array it sums): the array variable is then in scope of the later
+   variable's analysis, which is what lets it be a native number. A parallel LET (SEQUENTIAL-P false) is nested the
+   same way only when no init mentions any variable the LET binds (it would read the outer binding of that
+   name), where the two forms mean the same."
+  (let ((rest body) (decls '()))
+    (loop while (and (consp rest) (consp (car rest)) (eq (caar rest) 'declare))
+          do (push (pop rest) decls))
+    (setf decls (nreverse decls))
+    (let* ((names (mapcar (lambda (b) (if (consp b) (car b) b)) bindings))
+           (specs (loop for d in decls append (copy-list (cdr d))))
+           (typed '()) (per-var '()) (global '())
+           (array-first (loop for tail on bindings
+                              thereis (and (cdr tail) (consp (car tail)) (consp (cdar tail))
+                                           (%literal-typed-array-init-p (cadar tail))))))
+      (when (and (or decls array-first)
+                 (or sequential-p
+                     (and array-first
+                          (notany (lambda (b) (and (consp b) (consp (cdr b))
+                                                   (%let-subst-hidden-reads-p (cadr b))))
+                                  bindings)
+                          (= (length names) (length (remove-duplicates names)))
+                          (notany (lambda (b) (and (consp b) (consp (cdr b))
+                                                   (%tree-mentions-p (cadr b) names)))
+                                  bindings)))
+                 (every (lambda (n) (and (symbolp n) n)) names)
+                 (notany (lambda (n) (global-special-p n)) names))
+        (dolist (s specs)
+          (cond ((not (and (consp s) (symbolp (car s)) (listp (cdr s)) (null (cdr (last s))))) (return-from %let*-nested-form nil))
+                ((eq (car s) 'optimize) (push s global))
+                ((member (car s) '(ignore ignorable))
+                 (dolist (v (cdr s))
+                   (unless (member v names) (return-from %let*-nested-form nil))
+                   (push (cons v (list (car s) v)) per-var)))
+                ((eq (car s) 'type)
+                 (dolist (v (cddr s))
+                   (unless (member v names) (return-from %let*-nested-form nil))
+                   (push v typed)
+                   (push (cons v (list 'type (cadr s) v)) per-var)))
+                ((member (car s) '(special dynamic-extent inline notinline ftype declaration))
+                 (return-from %let*-nested-form nil))
+                (t ;; (TYPE-NAME VAR...)
+                 (dolist (v (cdr s))
+                   (unless (member v names) (return-from %let*-nested-form nil))
+                   (push v typed)
+                   (push (cons v (list (car s) v)) per-var)))))
+        ;; some later init mentions an earlier typed variable
+        (when (multiple-value-bind (mutated captured)
+                   (find-mutated-and-captured-vars rest (mapcar #'var-name names))
+                 (or (and array-first (null (intersection mutated captured :test #'string=)))
+                     (and (null mutated)
+                          (loop for tail on bindings
+                                for b = (car tail)
+                                for v = (if (consp b) (car b) b)
+                                thereis (and (member v typed)
+                                             (some (lambda (later) (and (consp later) (cdr later)
+                                                                        (%tree-mentions-p (cadr later) (list v))))
+                                                   (cdr tail)))))))
+          (let ((form `(progn ,@rest)))
+            (loop for b in (reverse bindings)
+                  for v = (if (consp b) (car b) b)
+                  do (setf form `(let (,b)
+                                   (declare ,@(reverse (loop for e in per-var when (eq (car e) v) collect (cdr e))))
+                                   ,form)))
+            ;; the OPTIMIZE declarations on the outermost LET
+            (when global
+              (setf form `(locally (declare ,@(reverse global)) ,form)))
+            form))))))
+
 (defun %compile-let (bindings body sequential-p &optional boolean-tail)
   "Compile (let bindings body...) or (let* bindings body...)."
   (warn-unknown-declared-types body)
+  (let ((guarded (and (not boolean-tail) (%make-array-dim-guard bindings body sequential-p))))
+    (when guarded
+      (return-from %compile-let (let ((*in-dim-guard* t)) (compile-form guarded)))))
+  (when (and (cdr bindings) (not boolean-tail))
+    (let ((nested (%let*-nested-form bindings body sequential-p)))
+      (when nested
+        (return-from %compile-let (compile-form nested)))))
   (let ((no-raw '()))
-    (loop
-      (multiple-value-bind (instrs failed)
-          (%compile-let-1 bindings body sequential-p boolean-tail no-raw)
-        (if failed
-            (setf no-raw (append failed no-raw))
-            (return instrs))))))
+    (block compile-let
+      (let ((split (catch '%let-guard-split
+                     (loop
+                       (multiple-value-bind (instrs failed)
+                           (%compile-let-1 bindings body sequential-p boolean-tail no-raw)
+                         (if failed
+                             (setf no-raw (append failed no-raw))
+                             (return-from compile-let instrs)))))))
+        (let ((*in-guard-split* t))
+          (compile-form split))))))
 
 (defun %raw-array-init-shape (init)
   "KIND and length N when INIT is (MAKE-ARRAY N :ELEMENT-TYPE 'SPEC) with a literal
@@ -4804,6 +6058,8 @@
                                      :test #'string=))))))
            (walk (form)
              (or (atom form)
+                 ;; Quoted data may be circular, and is no code (VAR may occur in it, as OK-PARENT-P allows).
+                 (and (symbolp (car form)) (string= (symbol-name (car form)) "QUOTE"))
                  (and (symbolp (car form))
                       (string= (symbol-name (car form)) "MACROLET")
                       (consp (cdr form))
@@ -4841,6 +6097,8 @@
   (let ((total 0) (allowed 0) (stores 0))
     (labels ((walk (x)
                (cond ((eq x key) (incf total))
+                     ;; (:load-const OBJ) holds a data literal, which may be circular; it is never SIL.
+                     ((and (consp x) (eq (car x) :load-const)) nil)
                      ((consp x) (walk (car x)) (walk (cdr x))))))
       (walk instrs))
     (loop for tail on instrs
@@ -4953,8 +6211,14 @@
            (scan-forms (if sequential-p
                            (append (remove nil (mapcar #'second parsed)) real-body)
                            real-body))
+           ;; The LET's own frame is pushed after this walk; the walk sees it here, so an
+           ;; environment macro in the body is expanded as it will be at code generation.
            (mc (multiple-value-list
-                (find-mutated-and-captured-vars scan-forms (mapcar #'var-name var-names))))
+                (let ((*lexical-decl-frames*
+                        (if sequential-p *lexical-decl-frames*
+                            (%push-decl-frame :let binding-info body)))
+                      (*fmc-frames-trusted* (not sequential-p)))
+                  (find-mutated-and-captured-vars scan-forms (mapcar #'var-name var-names)))))
            (mutated (first mc))
            (captured (second mc))
            (needs-boxing (progn (%struct-let-census var-names scan-forms mutated captured)
@@ -4977,9 +6241,13 @@
            ;; one integer range is declared that type (see
            ;; %ASSIGNED-BINDING-DECLARATIONS), before anything below reads the
            ;; declarations.
+           (*avt-wide-step-vars* (list nil))
            (avt (multiple-value-list
                  (%assigned-binding-declarations binding-info body real-body mutated
                                                  captured sequential-p)))
+           (guard-split (%maybe-guard-split (car *avt-wide-step-vars*) bindings body real-body
+                                            sequential-p boolean-tail))
+           (guard-throw (when guard-split (throw '%let-guard-split guard-split)))
            (body (if (first avt) (cons `(declare ,@(first avt)) body) body))
            (body (let ((sum-vars (%sum-var-fixnum-declarations
                                   binding-info sequential-p body real-body
@@ -5020,7 +6288,8 @@
            ;; (EXTRACT-SMALL-INT-LOCALS) and is what EXPR-INT-RANGE answers for
            ;; it, so a product of two such variables still has to be proven to
            ;; fit before it is computed raw.
-           (fx-decl-names (append (extract-fixnum-locals body)
+           (fx-exact-names (extract-fixnum-locals body))
+           (fx-decl-names (append fx-exact-names
                                   (mapcar #'car (extract-small-int-locals body))))
            (fx-rep-names
              (when fx-decl-names
@@ -5056,7 +6325,14 @@
                                    ;; the slot takes the unboxed init (a non-fixnum value
                                    ;; signals there, as the declaration says it must), and the
                                    ;; counter stops being a Fixnum made per iteration.
-                                   (and (symbolp (second b)) (second b)
+                                   (and (second b)
+                                        (or (symbolp (second b))
+                                            ;; A compound init of a variable declared exactly
+                                            ;; FIXNUM: the slot takes the checked unbox of the
+                                            ;; value, which signals the declaration's TYPE-ERROR
+                                            ;; for a non-fixnum, as the binding check would.
+                                            (and (consp (second b))
+                                                 (member nm fx-decl-names :test #'string=)))
                                         (%native-int-use-p (first b) real-body))))
                        collect nm into acc
                        and do (push (cons nm t) earlier)
@@ -5149,7 +6425,7 @@
                      when (and (not (third b)) (second b)
                                (member nm dec-decl-names :test #'string=)
                                (not (member nm captured :test #'string=))
-                               ;; Strong trigger only: a bare #m literal init is
+                               ;; Strong trigger only: a bare decimal literal init is
                                ;; still on the standard tower, and a sibling init
                                ;; in a LET* does not see this LET's declarations,
                                ;; so a weak test would declare a Decimal slot for
@@ -5252,7 +6528,10 @@
                              (setf init-instrs
                                    (append init-instrs
                                            `((:declare-local ,key "Int64")
-                                             ,@(let ((*slot-init-checked* (and init-form (symbolp init-form)
+                                             ,@(let ((*slot-init-checked* (and init-form
+                                                                       (or (symbolp init-form)
+                                                                           (and (consp init-form)
+                                                                                (member nm fx-decl-names :test #'string=)))
                                                                        (not (fixnum-wrap-typed-p init-form)))))
                                                  (compile-int-slot-init init-form))
                                              (:stloc ,key)
@@ -5375,7 +6654,9 @@
                          (append (binding-keys-named binding-info long-rep-names)
                                  (cstate-long-locals))
                          +cs-native-double-locals+
-                         (append (binding-keys-named binding-info double-rep-names)
+                         (append (unless sequential-p
+                                   (%nonneg-double-keys binding-info double-rep-names mutated))
+                                 (binding-keys-named binding-info double-rep-names)
                                  (cstate-native-double-locals))
                          +cs-native-single-locals+
                          (append (binding-keys-named binding-info single-rep-names)
@@ -5464,9 +6745,17 @@
                   (*decimal-locals* *decimal-locals*)
                   ;; Extended/shadowed incrementally as bindings are processed
                   ;; so each init sees exactly the earlier siblings' slots.
-                  (*cstate* *cstate*))
+                  (*cstate* *cstate*)
+                  ;; The names bound so far, for a macro expanded in a later init form.
+                  (outer-earlier-vars *let*-earlier-vars*)
+                  (*let*-earlier-vars* *let*-earlier-vars*))
               ;; Bind one at a time; compile init THEN extend scope
               (loop for b in binding-info
+                    for earlier on binding-info
+                    do (setf *let*-earlier-vars*
+                             (append (reverse (mapcar (function first)
+                                                      (ldiff binding-info earlier)))
+                                     outer-earlier-vars))
                     do (let ((var (first b))
                              (init-form (second b))
                              (is-special (third b))
@@ -5540,7 +6829,17 @@
                                       (simd-kind (cdr (assoc (var-name var) simd-rep
                                                              :test #'string=)))
                                       (init-code (cond
-                                                   (long-rep-p (compile-expr-to-long init-form))
+                                                   (long-rep-p
+                                                    ;; Checked as in the LET branch above; at
+                                                    ;; safety 0 the declaration is trusted.
+                                                    (let ((*slot-init-checked*
+                                                            (and init-form
+                                                                 (or (symbolp init-form)
+                                                                     (member (var-name var) fx-decl-names
+                                                                             :test #'string=))
+                                                                 (not (compiling-at-safety-0-p))
+                                                                 (not (fixnum-wrap-typed-p init-form)))))
+                                                      (compile-expr-to-long init-form)))
                                                    (nfk (compile-float-native-value init-form nfk))
                                                    (dec-rep-p (compile-decimal-native-value init-form))
                                                    (chr-rep-p (compile-char-native-value init-form))
@@ -5786,6 +7085,15 @@
                 (and e (not (eq (cadr e) var))))))
         ((atom form) nil)
         ((eq (car form) 'quote) nil)
+        ;; (ACCESSOR OBJECT) of a structure slot: its type is the slot's, whatever OBJECT is (a variable of
+        ;; this LET declared a structure type, for one), so naming OBJECT does not make the value depend
+        ;; on the type this walk is deciding.
+        ((and (symbolp (car form)) (car form) (consp (cdr form)) (null (cddr form))
+              (symbolp (cadr form)) (cadr form)
+              (boundp '*struct-accessor-types*)
+              (gethash (car form) *struct-accessor-types*)
+              (not (local-function-entry (car form))))
+         nil)
         (t (or (%avt-bound-other-p (car form) var allowed)
                (%avt-bound-other-p (cdr form) var allowed)))))
 
@@ -5794,6 +7102,7 @@
   (cond ((null syms) nil)
         ((symbolp form) (and form (member form syms :test #'eq) t))
         ((atom form) nil)
+        ((%quote-form-p form) (%quoted-data-find (lambda (a) (and a (symbolp a) (member a syms :test #'eq))) (cdr form)))
         (t (or (%avt-mentions-any-p (car form) syms) (%avt-mentions-any-p (cdr form) syms)))))
 
 (defparameter +avt-binder-heads+
@@ -5940,10 +7249,14 @@
                       (lambda (sym val0)
                         (when (eq sym var)
                          (let* ((val (%avt-expand-temps val0))
-                                (inner-floats (%avt-inner-float-vars
+                                (inner-floats (let ((*float-assumed* (append (%float-siblings-assumed binding-info) (cons (cons var kind) *float-assumed*))))
+                                                ;; The variable being checked is taken to be of KIND here too: an inner
+                                                ;; variable bound from it ((let ((d (- x mean))) (setq mean (+ mean d))))
+                                                ;; is of that kind by the same induction as the assignment.
+                                                (%avt-inner-float-vars
                                                (lambda (init)
                                                  (cond ((single-float-typed-p init) :single)
-                                                       ((double-float-typed-p init) :double))))))
+                                                       ((double-float-typed-p init) :double)))))))
                           (if (or (and (%avt-bound-other-p val var (append (mapcar #'car (%float-siblings-assumed binding-info))
                                                                            (mapcar #'car inner-floats)
                                                                            (mapcar #'car (%avt-inner-ranges))))
@@ -6074,6 +7387,18 @@
         for p = (find (car e) params :key #'var-name :test #'string=)
         when p collect (cons (cdr (assoc p local-keys)) (cdr e))))
 
+(defun %nonneg-double-keys (binding-info double-rep-names mutated)
+  "The (:NONNEG . SLOT-KEY) entries for the native-double bindings of a parallel LET that are never assigned and are
+   bound to a form that cannot be negative, so that (SQRT var) in the body is a double (%DOUBLE-NONNEG-P). A LET*
+   notes the same when it installs each binding; a typed LET* reaches here as nested LETs (%LET*-NESTED-FORM)."
+  (loop for b in binding-info
+        for nm = (var-name (first b))
+        when (and (second b) (not (third b))
+                  (member nm double-rep-names :test #'string=)
+                  (not (member nm mutated :test #'string=))
+                  (%double-nonneg-p (second b)))
+          collect (cons :nonneg (fourth b))))
+
 (defun binding-keys-named (binding-info names)
   "The slot keys of the BINDING-INFO entries whose variable name is in NAMES.
    Bridges the name-keyed representation analyses (long-rep-names etc., which are
@@ -6160,24 +7485,255 @@
    with SYMBOL's DynamicBindings.Push. TAIL-INSTRS is what the last special
    binding is followed by.
 
-   The regions nest, one per special binding, rather than one region around all
-   of them. A LET* evaluates each init form in the scope of the earlier
-   bindings, so an init that exits non-locally -- a THROW, a RETURN-FROM, an
-   error -- leaves the bindings made before it live. With a single region opened
-   after the last push, that exit escaped before the region was entered and the
-   earlier bindings were never popped: the dynamic stack kept an entry nobody
-   would remove, and every later read of that variable, for the rest of the
-   thread, saw the abandoned value.
+   One special binding gets a region of its own that pops it. Two or more share
+   one region that opens BEFORE the first of them, with the depth of the binding
+   stack taken at that point, and its cleanup unbinds down to that depth: an
+   init that exits non-locally -- a THROW, a RETURN-FROM, an error -- leaves
+   the region having undone exactly the bindings pushed so far, however many
+   that was, and a binding made before the region opened is never touched. (A
+   region opened after the last push would miss the earlier bindings when a
+   later init exits; that is why this once nested one region per binding, each
+   paying its own cleanup call.)
 
    With no special bindings this is the plain instruction sequence -- the same
    one COMPILE-LET-WITH-SPECIALS produces for that case, peephole included -- so
    an ordinary LET* is unchanged."
-  (if (null segments)
-      (eliminate-single-ref-locals (append tail-instrs body-instrs) body-instrs)
-      (let ((inner (append tail-instrs body-instrs)))
-        (dolist (seg segments inner)
-          (setq inner (append (car seg) (%wrap-special-pop (cdr seg) inner)))))))
+  (cond
+    ((null segments)
+     (eliminate-single-ref-locals (append tail-instrs body-instrs) body-instrs))
+    ((null (cdr segments))
+     (let ((inner (append tail-instrs body-instrs)))
+       (dolist (seg segments inner)
+         (setq inner (append (car seg) (%wrap-special-pop (cdr seg) inner))))))
+    (t
+     (let ((result-key (gen-local "SRES"))
+           (depth-key (gen-local "BDEPTH")))
+       `((:declare-local ,depth-key "Int32")
+         (:call "DynamicBindings.BindDepth")
+         (:stloc ,depth-key)
+         (:declare-local ,result-key "LispObject")
+         (:begin-exception-block)
+         ,@(loop for seg in (reverse segments) append (car seg))
+         ,@tail-instrs
+         ,@body-instrs
+         (:stloc ,result-key)
+         (:begin-finally-block)
+         (:ldloc ,depth-key)
+         (:call "DynamicBindings.UnbindTo")
+         (:end-exception-block)
+         (:ldloc ,result-key))))))
 
 (defun compile-let-star (bindings body)
   "Compile let* by delegating to compile-let with sequential flag."
   (compile-let bindings body t))
+
+;;; A parameter declared an array that the body also assigns (the swap of a source and a destination grid in
+;;; a stencil: (rotatef src dst)) does not have its element buffer fetched once: the buffer was taken from the
+;;; first array. An iteration form that does not itself assign the parameter can take it, so such a form is
+;;; wrapped in (LET ((V V)) (DECLARE (TYPE SPEC V)) FORM): V is then a variable nothing assigns, bound to the
+;;; same array, and the loop reads it like any other declared array.
+
+(defun %array-param-rebound-p (sym body)
+  "True when SYM may be bound by a binding form inside BODY: a conservative scan, so that a wrap that names
+   the outer variable never lands where the name means another."
+  (let ((budget 400000))
+    (labels ((in-p (tree) (%tree-mentions-p tree (list sym)))
+             (pair-var-p (b) (or (eq b sym) (and (consp b) (eq (car b) sym))))
+             (walk (f)
+               (when (and (consp f) (plusp (decf budget)))
+                 (let ((op (and (symbolp (car f)) (symbol-name (car f)))))
+                   (when (and op (consp (cdr f)))
+                     (cond ((member op '("LET" "LET*" "SYMBOL-MACROLET" "PROG" "PROG*" "DO" "DO*") :test #'string=)
+                            (when (and (listp (cadr f)) (some #'pair-var-p (cadr f)))
+                              (return-from %array-param-rebound-p t)))
+                           ((member op '("DOTIMES" "DOLIST" "DO-SYMBOLS") :test #'string=)
+                            (when (and (consp (cadr f)) (eq (car (cadr f)) sym))
+                              (return-from %array-param-rebound-p t)))
+                           ((member op '("LAMBDA" "MULTIPLE-VALUE-BIND" "DESTRUCTURING-BIND" "HANDLER-CASE"
+                                         "MACROLET" "WITH-SLOTS" "WITH-ACCESSORS" "WITH-OPEN-FILE"
+                                         "WITH-INPUT-FROM-STRING" "WITH-OUTPUT-TO-STRING")
+                                   :test #'string=)
+                            (when (in-p (cadr f)) (return-from %array-param-rebound-p t)))
+                           ((member op '("FLET" "LABELS") :test #'string=)
+                            (when (and (listp (cadr f)) (some (lambda (d) (and (consp d) (in-p (cdr d)))) (cadr f)))
+                              (return-from %array-param-rebound-p t)))
+                           ((string= op "LOOP")
+                            (loop for (a b) on (cdr f)
+                                  when (and (symbolp a) a (member (symbol-name a) '("FOR" "AS" "WITH" "INTO") :test #'string=)
+                                            (or (eq b sym) (and (consp b) (in-p b))))
+                                    do (return-from %array-param-rebound-p t))))))
+                 (loop for tail on f
+                       do (walk (car tail))
+                          (when (and (cdr tail) (atom (cdr tail))) (return))))))
+      (walk body)
+      nil)))
+
+(defun %scope-assigned-array-params (body required)
+  "BODY, with the iteration forms that read an array parameter the body assigns elsewhere wrapped in a LET
+   that rebinds it with its declared type (see above). BODY itself when nothing qualifies."
+  (let* ((decls (loop for f in body while (and (consp f) (eq (car f) 'declare)) collect f))
+         (rest (nthcdr (length decls) body))
+         (checks (loop for f in rest
+                       while (and (consp f) (member (car f) '(%check-simple-decl %check-arg-decl %tco-checks-done)))
+                       collect f))
+         (rest (nthcdr (length checks) rest))
+         (specs '()))
+    (when (or *emit-frame-locals* (null decls))
+      (return-from %scope-assigned-array-params body))
+    (dolist (d decls)
+      (dolist (decl (cdr d))
+        (when (consp decl)
+          (let* ((typed (eq (car decl) 'type))
+                 (spec (if typed (cadr decl) (car decl)))
+                 (vars (if typed (cddr decl) (cdr decl))))
+            (when (and (not (member (car decl) '(special ignore ignorable dynamic-extent)))
+                       (or (%simple-array-backing-kind spec)
+                           (let ((s (%array-spec-of-type spec))) (and s (eq (third s) '*)))))
+              (dolist (v vars)
+                (when (and (symbolp v) v (member v required :test #'eq) (not (global-special-p v)))
+                  (push (cons v spec) specs))))))))
+    (when (null specs)
+      (return-from %scope-assigned-array-params body))
+    (let* ((names (mapcar (lambda (e) (var-name (car e))) specs))
+           (mutated (find-mutated-and-captured-vars rest names))
+           (captured (nth-value 1 (find-mutated-and-captured-vars rest names)))
+           (cands (loop for e in specs
+                        for n = (var-name (car e))
+                        when (and (member n mutated :test #'string=)
+                                  (not (member n captured :test #'string=))
+                                  (not (%array-param-rebound-p (car e) rest)))
+                          collect e)))
+      (let ((changed nil)
+            (expandable (and (not (%tree-binds-local-operators-p rest))
+                             (loop for e in specs unless (%array-param-rebound-p (car e) rest) collect (car e)))))
+        (when (and (null cands) (null expandable))
+          (return-from %scope-assigned-array-params body))
+        (labels ((iter-p (f)
+                   (and (consp f) (symbolp (car f)) (car f)
+                        (member (symbol-name (car f)) '("LOOP" "DOTIMES" "DO" "DO*" "DOLIST") :test #'string=)))
+                 (rw (f)
+                   (cond ((atom f) f)
+                         ((eq (car f) 'quote) f)
+                         ;; a call of a macro that mentions the array and expands into an iteration: the
+                         ;; iteration is what the buffer fetch looks for, so the expansion takes its place
+                         ((and expandable (not (iter-p f)) (symbolp (car f)) (car f)
+                               (%tree-mentions-p f expandable)
+                               (let ((e (%expand-local-macro-operand f)))
+                                 (and (not (eq e f)) (consp e) (%tree-has-iteration-p e))))
+                          (setq changed t)
+                          (rw (%expand-local-macro-operand f)))
+                         ((iter-p f)
+                          (let* ((assigned (find-mutated-and-captured-vars (list f) (mapcar (lambda (e) (var-name (car e))) cands)))
+                                 (vs (loop for e in cands
+                                           when (and (not (member (var-name (car e)) assigned :test #'string=))
+                                                     (%tree-mentions-p f (list (car e))))
+                                             collect e)))
+                            (cond (vs (setq changed t)
+                                      `(let ,(mapcar (lambda (e) (list (car e) (car e))) vs)
+                                         (declare ,@(mapcar (lambda (e) `(type ,(cdr e) ,(car e))) vs))
+                                         ,f))
+                                  (t (rw-list f)))))
+                         (t (rw-list f))))
+                 (rw-list (f)
+                   (let ((out '()) (tail f))
+                     (loop while (consp tail) do (push (rw (car tail)) out) (setq tail (cdr tail)))
+                     (let ((r (nreverse out))) (when tail (setf (cdr (last r)) tail)) r))))
+          (let ((new (mapcar #'rw rest)))
+            (if changed
+                `(,@decls ,@checks ,@new)
+                body)))))))
+
+(defun %tree-binds-local-operators-p (tree)
+  "True when TREE holds a form that defines a local function, macro or symbol macro (FLET, LABELS, MACROLET,
+   SYMBOL-MACROLET): a call inside it may name that definition, which a scan before the body is compiled
+   cannot tell from a global macro."
+  (let ((budget 400000))
+    (labels ((walk (f)
+               (when (and (consp f) (plusp (decf budget)))
+                 (when (and (symbolp (car f)) (car f)
+                            (member (symbol-name (car f)) '("FLET" "LABELS" "MACROLET" "SYMBOL-MACROLET")
+                                    :test #'string=))
+                   (return-from %tree-binds-local-operators-p t))
+                 (loop for tail on f
+                       do (walk (car tail))
+                          (when (and (cdr tail) (atom (cdr tail))) (return))))))
+      (walk tree)
+      nil)))
+
+(defun %tree-has-iteration-p (tree)
+  "True when TREE holds a LOOP, DOTIMES, DO, DO* or DOLIST form."
+  (let ((budget 400000))
+    (labels ((walk (f)
+               (when (and (consp f) (plusp (decf budget)))
+                 (when (and (symbolp (car f)) (car f)
+                            (member (symbol-name (car f)) '("LOOP" "DOTIMES" "DO" "DO*" "DOLIST") :test #'string=))
+                   (return-from %tree-has-iteration-p t))
+                 (unless (eq (car f) 'quote)
+                   (loop for tail on f
+                         do (walk (car tail))
+                            (when (and (cdr tail) (atom (cdr tail))) (return)))))))
+      (walk tree)
+      nil)))
+
+(defun let-substitute-pure-multi-reads (bindings body)
+  "For the typed-operand fold only: the LET of BINDINGS and BODY as its body with each init in place of
+   every read of its variable, or NIL. Taken when some variable is read more than once (the single-read
+   case is LET-SUBSTITUTE-SINGLE-READS) and nothing can tell the difference: every init is a variable, a
+   constant or integer arithmetic on them (%LET-SUBST-MOVABLE-P), the body is one form made only of calls
+   to +LET-SUBST-OPS+ (no inner binder to capture an init's variable, nothing that sets a variable), and
+   the copies stay small. Babel's UB-GET of two or four octets, (let ((v vec) (i idx)) ... (aref v (+ i 0))
+   ... (aref v (+ i 1)) ...), is this shape."
+  (when (and (not *emit-source-lines*)
+             (consp bindings)
+             (<= (length bindings) 4)
+             (every (lambda (b) (and (consp b) (symbolp (car b)) (car b)
+                                     (not (constant-binding-name-p (car b)))
+                                     (consp (cdr b)) (null (cddr b))))
+                    bindings))
+    (let* ((vars (mapcar #'car bindings))
+           (inits (mapcar #'cadr bindings))
+           (decls (loop for f in body while (and (consp f) (eq (car f) 'declare)) collect f))
+           (forms (nthcdr (length decls) body)))
+      (when (and (consp forms) (null (cdr forms))
+                 (= (length (remove-duplicates vars)) (length vars))
+                 (notany #'special-var-p vars)
+                 (notany (lambda (v) (nth-value 1 (lookup-symbol-macro v))) vars)
+                 (every (lambda (d)
+                          (every (lambda (spec)
+                                   (and (consp spec) (member (car spec) '(ignore ignorable))
+                                        (every (lambda (n) (member n vars)) (cdr spec))))
+                                 (cdr d)))
+                        decls)
+                 (every #'%let-subst-movable-p inits)
+                 (%let-subst-size (car forms) 400)
+                 (not (%let-subst-hidden-reads-p (car forms))))
+        (let* ((form (car forms))
+               (counts (mapcar (lambda (v) (%count-symbol v form 400)) vars)))
+          (when (and (notany #'null counts)
+                     (some (lambda (n) (> n 1)) counts)
+                     (every (lambda (n) (<= n 8)) counts)
+                     ;; the copies: reads times the init's size, in all
+                     (<= (loop for n in counts for init in inits
+                               sum (* n (or (%let-subst-size init 100) 100)))
+                         160)
+                     (notany (lambda (e) (eq e :opaque)) (%let-subst-spine form vars))
+                     (%let-subst-reachable-p form vars))
+            (labels ((tail-var (x)
+                       (loop (cond ((and (consp x) (eq (car x) 'the) (consp (cdr x)) (consp (cddr x)))
+                                    (setf x (caddr x)))
+                                   (t (return x)))))
+                     (subst-form (x)
+                       (cond ((symbolp x)
+                              (let ((i (position x vars)))
+                                (if i
+                                    (let ((init (nth i inits)))
+                                      (if (and (consp init) (eq x (tail-var form)))
+                                          (list 'values init)
+                                          init))
+                                    x)))
+                             ((atom x) x)
+                             ((eq (car x) 'quote) x)
+                             (t (let ((a (subst-form (car x)))
+                                      (d (subst-form (cdr x))))
+                                  (if (and (eq a (car x)) (eq d (cdr x))) x (cons a d)))))))
+              (subst-form form))))))))

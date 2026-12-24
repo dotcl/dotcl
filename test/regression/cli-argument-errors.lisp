@@ -22,7 +22,7 @@
 (defvar *cli-ae-core*
   (regression-child-core))
 
-(defun %cli-ae-run (args) (dotcl:run-process *cli-ae-exe* args))
+(defun %cli-ae-run (args) (dotcl:run-process *cli-ae-exe* args :input nil))
 
 (defun %cli-ae-core-args (&rest args)
   (append (list "--asm" *cli-ae-core*) args))
@@ -182,3 +182,21 @@ FASL-P decides whether a dotcl.user.fasl sits beside it."
          (err (third r)))
     (list (and (search "unknown option" err) t) (first r)))
   (t 2))
+
+;;; (run-process EXE ARGS :input nil) closes the child's standard input at once.
+;;; Without it the child inherits ours, and when ours is a pipe that never reaches
+;;; end of file (an agent's shell, a CI step) a child that reads it waits forever;
+;;; that is how the no-arguments test above used to hang a whole regression run.
+;;; The outer shell here holds a pipe open for 6 seconds as the inner process's
+;;; standard input; the inner process runs `cat` on it with :INPUT NIL and must
+;;; get its end of file straight away.
+(deftest cli-argument-errors.run-process-input-nil-ignores-open-stdin
+  (if (probe-file "/bin/sh")
+      (let* ((form "(let ((t0 (get-universal-time))) (dotcl:run-process \"/bin/cat\" nil :input nil) (format t \"WAITED=~d\" (- (get-universal-time) t0)))")
+             (r (dotcl:run-process "/bin/sh"
+                                   (list "-c" "sleep 6 | \"$0\" --core \"$1\" --eval \"$2\""
+                                         *cli-ae-exe* *cli-ae-core* form)))
+             (pos (search "WAITED=" (second r))))
+        (and pos (< (parse-integer (second r) :start (+ pos 7) :junk-allowed t) 3)))
+      t)
+  t)

@@ -420,6 +420,24 @@ public static partial class Runtime
     /// function) for its primary value only: an MvReturn is opened, and the values
     /// FN left in the channel are dropped so the caller's caller does not take them
     /// for its own.</summary>
+    internal static LispObject CallForPrimary(LispFunction? fn, LispObject a)
+    {
+        if (fn == null) return Nil.Instance;
+        var r = fn.Invoke1(a);
+        if (r is MvReturn mv) r = mv.PrimaryValue;
+        MultipleValues.Reset();
+        return r;
+    }
+
+    internal static LispObject CallForPrimary(LispFunction? fn, LispObject a, LispObject b)
+    {
+        if (fn == null) return Nil.Instance;
+        var r = fn.Invoke2(a, b);
+        if (r is MvReturn mv) r = mv.PrimaryValue;
+        MultipleValues.Reset();
+        return r;
+    }
+
     internal static LispObject CallForPrimary(LispFunction? fn, params LispObject[] args)
     {
         if (fn == null) return Nil.Instance;
@@ -542,7 +560,8 @@ public static partial class Runtime
         internal readonly LispReadtable Readtable;
         internal readonly int Version;
         internal readonly bool Ok;
-        internal PlainIntSyntax(LispReadtable rt, int version, bool ok) { Readtable = rt; Version = version; Ok = ok; }
+        internal readonly bool ExtOk;   // and the exponent markers and the slash are plain constituents too
+        internal PlainIntSyntax(LispReadtable rt, int version, bool ok, bool extOk) { Readtable = rt; Version = version; Ok = ok; ExtOk = extOk; }
     }
     private static volatile PlainIntSyntax? _plainIntSyntax;
 
@@ -565,6 +584,15 @@ public static partial class Runtime
             if ((uint)d > 9) return false;
             v = v * 10 + d;
         }
+        if (!PlainNumberSyntaxOk()) return false;
+        value = neg ? -v : v;
+        return true;
+    }
+
+    /// <summary>*READ-BASE* 10, *READ-SUPPRESS* NIL, and the digits, signs and the point plain
+    /// constituents in the current readtable.</summary>
+    private static bool PlainNumberSyntaxOk(bool extended = false)
+    {
         var baseVal = DynamicBindings.Get(Startup.Sym("*READ-BASE*"));
         if (baseVal is not Fixnum { Value: 10 }) return false;
         if (DynamicBindings.Get(Startup.Sym("*READ-SUPPRESS*")) is not Nil) return false;
@@ -573,15 +601,172 @@ public static partial class Runtime
         if (syn == null || !ReferenceEquals(rt, syn.Readtable) || rt.SyntaxVersion != syn.Version)
         {
             bool ok = true;
-            foreach (char c in "0123456789+-")
+            foreach (char c in "0123456789+-.")
                 if (rt.GetSyntaxType(c) != SyntaxType.Constituent) { ok = false; break; }
-            syn = new PlainIntSyntax(rt, rt.SyntaxVersion, ok);
+            bool extOk = ok;
+            if (extOk)
+                foreach (char c in "eEdDfFsSlL/")
+                    if (rt.GetSyntaxType(c) != SyntaxType.Constituent) { extOk = false; break; }
+            syn = new PlainIntSyntax(rt, rt.SyntaxVersion, ok, extOk);
             _plainIntSyntax = syn;
         }
-        if (!syn.Ok) return false;
-        value = neg ? -v : v;
+        return extended ? syn.ExtOk : syn.Ok;
+    }
+
+    /// <summary>S is [+-]digits* . digits+ and nothing else (no exponent marker), and the reader would
+    /// read it as a float of the default format: the same TryParse the reader makes, with no stream,
+    /// reader or token buffer. False for anything else, and for a value out of range (the reader
+    /// signals that error).</summary>
+    private static bool TryReadPlainDecimalFloat(string s, out LispObject result)
+    {
+        result = null!;
+        int n = s.Length, i = 0;
+        if (n < 2 || n > 40) return false;
+        if (s[0] == '+' || s[0] == '-') i = 1;
+        int dot = -1;
+        for (int j = i; j < n; j++)
+        {
+            char c = s[j];
+            if (c == '.') { if (dot >= 0) return false; dot = j; }
+            else if ((uint)(c - '0') > 9) return false;
+        }
+        if (dot < 0 || dot == n - 1) return false;
+        if (!PlainNumberSyntaxOk()) return false;
+        bool dbl = DynamicBindings.Get(Startup.Sym("*READ-DEFAULT-FLOAT-FORMAT*")) is Symbol { Name: "DOUBLE-FLOAT" or "LONG-FLOAT" };
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        if (dbl)
+        {
+            if (!double.TryParse(s, System.Globalization.NumberStyles.Float, inv, out var dv) || double.IsInfinity(dv)) return false;
+            result = new DoubleFloat(dv);
+        }
+        else
+        {
+            if (!float.TryParse(s, System.Globalization.NumberStyles.Float, inv, out var fv) || float.IsInfinity(fv)) return false;
+            result = new SingleFloat(fv);
+        }
         return true;
     }
+
+    /// <summary>S is a single number token of one of three shapes the reader reads without anything beyond the
+    /// token: [sign] digits [. digits] exponent-marker [sign] digits (a float; E takes *READ-DEFAULT-FLOAT-FORMAT*,
+    /// D and L are double, F and S single), [sign] digits / digits (a ratio), and [sign] of more than 18 digits (an
+    /// integer). The same parses the reader makes, with no stream, reader, token string or normalised copy. False for
+    /// anything else, and for a value the reader reports an error for (overflow, zero denominator).</summary>
+    private static bool TryReadPlainExponentRatioOrBignum(string s, out LispObject result)
+    {
+        result = null!;
+#if NETSTANDARD2_0
+        return false;   // no span number parsing here: the reader reads these tokens
+#else
+        int n = s.Length, i = 0;
+        if (n < 2 || n > 400) return false;
+        if (s[0] == '+' || s[0] == '-') i = 1;
+        int intStart = i;
+        while (i < n && (uint)(s[i] - '0') <= 9) i++;
+        int intDigits = i - intStart;
+        if (i == n)
+        {
+            // digits only: a bignum (the plain integer path took up to 18 digits)
+            if (intDigits <= 18 || !PlainNumberSyntaxOk()) return false;
+            if (!System.Numerics.BigInteger.TryParse(s.AsSpan(), System.Globalization.NumberStyles.AllowLeadingSign,
+                    System.Globalization.CultureInfo.InvariantCulture, out var big)) return false;
+            result = Bignum.MakeInteger(big);
+            return true;
+        }
+        if (intDigits == 0 && s[i] != '.') return false;
+        if (s[i] == '/')
+        {
+            if (intDigits == 0) return false;
+            int denStart = ++i;
+            while (i < n && (uint)(s[i] - '0') <= 9) i++;
+            if (i != n || i == denStart) return false;
+            if (!PlainNumberSyntaxOk(true)) return false;
+            if (intDigits <= 18 && n - denStart <= 18)
+            {
+                long ln = 0, ld = 0;
+                for (int k = intStart; k < denStart - 1; k++) ln = ln * 10 + (s[k] - '0');
+                for (int k = denStart; k < n; k++) ld = ld * 10 + (s[k] - '0');
+                if (ld == 0) return false;
+                result = Ratio.Make(s[0] == '-' ? -ln : ln, ld);
+                return true;
+            }
+            if (!System.Numerics.BigInteger.TryParse(s.AsSpan(0, denStart - 1), System.Globalization.NumberStyles.AllowLeadingSign,
+                    System.Globalization.CultureInfo.InvariantCulture, out var num)) return false;
+            if (!System.Numerics.BigInteger.TryParse(s.AsSpan(denStart), System.Globalization.NumberStyles.None,
+                    System.Globalization.CultureInfo.InvariantCulture, out var den) || den.IsZero) return false;
+            result = Ratio.Make(num, den);
+            return true;
+        }
+        if (s[i] == '.')
+        {
+            int fracStart = ++i;
+            while (i < n && (uint)(s[i] - '0') <= 9) i++;
+            if (i == fracStart || i == n) return false;
+        }
+        int mark = i;
+        char m = s[mark];
+        bool isDouble;
+        switch (m)
+        {
+            case 'd': case 'D': case 'l': case 'L': isDouble = true; break;
+            case 'f': case 'F': case 's': case 'S': isDouble = false; break;
+            case 'e': case 'E': isDouble = false; break;   // decided below, once the syntax is known good
+            default: return false;
+        }
+        i++;
+        if (i < n && (s[i] == '+' || s[i] == '-')) i++;
+        int expStart = i;
+        while (i < n && (uint)(s[i] - '0') <= 9) i++;
+        if (i != n || i == expStart || i - expStart > 5) return false;
+        if (!PlainNumberSyntaxOk(true)) return false;
+        if (m == 'e' || m == 'E')
+            isDouble = DynamicBindings.Get(Startup.Sym("*READ-DEFAULT-FLOAT-FORMAT*")) is Symbol { Name: "DOUBLE-FLOAT" or "LONG-FLOAT" };
+        Span<char> buf = n <= 128 ? stackalloc char[n] : new char[n];
+        s.AsSpan().CopyTo(buf);
+        buf[mark] = 'E';
+        var inv = System.Globalization.CultureInfo.InvariantCulture;
+        if (isDouble)
+        {
+            if (!double.TryParse(buf, System.Globalization.NumberStyles.Float, inv, out var dv) || double.IsInfinity(dv)) return false;
+            result = new DoubleFloat(dv);
+        }
+        else
+        {
+            if (!float.TryParse(buf, System.Globalization.NumberStyles.Float, inv, out var fv) || float.IsInfinity(fv)) return false;
+            result = new SingleFloat(fv);
+        }
+        return true;
+#endif
+    }
+
+    // (READ-FROM-STRING string) with one argument as a direct call (no argument array). A plain number is read
+    // in place and its two values answered as the caller asks; anything else takes the general entry.
+    private static bool TryReadFromString1Number(LispObject arg, out LispObject number, out LispObject length)
+    {
+        number = length = null!;
+        string str;
+        if (arg is LispString s) str = s.Value;
+        else if (arg is LispVector vec && vec.IsCharVector) str = vec.ToCharString();
+        else return false;
+        if (TryReadPlainInteger(str, out long plain)) number = Fixnum.Make(plain);
+        else if (TryReadPlainDecimalFloat(str, out var f)) number = f;
+        else if (TryReadPlainExponentRatioOrBignum(str, out var n)) number = n;
+        else return false;
+        length = Fixnum.Make(str.Length);
+        return true;
+    }
+
+    public static LispObject ReadFromString1(LispObject arg) =>
+        TryReadFromString1Number(arg, out var q, out var n) ? MultipleValues.Values2(q, n) : ReadFromString(new[] { arg });
+    public static LispObject ReadFromString1Primary(LispObject arg) =>
+        TryReadFromString1Number(arg, out var q, out var n) ? MultipleValues.Values2Primary(q, n)
+                                                            : MultipleValues.PrimaryAlone(ReadFromString(new[] { arg }));
+    public static LispObject ReadFromString1Pair(LispObject arg) =>
+        TryReadFromString1Number(arg, out var q, out var n) ? MultipleValues.Values2Pair(q, n)
+                                                            : MultipleValues.Paired(ReadFromString(new[] { arg }));
+    public static LispObject ReadFromString1Mode(LispObject arg, int mode) =>
+        mode == MultipleValues.ModePrimary ? ReadFromString1Primary(arg)
+                                           : MultipleValues.PairMode(ReadFromString1Pair(arg), mode);
 
     public static LispObject ReadFromString(LispObject[] args)
     {
@@ -599,6 +784,10 @@ public static partial class Runtime
         // uses): no stream, reader or token buffer.
         if (args.Length == 1 && TryReadPlainInteger(str, out long plain))
             return MultipleValues.Values2(Fixnum.Make(plain), Fixnum.Make(str.Length));
+        if (args.Length == 1 && TryReadPlainDecimalFloat(str, out var plainFloat))
+            return MultipleValues.Values2(plainFloat, Fixnum.Make(str.Length));
+        if (args.Length == 1 && TryReadPlainExponentRatioOrBignum(str, out var plainNumber))
+            return MultipleValues.Values2(plainNumber, Fixnum.Make(str.Length));
 
         // Optional positional args: eof-error-p and eof-value
         // CLHS: read-from-string string &optional eof-error-p eof-value &key ...

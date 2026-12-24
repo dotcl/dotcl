@@ -4,8 +4,8 @@
 ;;;
 ;;; A string command goes through the shell with :output to a temporary file.
 ;;; On Unix the file used to be fed from a pipe by a copy thread, and waiting
-;;; meant waiting for EOF on that pipe, which `sleep 5 &` kept open for five
-;;; seconds (and a background writer blocked on a FIFO, forever). SBCL gives the
+;;; meant waiting for EOF on that pipe, which `sleep 30 &` kept open for its
+;;; whole 30 seconds (and a background writer blocked on a FIFO, forever). SBCL gives the
 ;;; file to the child directly and returns at once; so does dotcl now.
 
 (require "asdf")
@@ -19,20 +19,20 @@
 (deftest run-program-background-child-output-string
   (let (out)
     (list (< (rpbg-elapsed (lambda ()
-                             (setq out (uiop:run-program "echo a; sleep 5 &" :output :string))))
-             3)
+                             (setq out (uiop:run-program "echo a; sleep 30 &" :output :string))))
+             15)
           out))
   (t "a
 "))
 
 #-windows
 (deftest run-program-background-child-output-nil
-  (< (rpbg-elapsed (lambda () (uiop:run-program "sleep 5 &"))) 3)
+  (< (rpbg-elapsed (lambda () (uiop:run-program "sleep 30 &"))) 15)
   t)
 
 #-windows
 (deftest run-program-background-child-holding-stderr
-  (< (rpbg-elapsed (lambda () (uiop:run-program "sleep 5 >/dev/null &" :output :string))) 3)
+  (< (rpbg-elapsed (lambda () (uiop:run-program "sleep 30 >/dev/null &" :output :string))) 15)
   t)
 
 ;;; The program is still found, and fails to start, exactly as before.

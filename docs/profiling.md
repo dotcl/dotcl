@@ -152,7 +152,7 @@ a matched pair, `bench/csharp-parity/kernels.lisp` against a plain Release
 build of `bench/csharp-parity/Parity.csproj`, over the same input sizes. Each
 kernel's dotcl/C# time ratio is written into `bench-state.json` as
 `parity/<name>`, and the same target then checks every ratio against the one
-recorded for this platform in `bench/gate/ratio-baseline.json`: a ratio above
+recorded for this platform in the project's own baseline file (not part of this tree): a ratio above
 **1.2x** its recorded value fails the build, and so does the median of the
 cl-bench dotcl/SBCL ratios once a baseline for it exists. Ratios are keyed by
 platform because they are only reproducible on the machine they were measured
@@ -177,7 +177,7 @@ tree: `make bench-parity` merges into the `bench-state.json` that left. To
 refresh the recorded numbers after a change that is genuinely meant to move
 them, run `make bench-state` and then `make bench-parity`, three times on a
 quiet machine, take the median per kernel and of the three cl-bench medians,
-and edit `bench/gate/ratio-baseline.json`, updating the matching `recorded` entry
+and edit that baseline file, updating the matching `recorded` entry
 with the date and the machine. Do not refresh it to turn a red
 build green without first establishing which of the two the number describes:
 the code got slower, or the baseline was measured somewhere else.
@@ -200,7 +200,7 @@ bigger than twice the CV is real" cannot see anything.
 
 So `make bench-parity` runs each half in `PARITY_PASSES` processes (5 by
 default) and checks every kernel's per-process values for a split, with the
-rule in `bench/gate/modes.lisp`: sort them, take the widest gap between neighbours
+rule in `bench/csharp-parity/modes.lisp`: sort them, take the widest gap between neighbours
 that leaves at least two values above it, and call the values split when that
 gap is at least 10% of the fast group's median and at least 3 times the wider
 group's own range. One slow process alone is not a group: interference only
@@ -217,7 +217,7 @@ or a larger `PARITY_PASSES`, before it is believed. When recording a baseline
 for such a kernel, take it from a run that shows the split, so the recorded
 number is the fast group's.
 
-`bench/gate/test-modes.lisp` holds the rule to the values it was written against
+`bench/csharp-parity/test-modes.lisp` holds the rule to the values it was written against
 (three split cases and three noisy one-group cases from that machine) and runs
 first in `make bench-parity`.
 
@@ -265,7 +265,7 @@ Then look at each side's per-process values before comparing anything.
 Concatenate each side's outputs into one file (one `name<TAB>ms` line per
 kernel per process, as `kernels.lisp` and the C# half print them) and run
 
-    dotcl bench/gate/process-modes.lisp base=base.txt variant=variant.txt
+    dotcl bench/csharp-parity/process-modes.lisp base=base.txt variant=variant.txt
 
 It prints each side's count, minimum, median and whether it is split. For a
 kernel that is one group on both sides it sets the medians and minimums side
@@ -279,11 +279,10 @@ are different claims.
 ## Which part of it is the cost
 
 `make il-parity` names the surplus instructions, but not which of them you
-would have to remove to close the gap. `bench/ablation` is for that: the same
+would have to remove to close the gap. an ablation (not part of this tree) is for that: the same
 loop run several times over with one suspected cause removed each time, all the
 variants alternated inside one process, and a variant with everything removed
-as the reachable ceiling. Its README has the rules and a worked example, in
-which the bottom of the table -- two variants landing exactly on the ceiling --
+as the reachable ceiling. In a worked example, the bottom of the table -- two variants landing exactly on the ceiling --
 was what showed that a representation suspected of being the problem was in
 fact free, and that the whole of a 5.2x gap was guard code around it.
 

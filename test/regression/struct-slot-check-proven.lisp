@@ -52,6 +52,6 @@
   (flet ((has (fn) (and (search "CheckSlotType" (%flat-text (dotcl:function-sil fn))) t)))
     (mapcar #'has (list #'%sscp-arg #'%sscp-sub #'%sscp-read #'%sscp-let #'%sscp-setf
                         #'%sscp-setq-arg #'%sscp-setq-let #'%sscp-closure #'%sscp-decl-only)))
-  (nil nil nil nil nil t t t t))
+  (nil nil nil nil nil t t t nil))
 
 (setf dotcl:*save-sil* nil)

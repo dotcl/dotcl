@@ -99,7 +99,11 @@ public static partial class Runtime
         private readonly LispObject _spec;
         internal FixnumRangeTypeTest(long lo, long hi, LispObject spec) { _lo = lo; _hi = hi; _spec = spec; }
         internal override bool Test(LispObject obj)
-            => obj is Fixnum f ? f.Value >= _lo && f.Value <= _hi : TypepGeneral(obj, _spec) is not Nil;
+            => obj is Fixnum f ? f.Value >= _lo && f.Value <= _hi
+             // Only an integer can be in an integer range: another plain object or a structure is not, without
+             // the general TYPEP (a bignum can be, when a bound is open).
+             : obj is not Bignum && (IsPlainTypepObject(obj) || obj is LispInstance || LispStruct.TryAs(obj, out _)) ? false
+             : TypepGeneral(obj, _spec) is not Nil;
     }
 
     /// <summary>(UNSIGNED-BYTE n) / (SIGNED-BYTE n): bounds in a long for a
@@ -139,9 +143,13 @@ public static partial class Runtime
     {
         private readonly Symbol _sym;
         private readonly System.Func<LispObject, bool> _pred;
-        internal ClNameTypeTest(Symbol sym, System.Func<LispObject, bool> pred) { _sym = sym; _pred = pred; }
+        // An object the predicate accepts is of the type (FUNCTION, PACKAGE): no general TYPEP for it.
+        private readonly bool _acceptSure;
+        internal ClNameTypeTest(Symbol sym, System.Func<LispObject, bool> pred)
+        { _sym = sym; _pred = pred; _acceptSure = sym.Name is "FUNCTION" or "PACKAGE" or "STREAM"; }
         internal override bool Test(LispObject obj)
         {
+            if (_acceptSure && _pred(obj)) return true;
             if (LispStruct.TryAs(obj, out var st)) return ReferenceEquals(st.TypeName, _sym) || _pred(st);
             if (IsPlainTypepObject(obj)) return _pred(obj);
             return TypepGeneral(obj, _sym) is not Nil;
@@ -170,11 +178,19 @@ public static partial class Runtime
                               || IsStructFloat(o),
         "NUMBER" => static o => o is Number || IsStructFloat(o),
         "CHARACTER" => static o => o is LispChar,
+        "BASE-CHAR" => static o => o is LispChar bc && bc.Value < BaseCharCodeLimit,
+        "STANDARD-CHAR" => static o => o is LispChar sc && IsStandardChar(sc.Value),
+        "EXTENDED-CHAR" => static o => o is LispChar ec && ec.Value >= BaseCharCodeLimit,
         "STRING" => static o => o is LispString || (o is LispVector v && v.IsCharVector && v.Rank == 1),
         "SIMPLE-STRING" => static o => o is LispString || (o is LispVector v && v.IsCharVector && v.IsSimple && v.Rank == 1),
         "VECTOR" => static o => (o is LispVector v && v.Rank == 1) || o is LispString,
         "SIMPLE-VECTOR" => static o => o is LispVector v && v.Rank == 1 && !v.IsCharVector && !v.IsBitVector
                                        && v.IsSimple && v.ElementTypeName == "T",
+        // Names a struct slot or a function argument is declared with: a plain object is none of them.
+        "FUNCTION" => static o => o is LispFunction,
+        "PACKAGE" => static o => o is Package,
+        "STRUCTURE-OBJECT" => static o => LispStruct.TryAs(o, out _),
+        "STREAM" => static o => o is LispStream,
         _ => null
     };
 
@@ -224,7 +240,15 @@ public static partial class Runtime
                 var cpl = ic.ClassPrecedenceList;
                 for (int i = 0; i < cpl.Length; i++)
                     if (ReferenceEquals(cpl[i], _cls)) return true;
+                // Not in the list: no. The general TYPEP still answers by name when a class of the
+                // same name is in the list (a redefined class whose old object an instance still
+                // holds), so only that case goes there.
+                for (int i = 0; i < cpl.Length; i++)
+                    if (ReferenceEquals(cpl[i].Name, _sym)) return TypepGeneral(obj, _sym) is not Nil;
+                return false;
             }
+            // A plain object, a structure or a built-in stream is no instance of an ordinary CLOS class.
+            if (IsPlainTypepObject(obj) || obj is LispStream || LispStruct.TryAs(obj, out _)) return false;
             return TypepGeneral(obj, _sym) is not Nil;
         }
     }
@@ -269,7 +293,7 @@ public static partial class Runtime
         private readonly TypeTest _expansion;
         internal DeftypeTypeTest(Symbol sym, TypeTest expansion) { _sym = sym; _expansion = expansion; }
         internal override bool Test(LispObject obj)
-            => IsPlainTypepObject(obj) || LispStruct.TryAs(obj, out _) ? _expansion.Test(obj) : TypepGeneral(obj, _sym) is not Nil;
+            => IsPlainTypepObject(obj) || obj is LispInstance || LispStruct.TryAs(obj, out _) ? _expansion.Test(obj) : TypepGeneral(obj, _sym) is not Nil;
     }
 
     /// <summary>(NAME arg...) for a DEFTYPE'd NAME outside COMMON-LISP. The
@@ -319,10 +343,12 @@ public static partial class Runtime
         readonly LispObject _spec;
         readonly int _length;
         Seen? _seen;
-        internal SimpleVectorTypeTest(LispObject spec, int length) { _spec = spec; _length = length; }
+        readonly bool _simpleOnly;
+        internal SimpleVectorTypeTest(LispObject spec, int length, bool simpleOnly = true)
+        { _spec = spec; _length = length; _simpleOnly = simpleOnly; }
         internal override bool Test(LispObject obj)
         {
-            if (obj is LispVector v && v._dimensions == null && v.IsSimple)
+            if (obj is LispVector v && v._dimensions == null && (v.IsSimple || !_simpleOnly))
             {
                 if (_length >= 0 && v.Length != _length) return false;
                 var et = v.ElementTypeName;
@@ -353,6 +379,50 @@ public static partial class Runtime
         const string StringElementKey = "LISPSTRING";
     }
 
+
+    /// <summary>(SIMPLE-ARRAY et RANK) / (SIMPLE-ARRAY et (d1 d2 ...)) with RANK 2 or more. A simple multi-
+    /// dimensional array answers from its rank, its dimensions and its element type; the element type's answer
+    /// is kept per stored element type name (and per DEFTYPE epoch), as SimpleVectorTypeTest does.</summary>
+    private sealed class SimpleArrayTypeTest : TypeTest
+    {
+        sealed class Seen
+        {
+            internal readonly string Et; internal readonly bool Ok; internal readonly int Epoch;
+            internal Seen(string et, bool ok, int epoch) { Et = et; Ok = ok; Epoch = epoch; }
+        }
+        readonly LispObject _spec, _elem;
+        readonly bool _anyElem;
+        readonly int _rank;
+        readonly int[]? _dims;
+        Seen? _seen;
+        internal SimpleArrayTypeTest(LispObject spec, LispObject elem, int rank, int[]? dims)
+        {
+            _spec = spec; _elem = elem; _rank = rank; _dims = dims;
+            _anyElem = elem is Symbol { Name: "*" } w && w.HomePackage == Startup.CL;
+        }
+        internal override bool Test(LispObject obj)
+        {
+            if (obj is LispVector v)
+            {
+                var d = v._dimensions;
+                if (d == null || !v.IsSimple || d.Length != _rank) return false;
+                if (_dims != null)
+                    for (int i = 0; i < _rank; i++)
+                        if (_dims[i] >= 0 && _dims[i] != d[i]) return false;
+                if (_anyElem) return true;
+                var et = v.ElementTypeName;
+                var seen = _seen;
+                int epoch = System.Threading.Volatile.Read(ref TypeExpanderEpoch);
+                if (seen != null && seen.Epoch == epoch && (ReferenceEquals(seen.Et, et) || seen.Et == et))
+                    return seen.Ok;
+                bool ok = ArrayElementTypeMatches(v, _elem);
+                _seen = new Seen(et, ok, epoch);
+                return ok;
+            }
+            if (obj is LispString || IsPlainTypepObject(obj)) return false;
+            return TypepGeneral(obj, _spec) is not Nil;
+        }
+    }
     internal sealed class SymbolTypeTestMemo
     {
         internal readonly int ClassEpoch, ExpanderEpoch;
@@ -468,7 +538,55 @@ public static partial class Runtime
                     if (d1.Car is Fixnum df && df.Value >= 0 && df.Value <= int.MaxValue)
                         return new SimpleVectorTypeTest(spec, (int)df.Value);
                 }
+                // (simple-array et 1): the rank form of the same one-dimensional type, any length.
+                else if (c.Cdr is Cons rc && rc.Cdr is Cons rdc && rdc.Cdr is Nil
+                         && rdc.Car is Fixnum rf && rf.Value == 1)
+                    return new SimpleVectorTypeTest(spec, -1);
+                // (simple-array et 2), (simple-array et (* *)), (simple-array et (3 4)): a simple array of
+                // rank 2 or more, answered from its rank, dimensions and the element type kept per stored type.
+                if (c.Cdr is Cons sac && sac.Cdr is Cons sadc && sadc.Cdr is Nil)
+                {
+                    var dd = sadc.Car;
+                    if (dd is Fixnum rk && rk.Value >= 2 && rk.Value <= 64)
+                        return new SimpleArrayTypeTest(spec, sac.Car, (int)rk.Value, null);
+                    if (dd is Cons)
+                    {
+                        var dl = new System.Collections.Generic.List<int>();
+                        var cur = dd; bool okDims = true;
+                        for (; cur is Cons dcell; cur = dcell.Cdr)
+                        {
+                            if (dcell.Car is Symbol ws && ws.Name == "*" && ws.HomePackage == Startup.CL) dl.Add(-1);
+                            else if (dcell.Car is Fixnum nn && nn.Value >= 0 && nn.Value <= int.MaxValue) dl.Add((int)nn.Value);
+                            else { okDims = false; break; }
+                        }
+                        if (okDims && cur is Nil && dl.Count >= 2 && dl.Count <= 64)
+                            return new SimpleArrayTypeTest(spec, sac.Car, dl.Count, dl.ToArray());
+                    }
+                }
                 break;
+            case "ARRAY":
+            case "VECTOR":
+            {
+                // (ARRAY et), (ARRAY et *), (ARRAY et (*)), (ARRAY et 1), (VECTOR), (VECTOR et), (VECTOR et *):
+                // for a one-dimensional vector the answer depends on its element type alone (not on its
+                // length, fill pointer or adjustability), so it is kept per element type name as for
+                // SIMPLE-ARRAY. Any other object, and any sized form, takes the general path.
+                bool isArray = head.Name == "ARRAY";
+                int nargs = 0; LispObject? dim = null;
+                for (var cur = c.Cdr; cur is Cons ac2; cur = ac2.Cdr)
+                {
+                    if (nargs == 1) dim = ac2.Car;
+                    nargs++;
+                }
+                if (nargs == 0 || nargs > 2) break;
+                bool star = dim == null || (dim is Symbol sd && sd.Name == "*" && sd.HomePackage == Startup.CL);
+                bool oneDim = isArray && ((dim is Cons dc1 && dc1.Cdr is Nil && dc1.Car is Symbol d1s
+                                           && d1s.Name == "*" && d1s.HomePackage == Startup.CL)
+                                          || (dim is Fixnum d1f && d1f.Value == 1));
+                if (star || oneDim)
+                    return new SimpleVectorTypeTest(spec, -1, false);
+                break;
+            }
             case "SIMPLE-VECTOR":
             case "SIMPLE-BIT-VECTOR":
                 // (SIMPLE-VECTOR n) / (SIMPLE-BIT-VECTOR n): the same test as the
@@ -478,10 +596,16 @@ public static partial class Runtime
                     && nf.Value >= 0 && nf.Value <= int.MaxValue)
                     return new SimpleVectorTypeTest(spec, (int)nf.Value);
                 break;
+            case "MOD":
+                // (mod n) is (integer 0 n-1): INDEX and the other array-limit deftypes land here.
+                if (c.Cdr is Cons mdc && mdc.Cdr is Nil && mdc.Car is Fixnum mdn && mdn.Value > 0)
+                    return new IntegerBoundsTypeTest(System.Numerics.BigInteger.Zero,
+                                                     new System.Numerics.BigInteger(mdn.Value - 1), spec);
+                break;
             case "UNSIGNED-BYTE":
             case "SIGNED-BYTE":
             {
-                var w = c.Cdr is Cons wc ? wc.Car : Nil.Instance;
+                var w =c.Cdr is Cons wc ? wc.Car : Nil.Instance;
                 if (c.Cdr is Cons wc2 && wc2.Cdr is not Nil) break;
                 bool unsigned = head.Name == "UNSIGNED-BYTE";
                 if (w is Nil || (w is Symbol ws && ws.Name == "*" && ws.HomePackage == Startup.CL))

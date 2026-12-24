@@ -319,7 +319,7 @@ public static partial class Runtime
                 Symbol toplevelSym = toplevelDesignator switch
                 {
                     Symbol s => s,
-                    LispString lstr => ResolveSymbolName(lstr.Value),
+                    LispString lstr => ResolveSymbolName(lstr.Value, oldPackage),
                     _ => throw new LispErrorException(new LispProgramError(
                         "SAVE-APPLICATION: :toplevel must be a symbol or string"))
                 };
@@ -382,7 +382,9 @@ public static partial class Runtime
             ?? throw new LispErrorException(new LispProgramError(
                 "SAVE-APPLICATION :EXECUTABLE T: runtime.csproj not found. "
                 + "Provide the path via :runtime-csproj or the DOTCL_RUNTIME_CSPROJ "
-                + "environment variable, or run from the dotcl source tree."));
+                + "environment variable, or run from the dotcl source tree. "
+                + "With an installed dotcl, `dotcl pack` builds a tool from an ASDF system "
+                + "(see docs/dotcl-pack.md)."));
 
         // Make sure dotcl.core is present next to runtime.csproj so the
         // published exe bundles it. If it's missing, copy from compiler/dotcl.core
@@ -390,6 +392,8 @@ public static partial class Runtime
         var runtimeDir = Path.GetDirectoryName(runtimeCsproj)!;
         var coreInRuntimeDir = Path.Combine(runtimeDir, "dotcl.core");
         bool coreCopiedByUs = false;
+        string? builtCoreSrc = null;
+        string? r2rCoreCopy = null;
         if (!File.Exists(coreInRuntimeDir))
         {
             var coreSrc = FindBuiltCore()
@@ -398,6 +402,7 @@ public static partial class Runtime
                     + "Run `make compile-core-fasl` first."));
             File.Copy(coreSrc, coreInRuntimeDir);
             coreCopiedByUs = true;
+            builtCoreSrc = coreSrc;
         }
 
         var publishOut = Path.Combine(Path.GetTempPath(),
@@ -408,6 +413,22 @@ public static partial class Runtime
         var rid = targetRid ?? Compat.RuntimeIdentifier
             ?? throw new LispErrorException(new LispError(
                 "SAVE-APPLICATION: this build has no runtime identifier; pass :TARGET-RID"));
+
+        // A source-tree build keeps the per-RID ReadyToRun core (make compile-core-fasl-r2r-<rid>)
+        // beside compiler/dotcl.core, where the project looks for it in its own directory. When the
+        // core was copied in above, bring that one along as well so the executable starts from
+        // native code; a core older than the plain one was built from other sources and is left.
+        if (builtCoreSrc != null && readyToRun != false)
+        {
+            var r2rSrc = Path.Combine(Path.GetDirectoryName(builtCoreSrc) ?? ".", $"dotcl.core.r2r-{rid}");
+            var r2rDst = Path.Combine(runtimeDir, $"dotcl.core.r2r-{rid}");
+            if (File.Exists(r2rSrc) && !File.Exists(r2rDst)
+                && File.GetLastWriteTimeUtc(r2rSrc) >= File.GetLastWriteTimeUtc(builtCoreSrc))
+            {
+                File.Copy(r2rSrc, r2rDst);
+                r2rCoreCopy = r2rDst;
+            }
+        }
 
         try
         {
@@ -485,6 +506,8 @@ public static partial class Runtime
         finally
         {
             try { if (Directory.Exists(publishOut)) Directory.Delete(publishOut, true); } catch { }
+            if (r2rCoreCopy != null)
+                try { File.Delete(r2rCoreCopy); } catch { }
             if (coreCopiedByUs)
                 try { File.Delete(coreInRuntimeDir); } catch { }
         }
@@ -931,11 +954,17 @@ public static partial class Runtime
     /// Resolve a "PKG:NAME" / "PKG::NAME" / "NAME" string into a Symbol.
     /// Called at save-application time when :toplevel was given as a string.
     /// </summary>
-    private static Symbol ResolveSymbolName(string designator)
+    private static Symbol ResolveSymbolName(string designator, LispObject? currentPackage = null)
     {
         int idx = designator.IndexOf(':');
         if (idx < 0)
+        {
+            // No package prefix: the symbol the reader would make in the package current
+            // when SAVE-APPLICATION was called (not COMMON-LISP).
+            if (currentPackage is Package cur)
+                return cur.Intern(designator.ToUpperInvariant()).Item1;
             return Startup.Sym(designator.ToUpperInvariant());
+        }
 
         string pkgName = designator.Substring(0, idx).ToUpperInvariant();
         int nameStart = idx + 1;

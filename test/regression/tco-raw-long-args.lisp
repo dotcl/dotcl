@@ -26,8 +26,20 @@
         (handler-case (%trla-overflow 5) (error () :error)))
   ((45) 45 :error))
 
+;; %TRLA-COUNT has the typed entry its declarations give it (a self-recursive function of integer
+;; parameters, result an object). Its argument (let ... (values (+ a b))) is not an expression the
+;; typed body lowers to a raw add, so the promoting add stays: a known gap of the typed body, not
+;; of the ordinary one this file is about. The plain argument form below is lowered.
+(defun %trla-count2 (i n acc)
+  (declare (fixnum i n acc))
+  (if (>= i n)
+      (list acc)
+      (%trla-count2 (1+ i) n (+ acc i))))
+
 (deftest-compiled-only tco-raw-long-args.raw
-  (and (search "Runtime.AddFixnum)" (%flat-text (dotcl:function-sil #'%trla-count))) t)
-  nil)
+  (list (and (search "Runtime.AddFixnum)" (%flat-text (dotcl:function-sil #'%trla-count))) t)
+        (and (search "Runtime.AddFixnum)" (%flat-text (dotcl:function-sil #'%trla-count2))) t)
+        (%trla-count2 0 10 0))
+  (t nil (45)))
 
 (setf dotcl:*save-sil* nil)

@@ -124,3 +124,22 @@ In VS Code, after Attach:
   `thread` events (checked every quarter second).
 - If the Call Stack is empty although the toolbar is there, the server is
   older than this list: restart the REPL and `(require "dotcl-dap")` again.
+
+## Starting from an editor (jack-in)
+
+An editor that starts dotcl in a terminal tab can load `jack-in-lite.lisp`
+(`dotcl --load contrib/dotcl-dap/jack-in-lite.lisp repl`) with these environment
+variables set:
+
+| Variable | Meaning |
+|---|---|
+| `DOTCL_DAP_TOKEN` | **required**, 16 characters or more: the token a client must send as `arguments.token` of `attach` / `launch`. Without it (or with a shorter one) `jack-in` signals an error and starts no server, because a server without a token lets every local process run code through `dotcl/eval`. `jack-in` removes the variable from the environment as soon as it has read it, so the child processes of the systems it loads do not inherit it |
+| `DOTCL_DAP_PORT_FILE` | an existing plain file (not a symbolic link) that receives the port; its old content is cut first. The file must be in a directory only you can write to (mode 0700): the symbolic-link check and the open are two steps, so a directory others can write to is not safe |
+| `DOTCL_DAP_PROJECT` | a directory ASDF searches for systems |
+| `DOTCL_DAP_REGISTRY` | directories (one per line) ASDF searches with their subdirectories |
+| `DOTCL_DAP_SYSTEMS` | systems to load (one per line), in the background |
+| `DOTCL_DAP_WAIT` | when set, load the systems after a client has attached |
+
+`(dotcl-dap:jack-in)` does the same from a running image. The custom requests
+`dotcl/eval` (`text`, optional `package`) and `dotcl/loadFile` (`path`) run code
+on a thread of their own and show the text, output and values on the REPL.

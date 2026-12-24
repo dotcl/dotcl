@@ -164,7 +164,10 @@ Not meant to be used directly.
 
 ## Reader syntax
 
-- `#m1.50`: a `System.Decimal` literal, scale kept. [Numbers](numbers.md#decimal)
+- `1.50m0`: a `System.Decimal` literal, scale kept: digits, a point, `m` and an exponent
+  (the scale is the number of fraction digits less the exponent). It is an ordinary number token,
+  so it reads in every readtable. dotcl defines no `#M`: a program or a
+  library (`named-readtables` `(:merge :standard)`) may define its own. [Numbers](numbers.md#decimal)
 
 ## The `dotnet` package
 
@@ -246,6 +249,10 @@ Scripts and the process:
 - `dotcl:getenv`, `dotcl:setenv`, `dotcl:unsetenv`: environment variables.
 - `dotcl:posix-environ`: the whole environment as a list of `"NAME=VALUE"` strings, as `sb-ext:posix-environ`; the form `dotcl:launch-process` takes for `:environment`.
 - `dotcl:getpid`: the process id, as `sb-posix:getpid`.
+- `dotcl:last-errno`: the errno left by the most recent foreign call (through cffi or the .NET foreign-call functions) on this thread; it is what a library that wraps `read(2)` needs to tell EAGAIN from ECONNRESET.
+- `dotcl:stream-fd`: the operating system file descriptor of a file stream (a fixnum on Unix, the OS handle value on Windows), as `sb-sys:fd-stream-fd`; `nil` for a stream with no file under it or a closed one.
+- `dotcl:sxhash-equalp`: `sxhash` for `equalp`, the hash the `equalp` hash tables use: `(equalp x y)` implies the same value, a non-negative fixnum.
+- `dotcl:unix-time`: the wall clock as two values, the seconds since 1970-01-01T00:00:00Z and the nanoseconds past that second (to 100 ns): `(multiple-value-bind (sec nsec) (dotcl:unix-time) ...)`. `get-universal-time` is whole seconds.
 - `dotcl:getcwd`, `dotcl:chdir`: the process's current directory.
 - `dotcl:native-namestring`, `dotcl:parse-native-namestring`: convert between a pathname and the operating system's spelling of it.
 - `dotcl:delete-directory`: delete a directory; `:recursive t` deletes its contents too.
@@ -258,14 +265,15 @@ External processes:
 - `dotcl:run-process`: run a program to completion; returns the exit code, standard output and standard error.
 - `dotcl:launch-process`: start a program with its standard streams as Lisp streams, or redirected to files. As with `sb-ext:run-program`, `:input`, `:output` and `:error` also take any Lisp stream (a string stream, `*standard-output*`, a Gray stream), copied in a thread until the pipe ends, and `:error :output` sends the error output where the output goes. `dotcl:process-wait` returns once the copies are done, and signals an error that stopped one. On Unix the child leads a process group of its own unless `:input` is `t` (as with SBCL), so killing its group does not reach the caller. `:on-exit FUNCTION` calls FUNCTION with the process in a new Lisp thread once the child has exited and the copies to and from Lisp streams are done, so a program can react to a child ending without a thread blocked in `process-wait`. An error in FUNCTION is reported on the standard error and ends nothing else; `process-wait` still returns the exit code and signals a copy failure as before.
 - `dotcl:process-input`, `dotcl:process-output`, `dotcl:process-error`: those streams.
-- `dotcl:process-wait`, `dotcl:process-alive-p`, `dotcl:process-exit-code`, `dotcl:process-pid`, `dotcl:process-kill`: wait for, query and stop a launched process.
+- `dotcl:process-wait`, `dotcl:process-alive-p`, `dotcl:process-exit-code`, `dotcl:process-pid`, `dotcl:process-kill`: wait for, query and stop a launched process. With no signal, `dotcl:process-kill` asks the process to stop with SIGTERM (so it can clean up, and exits with 143) and kills it if it is still there 3 seconds later; Windows has no such signal and kills at once. A signal of `:kill` or `9` kills at once; any other signal (a number, or `:term` `:int` `:hup` `:quit`) is sent as it is.
 
 Threads:
 
 - `dotcl:make-thread`, `dotcl:current-thread`, `dotcl:all-threads`, `dotcl:thread-join`, `dotcl:thread-yield`: create and join threads (they are .NET threads).
 - `dotcl:threadp`, `dotcl:thread-name`, `dotcl:thread-alive-p`, `dotcl:thread-object`: about a thread.
-- `dotcl:interrupt-thread`, `dotcl:destroy-thread`: run a function in another thread, or stop it.
+- `dotcl:interrupt-thread`, `dotcl:destroy-thread`: run a function in another thread, or stop it. They take effect at a safe point, while the thread waits in Lisp (sleep, locks, condition variables), or while it waits on a socket (`socket-accept`, a read from a socket stream, `wait-for-input`). A thread that sits inside a call to a native function, such as a cffi call that does not return, is not reached until that call returns. [Deviations](deviations.md)
 - `dotcl:without-interrupts`, `dotcl:with-interrupts`, `dotcl:allow-with-interrupts`, `dotcl:with-local-interrupts`, `dotcl:*interrupts-enabled*`, `dotcl:*allow-with-interrupts*`: hold back `interrupt-thread`, `destroy-thread` and Ctrl-C until the body is left (normally or by a non-local exit), as in SBCL. A sleep or wait inside the body is not cut short, except that `destroy-thread` still ends a thread blocked in one. `with-local-interrupts` lets them in again inside the body; `with-interrupts` does only under `allow-with-interrupts`.
+- `dotcl:with-timeout`, `dotcl:call-with-timeout`, `dotcl:timeout-error`, `dotcl:timeout-error-seconds`: `(dotcl:with-timeout (seconds) body...)` runs the body for at most `seconds` and then signals `dotcl:timeout-error` in the calling thread (`seconds` `nil`: no limit). It is built on `interrupt-thread`, so the error comes at the thread's next wait or safepoint (a sleep, a lock, a loop); the cleanup forms of what the body unwinds through run, calls nest, and a timeout never fires after its body is over. `call-with-timeout` takes a function instead of a body.
 - `dotcl:make-lock`, `dotcl:acquire-lock`, `dotcl:release-lock`, `dotcl:lockp`, `dotcl:make-recursive-lock`, `dotcl:recursive-lock-p`: locks.
 - `dotcl:make-condition-variable`, `dotcl:condition-wait`, `dotcl:condition-notify`, `dotcl:condition-broadcast`, `dotcl:condition-variable-p`: condition variables.
 - `dotcl:make-semaphore`, `dotcl:signal-semaphore`, `dotcl:wait-on-semaphore`, `dotcl:semaphore-p`: semaphores.
@@ -297,6 +305,7 @@ Packages:
 Introspection and debugging:
 
 - `dotcl:function-lambda-list`: the lambda list of a function or macro. [Using libraries](libraries.md#what-ships-with-dotcl)
+- `dotcl:function-name`: the name of a function object: the symbol of a global function, `(setf symbol)` of a setf function, the name of a generic function, and `nil` for a closure, a lambda or anything that is not a function.
 - `dotcl:function-source-location`: the file and line where a name was last defined.
 - `dotcl:*evaluator-mode*`: `:compile` (the default) sends `eval` of a compound form through the CIL compiler; `:interpret` sends it through the tree-walk interpreter, which needs no code generation. A build without code generation always interprets, whatever this says. Test whether a build can generate code with `(member :dotcl-emit *features*)`; the variable answers `:compile` on both.
 - `dotcl:watch-fdefinition`: call a function after each change to a symbol's global function definition (a debugger re-wrapping a redefined function).
@@ -348,6 +357,8 @@ Numbers:
 
 - `dotcl:decimal`, `dotcl:decimalp`: the `System.Decimal` type. [Numbers](numbers.md#decimal)
 - `dotcl:double-float-positive-infinity`, `dotcl:double-float-negative-infinity`, `dotcl:double-float-nan`, and the same three for `single-float`: constants that cannot be written as literals.
+- `dotcl:float-nan-p`, `dotcl:float-infinity-p`: tell a NaN or an infinity (either sign) from a float number; the argument must be a single or double float. Floating-point arithmetic in dotcl does not trap, so an overflow is an infinity and `0.0/0.0` a NaN, and these are how a program sees such a value.
+- `dotcl:with-float-traps-masked`: `(dotcl:with-float-traps-masked (:overflow :invalid) body...)` runs the body. There are no traps to mask, so it only exists for code written around arithmetic that traps on other implementations.
 
 Profiling:
 

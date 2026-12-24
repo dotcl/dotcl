@@ -89,10 +89,95 @@ public static partial class Runtime
             zone, Runtime.List(Startup.Sym("REAL"), Fixnum.Make(-24), Fixnum.Make(24))));
     }
 
-    private static double StandardUtcOffsetHours(System.TimeZoneInfo tz, System.DateTime utcInstant)
+    private static readonly Fixnum HoursToSeconds = Fixnum.Make(3600);
+
+    private static long TimeZoneOffsetSeconds(LispObject zone)
+        => zone is Fixnum f ? f.Value * 3600
+         : (long)System.Math.Round(Arithmetic.ToDouble(Arithmetic.Multiply(Runtime.AsNumber(zone), HoursToSeconds)));
+
+    private static long FloorDiv(long a, long b)
+    {
+        long q = a / b;
+        return a % b < 0 ? q - 1 : q;
+    }
+
+    private static long DaysFromCivil(long y, long m, long d)
+    {
+        if (m <= 2) y--;
+        long era = FloorDiv(y, 400);
+        long yoe = y - era * 400;
+        long mp = m > 2 ? m - 3 : m + 9;
+        long doy = (153 * mp + 2) / 5 + d - 1;
+        long doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+        return era * 146097 + doe - 719468;
+    }
+
+    private static void CivilFromDays(long z, out int year, out int month, out int day)
+    {
+        z += 719468;
+        long era = FloorDiv(z, 146097);
+        long doe = z - era * 146097;
+        long yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+        long y = yoe + era * 400;
+        long doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+        long mp = (5 * doy + 2) / 153;
+        day = (int)(doy - (153 * mp + 2) / 5 + 1);
+        month = (int)(mp + (mp < 10 ? 3 : -9));
+        year = (int)(y + (month <= 2 ? 1 : 0));
+    }
+
+    private static LispObject DecodeUniversalTimeCore(LispObject utArg, LispObject? zoneArg, bool hasZone, int mode = 0)
+    {
+        long ut = UniversalTimeInteger("DECODE-UNIVERSAL-TIME", utArg, 0);
+        bool explicitZone = hasZone && zoneArg is not Nil;
+        if (explicitZone) CheckTimeZone("DECODE-UNIVERSAL-TIME", zoneArg!);
+        if (ut < -59_000_000_000L || ut > 255_000_000_000L)
+            throw new LispErrorException(new LispTypeError(
+                "DECODE-UNIVERSAL-TIME: the time is outside the years 1 to 9999", utArg, Startup.Sym("INTEGER")));
+        if (explicitZone)
+        {
+            long unixSeconds = ut - TimeZoneOffsetSeconds(zoneArg!) - 2208988800L;
+            long day = FloorDiv(unixSeconds, 86400);
+            long sod = unixSeconds - day * 86400;
+            CivilFromDays(day, out int year, out int month, out int date);
+            int dow = (int)(((day + 3) % 7 + 7) % 7);
+            return MultipleValues.Values9Mode(
+                Fixnum.Make((int)(sod % 60)),
+                Fixnum.Make((int)((sod / 60) % 60)),
+                Fixnum.Make((int)(sod / 3600)),
+                Fixnum.Make(date),
+                Fixnum.Make(month),
+                Fixnum.Make(year),
+                Fixnum.Make(dow),
+                Nil.Instance,
+                zoneArg!,
+                mode);
+        }
+        var epoch = new System.DateTime(1900, 1, 1, 0, 0, 0, System.DateTimeKind.Utc);
+        var dtUtc = epoch.AddSeconds(ut);
+        var dt = dtUtc.ToLocalTime();
+        var tzInfo = System.TimeZoneInfo.Local;
+        bool isDst = tzInfo.IsDaylightSavingTime(dtUtc);
+        LispObject daylightP = isDst ? T.Instance : Nil.Instance;
+        LispObject zone = NegatedHoursObject(StandardUtcOffset(tzInfo, dtUtc));
+        int localDow = ((int)dt.DayOfWeek + 6) % 7;
+        return MultipleValues.Values9Mode(
+            Fixnum.Make(dt.Second),
+            Fixnum.Make(dt.Minute),
+            Fixnum.Make(dt.Hour),
+            Fixnum.Make(dt.Day),
+            Fixnum.Make(dt.Month),
+            Fixnum.Make(dt.Year),
+            Fixnum.Make(localDow),
+            daylightP,
+            zone,
+            mode);
+    }
+
+    private static System.TimeSpan StandardUtcOffset(System.TimeZoneInfo tz, System.DateTime utcInstant)
     {
         System.TimeSpan offset = tz.GetUtcOffset(utcInstant);
-        if (!tz.IsDaylightSavingTime(utcInstant)) return offset.TotalHours;
+        if (!tz.IsDaylightSavingTime(utcInstant)) return offset;
         System.DateTime local = utcInstant + offset;
         System.TimeZoneInfo.AdjustmentRule? match = null;
         foreach (var rule in tz.GetAdjustmentRules())
@@ -100,7 +185,19 @@ public static partial class Runtime
                 && (local <= rule.DateEnd || local.Date == rule.DateEnd.Date)
                 && (match == null || rule.DateStart > match.DateStart))
                 match = rule;
-        return match == null ? offset.TotalHours : offset.TotalHours - match.DaylightDelta.TotalHours;
+        return match == null ? offset : offset - match.DaylightDelta;
+    }
+
+    private static LispObject NegatedHoursObject(System.TimeSpan offset)
+    {
+        long ticks = -offset.Ticks;
+        long perHour = System.TimeSpan.TicksPerHour;
+        if (ticks % perHour == 0) return Fixnum.Make(ticks / perHour);
+        long a = ticks < 0 ? -ticks : ticks;
+        long b = perHour;
+        while (b != 0) { long t = a % b; a = b; b = t; }
+        return (LispObject)Ratio.Make(new System.Numerics.BigInteger(ticks / a),
+                                      new System.Numerics.BigInteger(perHour / a));
     }
 
     public static LispObject AproposList(LispObject[] args)
@@ -987,7 +1084,12 @@ public static partial class Runtime
     {
         if (args.Length != 1)
             throw new LispErrorException(new LispProgramError("INSPECT: wrong number of arguments: " + args.Length + " (expected 1)"));
-        // Minimal: print the object then return it (implementation-defined)
+        // The interactive inspector is written in Lisp (%INSPECT in the standard library).
+        if (Startup.Sym("%INSPECT").Function is LispFunction inspector)
+        {
+            inspector.Invoke(new LispObject[] { args[0] });
+            return MultipleValues.Values();
+        }
         var writer = GetStandardOutputWriter();
         writer.WriteLine(FormatObject(args[0], true));
         writer.Flush();

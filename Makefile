@@ -7,7 +7,7 @@ DOTCL_LISP ?= ros -L sbcl-bin run
 STDBUF ?=
 SETSID ?= $(shell which setsid 2>/dev/null)
 
-.PHONY: refresh-fasls call-coverage regression-time test-random-forms test-random-nightly test-random-type-prop il-parity il-parity-accept all build build-ns2 check-contrib-freshness run clean repl test-fasl-shape test-core-bytes test-host-api test-cli-exit test-reader-corpus test-coverage test-ansi-all test-ansi-gate library-status library-status-tests test-library-status-dists test-ansi-full test-ansi-extra test-ansi-beyond test-regression test-regression-interp test-regression-emitfree refresh-quicklisp-contrib test-ci-scripts test-pack-nuspec test-pack-library-e2e test-pack-library-previous test-dist-package-e2e test-save-class-lib test-plugin-host-demo test-samples test-project-compose test-project-core-build test-sigint-repl test-gc-stress test-mop ilverify update-ansi-state commit-ansi-state cross-compile selfhost-check selfhost-test seed-install seed-check seed-macro-check cross-compile-seed loc publish pack install setup-ansi-test setup-asdf setup-quicklisp setup-cl-bench bench bench-state bench-survey compile-asdf-fasl compile-asdf-fasls compile-quicklisp-fasl compile-core-fasl compile-contrib-fasls contrib-dotnet-cs contrib-dotcl-jitdisasm gen-char-names
+.PHONY: refresh-fasls call-coverage regression-time test-random-forms test-random-nightly test-random-type-prop il-parity il-parity-accept all build build-ns2 check-contrib-freshness run clean repl test-fasl-shape test-core-bytes test-host-api test-cli-exit test-reader-corpus test-coverage test-ansi-all test-ansi-gate library-status library-status-tests test-library-status-dists test-ansi-full test-ansi-extra test-ansi-beyond test-regression test-regression-interp test-regression-interp-full test-regression-emitfree refresh-quicklisp-contrib test-ci-scripts test-pack-nuspec test-pack-library-e2e test-pack-library-previous test-dist-package-e2e test-save-class-lib test-plugin-host-demo test-samples test-project-compose test-project-core-build test-sigint-repl test-gc-stress test-mop ilverify update-ansi-state commit-ansi-state cross-compile selfhost-check selfhost-test seed-install seed-check seed-macro-check cross-compile-seed loc publish pack install setup-ansi-test setup-asdf setup-quicklisp setup-cl-bench bench bench-state bench-survey compile-asdf-fasl compile-asdf-fasls compile-quicklisp-fasl compile-core-fasl compile-contrib-fasls contrib-dotnet-cs contrib-dotcl-jitdisasm gen-char-names
 
 # Source files for cross-compile. Listed once; the recipe and dependency
 # tracking both reference this so adding a file is a single-edit change.
@@ -120,20 +120,32 @@ repl:
 # half-finished edit in it, produces numbers for code that is not the commit.
 # The build already stamps -dirty; this puts the same fact next to the counts.
 # In CI the checkout is clean, so the line is just the tag.
+
+# In the full CI run DOTCL_MEM_SAMPLE is set: the regression run is wrapped so its
+# memory use (cgroup and runtime process RSS) is logged every 15 seconds.
+MEMSAMPLE = $(if $(and $(DOTCL_MEM_SAMPLE),$(wildcard $(DOTCL_ROOT)test/ci/mem-sample.sh)),sh $(DOTCL_ROOT)test/ci/mem-sample.sh --)
+
 define TREE_STAMP
 	@echo "=== tree: `git -C $(DOTCL_ROOT). describe --tags --dirty --always` ==="
 	@git -C $(DOTCL_ROOT). status --porcelain --untracked-files=no | sed "s/^/=== dirty: /"
 endef
 
+# The inline-cs tests load the dotnet-cs lib (Roslyn); a tree that never built it skipped them
+# silently (14 tests, "SKIPPED-NO-LIB" in the summary) and, with DOTCL_CI=1 in the full tier, failed
+# INLINE-CS-LIB-BUILT-IN-FULL-CI-RUN. The lib is a file target here, so it is built when it is missing
+# and left alone when it is there (the gate unpacks it from the build job's products).
+$(DOTCL_ROOT)contrib/dotnet-cs/lib/DotCL.Contrib.DotnetCs.dll:
+	$(MAKE) contrib-dotnet-cs
+
 # compiler/dotcl.core: the tests that start child processes (command line,
 # pack, build, the REPL on a pipe, RUN-PROGRAM) start them from the FASL core
 # (REGRESSION-CHILD-CORE in test/framework.lisp). Some of them also load under
 # the interpreter, so test-regression-interp needs it too.
-test-regression: build $(DOTCL_ROOT)compiler/cil-out.sil refresh-fasls
+test-regression: build $(DOTCL_ROOT)compiler/cil-out.sil refresh-fasls $(DOTCL_ROOT)contrib/dotnet-cs/lib/DotCL.Contrib.DotnetCs.dll
 	@echo "=== Running dotcl regression tests ==="
 	@test ! -f $(DOTCL_ROOT)ci/check-test-paths.sh || bash $(DOTCL_ROOT)ci/check-test-paths.sh
 	$(TREE_STAMP)
-	$(SETSID) dotnet run --project $(DOTCL_ROOT)runtime/runtime.csproj -- --asm $(DOTCL_ROOT)compiler/cil-out.sil $(DOTCL_ROOT)test/regression/run.lisp
+	$(MEMSAMPLE) $(SETSID) dotnet run --project $(DOTCL_ROOT)runtime/runtime.csproj -- --asm $(DOTCL_ROOT)compiler/cil-out.sil $(DOTCL_ROOT)test/regression/run.lisp </dev/null
 
 # The same suite with EVAL routed through the emit-free tree-walk interpreter.
 # That interpreter is the ONLY evaluator on netstandard2.0 (AOT/WebGL) builds,
@@ -146,9 +158,16 @@ test-regression: build $(DOTCL_ROOT)compiler/cil-out.sil refresh-fasls
 # only: LOAD still compiles top-level forms. This exercises the interpreter
 # wherever a test reaches it through EVAL, which is far better than nothing but
 # is not the same as running the suite ON an emit-free build.
-test-regression-interp: build $(DOTCL_ROOT)compiler/cil-out.sil refresh-fasls
+test-regression-interp: build $(DOTCL_ROOT)compiler/cil-out.sil refresh-fasls $(DOTCL_ROOT)contrib/dotnet-cs/lib/DotCL.Contrib.DotnetCs.dll
 	@echo "=== Running dotcl regression tests (tree-walk interpreter) ==="
-	$(SETSID) dotnet run --project $(DOTCL_ROOT)runtime/runtime.csproj -- --asm $(DOTCL_ROOT)compiler/cil-out.sil --eval '(setq dotcl:*evaluator-mode* :interpret)' $(DOTCL_ROOT)test/regression/run.lisp
+	$(SETSID) dotnet run --project $(DOTCL_ROOT)runtime/runtime.csproj -- --asm $(DOTCL_ROOT)compiler/cil-out.sil --eval '(setq dotcl:*evaluator-mode* :interpret)' $(DOTCL_ROOT)test/regression/run.lisp </dev/null
+
+# The interpreter run of the full CI job: DOTCL_INTERP_UNSKIP=1 brings the skip-under-interp files
+# back (a test that reads back a compiled entry after an EVAL'd DEFUN fails only here) and
+# DOTCL_REGRESSION_TIER=full loads the full-tier files. Run this before landing a change whose tests
+# are marked skip-under-interp; plain test-regression-interp skips those files.
+test-regression-interp-full:
+	DOTCL_INTERP_UNSKIP=1 DOTCL_REGRESSION_TIER=full $(MAKE) test-regression-interp
 
 # The same suite ON an emit-free build: no System.Reflection.Emit anywhere, so
 # the tree-walk interpreter is the only evaluator and even LOAD of a .lisp goes
@@ -167,7 +186,7 @@ test-regression-interp: build $(DOTCL_ROOT)compiler/cil-out.sil refresh-fasls
 # the assembler.
 test-regression-emitfree: refresh-fasls
 	@echo "=== Running dotcl regression tests (emit-free build) ==="
-	$(SETSID) dotnet run --project $(DOTCL_ROOT)runtime/runtime.csproj -p:DotclNoEmit=true -- --core $(DOTCL_ROOT)compiler/dotcl.core $(DOTCL_ROOT)test/regression/run.lisp
+	$(SETSID) dotnet run --project $(DOTCL_ROOT)runtime/runtime.csproj -p:DotclNoEmit=true -- --core $(DOTCL_ROOT)compiler/dotcl.core $(DOTCL_ROOT)test/regression/run.lisp </dev/null
 
 # Only the named regression files, in one mode: compiled, interp (tree-walk evaluator) or
 # emitfree (emit-free build). Prints PASSED / FAILED and the names of failing tests, exits
@@ -180,9 +199,9 @@ test-regression-files: $(if $(FAST),,build $(DOTCL_ROOT)compiler/cil-out.sil ref
 	@test -n "$(FILES)" || { echo 'FILES="test/regression/x.lisp ..." is required'; exit 2; }
 	@echo "=== Running regression files ($(MODE)): $(FILES) ==="
 	@case "$(MODE)" in \
-	  compiled) DOTCL_FILES="$(FILES)" $(SETSID) dotnet run --project $(DOTCL_ROOT)runtime/runtime.csproj -- --asm $(DOTCL_ROOT)compiler/cil-out.sil $(DOTCL_ROOT)test/regression-files.lisp ;; \
-	  interp) DOTCL_FILES="$(FILES)" $(SETSID) dotnet run --project $(DOTCL_ROOT)runtime/runtime.csproj -- --asm $(DOTCL_ROOT)compiler/cil-out.sil --eval '(setq dotcl:*evaluator-mode* :interpret)' $(DOTCL_ROOT)test/regression-files.lisp ;; \
-	  emitfree) DOTCL_FILES="$(FILES)" $(SETSID) dotnet run --project $(DOTCL_ROOT)runtime/runtime.csproj -p:DotclNoEmit=true -- --core $(DOTCL_ROOT)compiler/dotcl.core $(DOTCL_ROOT)test/regression-files.lisp ;; \
+	  compiled) DOTCL_FILES="$(FILES)" $(SETSID) dotnet run --project $(DOTCL_ROOT)runtime/runtime.csproj -- --asm $(DOTCL_ROOT)compiler/cil-out.sil $(DOTCL_ROOT)test/regression-files.lisp </dev/null ;; \
+	  interp) DOTCL_FILES="$(FILES)" $(SETSID) dotnet run --project $(DOTCL_ROOT)runtime/runtime.csproj -- --asm $(DOTCL_ROOT)compiler/cil-out.sil --eval '(setq dotcl:*evaluator-mode* :interpret)' $(DOTCL_ROOT)test/regression-files.lisp </dev/null ;; \
+	  emitfree) DOTCL_FILES="$(FILES)" $(SETSID) dotnet run --project $(DOTCL_ROOT)runtime/runtime.csproj -p:DotclNoEmit=true -- --core $(DOTCL_ROOT)compiler/dotcl.core $(DOTCL_ROOT)test/regression-files.lisp </dev/null ;; \
 	  *) echo "MODE must be compiled, interp or emitfree"; exit 2 ;; \
 	esac
 
@@ -205,19 +224,10 @@ test-coverage: build $(DOTCL_ROOT)compiler/cil-out.sil
 
 # Asserts a packed tool's nuspec describes the app, not dotcl. Needs published
 # dotcl packages (`make pack`); skips cleanly when they are absent.
-# Tests of the scripts under ci/ that do not need the build.
-test-ci-scripts:
-	sh $(DOTCL_ROOT)test/bench-gate/check.sh $(DOTCL_ROOT)
-	sh $(DOTCL_ROOT)test/ci/prune-nuget.sh $(DOTCL_ROOT)
-	sh $(DOTCL_ROOT)test/ci/startup-time.sh $(DOTCL_ROOT)
-	sh $(DOTCL_ROOT)test/ci/set-version.sh $(DOTCL_ROOT)
-	sh $(DOTCL_ROOT)test/ci/run-target.sh $(DOTCL_ROOT)
-	bash $(DOTCL_ROOT)test/ci/check-run-manifest.sh
+# Tests of the scripts that do not need the build (double-colon: Makefile.internal adds the tests of the internal tooling).
+test-ci-scripts::
 	sh $(DOTCL_ROOT)test/ci/sync-contrib-copies.sh $(DOTCL_ROOT)
 	sh $(DOTCL_ROOT)test/ci/ansi-gate-empty-category.sh $(DOTCL_ROOT)
-	sh $(DOTCL_ROOT)test/ci/check-script-refs-test.sh $(DOTCL_ROOT)
-	sh $(DOTCL_ROOT)test/ci/lane-emitfree-files-test.sh $(DOTCL_ROOT)
-	DOTCL_LISP="$(DOTCL_LISP)" sh $(DOTCL_ROOT)test/ci/cross-compile-deterministic.sh $(DOTCL_ROOT)
 
 test-pack-nuspec: build
 	@echo "=== Running pack nuspec checks ==="
@@ -234,7 +244,7 @@ test-pack-library-e2e: build $(DOTCL_ROOT)compiler/dotcl.core
 # The same, with the library packed by a released dotcl (installed from nuget.org)
 # and loaded by this one: the old fasls have to load and run here as they are.
 # Pinned like the seed; move it to the newest release when one ships.
-PREVIOUS_DOTCL_VERSION ?= 0.1.37
+PREVIOUS_DOTCL_VERSION ?= 0.1.38
 
 test-pack-library-previous: build $(DOTCL_ROOT)compiler/dotcl.core
 	@echo "=== Running library package check (packed by dotcl $(PREVIOUS_DOTCL_VERSION)) ==="
@@ -308,15 +318,6 @@ test-core-bytes: build $(DOTCL_ROOT)compiler/dotcl.core
 test-cli-exit: build $(DOTCL_ROOT)compiler/cil-out.sil
 	@echo "=== Running script exit-code checks ==="
 	sh $(DOTCL_ROOT)test/cli-exit/check.sh $(DOTCL_ROOT)
-
-# A net for changes to the reader: reads the sources of the Quicklisp libraries
-# (the dists bench/library-status installs) and compares with the previous run,
-# printing the files that got worse. LIMIT is how many files to read (default
-# 500, or "all"). Not in CI; run it before and after a change to the reader.
-LIMIT ?= 500
-test-reader-corpus: build $(DOTCL_ROOT)compiler/cil-out.sil
-	@echo "=== Reading library sources with the reader ==="
-	sh $(DOTCL_ROOT)test/reader-corpus/check.sh $(DOTCL_ROOT) $(LIMIT)
 
 test-ansi-extra: build $(DOTCL_ROOT)compiler/cil-out.sil
 	@echo "=== Running CLHS audit extra tests ==="
@@ -432,14 +433,16 @@ test-random-forms: build $(DOTCL_ROOT)compiler/cil-out.sil setup-ansi-test
 			status=1; \
 		else \
 			: 'A case SBCL did not finish (:TIMEOUT) or could not compile because of a bug'; \
-			: 'in its compiler (:SBCL-COMPILER-ERROR) is not compared.'; \
-			awk 'NR==FNR { s[FNR] = $$0; next } { print (s[FNR] ~ / :(TIMEOUT|SBCL-COMPILER-ERROR)[)]$$/ ? s[FNR] : $$0) }' \
+			: 'in its compiler (:SBCL-COMPILER-ERROR), or on which SBCL disagrees with itself'; \
+			: '(:SBCL-SELF: optimized and unoptimized forms), is not compared.'; \
+			awk 'NR==FNR { s[FNR] = $$0; next } { print (s[FNR] ~ / :(TIMEOUT|SBCL-COMPILER-ERROR|SBCL-SELF)[)]$$/ ? s[FNR] : $$0) }' \
 				result-sbcl.lsp result-dotcl.lsp > result-dotcl-cmp.lsp; \
 			diff result-dotcl-cmp.lsp result-sbcl.lsp > diff.txt; \
 			n=$$(grep -c '^<' diff.txt); \
 			t=$$(grep -c ' :TIMEOUT)$$' result-sbcl.lsp); \
 			b=$$(grep -c ' :SBCL-COMPILER-ERROR)$$' result-sbcl.lsp); \
-			echo "random-forms: $$n cases differ from SBCL (diff.txt), $$t not finished by SBCL, $$b not compiled by SBCL (sbcl.log)"; \
+			s=$$(grep -c ' :SBCL-SELF)$$' result-sbcl.lsp); \
+			echo "random-forms: $$n cases differ from SBCL (diff.txt), $$t not finished by SBCL, $$b not compiled by SBCL (sbcl.log), $$s where SBCL differs from itself"; \
 			if [ "$$n" != 0 ]; then \
 				echo "random-forms: seed $$(awk '/^  seed / { print $$2; exit }' self-summary.txt)"; \
 				for i in $$(awk '/^</ { sub(/^\(/, "", $$2); print $$2 }' diff.txt); do \
@@ -587,37 +590,6 @@ test-ansi-all: build setup-ansi-test
 		echo "test-ansi-all: categories that did not finish:$$broken" >&2; \
 		exit 1; \
 	fi
-
-# docs/library-status.md, end to end: try every system in targets.txt with this
-# build (stage 2), then render the table from what happened (stage 3). Stage 1
-# (choosing the targets from a dist) is a separate, rarer run -- see
-# bench/library-status/README.md.
-#
-# LIMIT=1 does one system, which is how to check the pipeline without paying for
-# the whole list. The measurement is deliberately serial and bounds each system
-# rather than the run; the script explains why.
-#
-# Rendering runs on the host Lisp, not on dotcl: it is text handling over a JSON
-# file, and it has to work in a tree where nothing has been installed yet.
-library-status: bench-build $(DOTCL_ROOT)compiler/cil-out.sil $(DOTCL_ROOT)compiler/dotcl.core refresh-fasls
-	@sh $(DOTCL_ROOT)bench/library-status/run-quickload.sh $(DOTCL_ROOT).
-	@DOTCL_VERSION="$$(git -C $(DOTCL_ROOT). describe --tags --always)" \
-	  $(DOTCL_LISP) --load $(DOTCL_ROOT)bench/library-status/render.lisp
-	@sh $(DOTCL_ROOT)bench/library-status/check-scrub.sh $(DOTCL_ROOT).
-
-# Stage 2b: run the test suite of every row that loads and judge it per test
-# framework (bench/library-status/run-tests.sh), then re-render. Only a
-# recognised, all-passing summary makes a row ok; see the README.
-library-status-tests: bench-build $(DOTCL_ROOT)compiler/cil-out.sil $(DOTCL_ROOT)compiler/dotcl.core refresh-fasls
-	@sh $(DOTCL_ROOT)bench/library-status/run-tests.sh $(DOTCL_ROOT).
-	@DOTCL_VERSION="$$(git -C $(DOTCL_ROOT). describe --tags --always)" \
-	  $(DOTCL_LISP) --load $(DOTCL_ROOT)bench/library-status/render.lisp
-	@sh $(DOTCL_ROOT)bench/library-status/check-scrub.sh $(DOTCL_ROOT).
-
-# The dist check of the library-status scripts: they measure only against the
-# published dotcl dist. Needs no network and no build.
-test-library-status-dists:
-	sh $(DOTCL_ROOT)test/library-status-dists/check.sh $(DOTCL_ROOT)
 
 # The gate over an ANSI run: the set of failing test names must be the set
 # ansi-state.json records. Runs against the outputs test-ansi-all left behind,
@@ -1023,7 +995,7 @@ bench-survey: setup-cl-bench bench-build
 	eval timeout $(BENCH_TIMEOUT) $(SBCL_RUN) $$EVAL_ARGS --load $(DOTCL_ROOT)bench/cl-bench-runner/run.lisp --eval "'(quit)'" 2>$(BENCH_TMP)/bench-survey-sbcl.txt; \
 	rc=$$?; if [ $$rc -eq 124 ]; then echo ";; SBCL TIMEOUT after $(BENCH_TIMEOUT)s"; fi
 	@# The aggregation runs on dotcl itself, so the public bench path needs no
-	@# python3. -v:q keeps MSBuild's build output off stdout, which is the state
+	@# extra tool. -v:q keeps MSBuild's build output off stdout, which is the state
 	@# file here; a build failure still stops the mv because the exit code is
 	@# non-zero. (--nologo is not a `dotnet run` flag; it would be forwarded to
 	@# the app and displace --asm from argv[0].)
@@ -1054,7 +1026,7 @@ PARITY_EXE      = $(PARITY_DIR)/bin/Release/net10.0/$(PARITY_EXE_NAME)
 # processes, which is more than the CI threshold is trying to detect.
 #
 # Five, not two, because some kernels run at two distinct speeds depending on
-# the process (code placement; bench/gate/modes.awk), and the minimum only reports
+# the process (code placement; bench/csharp-parity/modes.lisp), and the minimum only reports
 # the fast one if some process drew it. In one recorded case 10 of 14 processes
 # drew the slow group: two processes then miss the fast group about half the
 # time, five about a fifth. Five is also enough for the split itself to be
@@ -1077,17 +1049,6 @@ PARITY_PASSES  ?= 5
 # first fast process.
 PARITY_EXTRA_PASSES ?= 16
 
-# The key bench/gate/check-ratios.sh looks the baselines up under. A ratio belongs to
-# one machine, not to a platform: the self-hosted CI runners and the Linux
-# laptop used for A/B timing are both linux-x64 and differ by more than the
-# gate's threshold on the same commit (fib 3.7 against 4.5, fixnum-loop 1.0
-# against 1.9). So a machine with entries of its own in ratio-baseline.json is
-# keyed "<rid>@<cpu>", where <cpu> is BENCH_CPU below, and every other machine
-# of the platform falls back to the plain "<rid>" entries. Set BENCH_PLATFORM to
-# judge against some other machine's numbers on purpose.
-BENCH_CPU := $(shell (sed -n 's/^model name[^:]*: *//p' /proc/cpuinfo 2>/dev/null; sysctl -n machdep.cpu.brand_string 2>/dev/null) | head -1 | tr 'A-Z' 'a-z' | sed -e 's/([a-z]*)//g' -e 's/[^a-z0-9][^a-z0-9]*/-/g' -e 's/^-//' -e 's/-$$//')
-BENCH_PLATFORM ?= $(if $(and $(BENCH_CPU),$(shell grep -F '"$(HOST_RID)@$(BENCH_CPU)/' $(DOTCL_ROOT)bench/gate/ratio-baseline.json 2>/dev/null)),$(HOST_RID)@$(BENCH_CPU),$(HOST_RID))
-
 .PHONY: bench-parity
 
 ifeq ($(wildcard bench/csharp-parity/kernels.lisp),)
@@ -1103,7 +1064,7 @@ else
 bench-parity: cross-compile bench-build compile-core-fasl
 	@mkdir -p $(BENCH_TMP)
 	@echo "=== Building the C# side ==="
-	@$(BENCH_RUNTIME) --core $(DOTCL_ROOT)compiler/dotcl.core $(DOTCL_ROOT)bench/gate/test-modes.lisp
+	@$(BENCH_RUNTIME) --core $(DOTCL_ROOT)compiler/dotcl.core $(DOTCL_ROOT)bench/csharp-parity/test-modes.lisp
 	@dotnet build $(PARITY_DIR)/Parity.csproj -c Release -v:q --nologo
 	@rm -f $(BENCH_TMP)/parity-csharp.txt $(BENCH_TMP)/parity-dotcl.txt
 	@for pass in $$(seq 1 $(PARITY_PASSES)); do \
@@ -1113,12 +1074,13 @@ bench-parity: cross-compile bench-build compile-core-fasl
 	    DOTNET_gcServer=0 $(SETSID) timeout $(BENCH_TIMEOUT) $(BENCH_RUNTIME) --asm $(DOTCL_ROOT)compiler/cil-out.sil $(PARITY_DIR)/kernels.lisp < /dev/null | tee -a $(BENCH_TMP)/parity-dotcl.txt; \
 	done
 	@echo "=== per-process distribution ==="
-	@$(BENCH_RUNTIME) --core $(DOTCL_ROOT)compiler/dotcl.core $(DOTCL_ROOT)bench/gate/process-modes.lisp --no-compare dotcl=$(BENCH_TMP)/parity-dotcl.txt csharp=$(BENCH_TMP)/parity-csharp.txt
+	@$(BENCH_RUNTIME) --core $(DOTCL_ROOT)compiler/dotcl.core $(DOTCL_ROOT)bench/csharp-parity/process-modes.lisp --no-compare dotcl=$(BENCH_TMP)/parity-dotcl.txt csharp=$(BENCH_TMP)/parity-csharp.txt
 	@extra=0; \
 	while :; do \
 	    BENCH_RUNTIME=$(BENCH_RUNTIME) bash $(PARITY_DIR)/make-parity-state.sh $(BENCH_TMP)/parity-csharp.txt $(BENCH_TMP)/parity-dotcl.txt $(DOTCL_ROOT)bench-state.json > $(BENCH_TMP)/parity-state-new.json && mv $(BENCH_TMP)/parity-state-new.json $(DOTCL_ROOT)bench-state.json || exit 1; \
 	    echo "Updated bench-state.json"; \
-	    bash $(DOTCL_ROOT)bench/gate/check-ratios.sh $(DOTCL_ROOT)bench-state.json $(DOTCL_ROOT)bench/gate/ratio-baseline.json $(BENCH_PLATFORM) > $(BENCH_TMP)/parity-check.txt; rc=$$?; \
+	    if [ -z "$(PARITY_GATE_CMD)" ]; then echo "no ratio gate in this tree: the ratios are in bench-state.json"; break; fi; \
+	    $(PARITY_GATE_CMD) > $(BENCH_TMP)/parity-check.txt; rc=$$?; \
 	    if [ $$rc -ne 1 ] || [ $$extra -ge $(PARITY_EXTRA_PASSES) ]; then cat $(BENCH_TMP)/parity-check.txt; exit $$rc; fi; \
 	    extra=$$((extra + 1)); \
 	    echo "=== over the limit with $$(( $(PARITY_PASSES) + extra - 1 )) dotcl processes: $$(grep -E '^  parity/.* FAIL ' $(BENCH_TMP)/parity-check.txt | awk '{print $$1}' | tr '\n' ' ')==="; \
@@ -1127,29 +1089,6 @@ bench-parity: cross-compile bench-build compile-core-fasl
 	done
 
 endif
-
-# Code generated by Coalton, timed on dotcl and SBCL (bench/coalton/README.md).
-# COALTON_DIR is a Coalton checkout; Quicklisp must have Coalton's dependencies.
-.PHONY: bench-coalton
-bench-coalton: cross-compile bench-build compile-core-fasl compile-quicklisp-fasl
-	@test -n "$(COALTON_DIR)" || { echo "bench-coalton: set COALTON_DIR to a Coalton checkout"; exit 2; }
-	@bash $(DOTCL_ROOT)bench/coalton/compare.sh $(COALTON_DIR) $(BENCH_TMP)/coalton
-
-# The compiled regression suite timed file by file, judged against the per-file
-# table bench/gate/regression-file-times.tsv (rows of <platform>); the whole
-# time goes into bench-state.json as "regression/compiled". The suite is mostly
-# compile time (thousands of small forms, compiled and run), so this is the
-# number that shows a compiler change making compilation slower. Seconds, not
-# ratios: only comparable on the machine the table came from.
-# regression-time-baseline runs the suite twice and rewrites this platform's
-# rows with the smaller time of each file; run it on that machine after a
-# landing.
-REGRESSION_TIME_ARGS = $(DOTCL_ROOT). $(DOTCL_ROOT)bench-state.json $(DOTCL_ROOT)bench/gate/regression-file-times.tsv $(BENCH_PLATFORM) $(BENCH_TMP)/regression-time.txt
-.PHONY: regression-time-baseline
-regression-time regression-time-baseline: build $(DOTCL_ROOT)compiler/cil-out.sil refresh-fasls
-	@mkdir -p $(BENCH_TMP)
-	$(TREE_STAMP)
-	@bash $(DOTCL_ROOT)bench/gate/regression-time.sh $(if $(filter regression-time-baseline,$@),--record) $(REGRESSION_TIME_ARGS)
 
 
 ## --- IL parity (bench/il-parity) ------------------------------------------
@@ -1617,7 +1556,7 @@ runtime_ref = $(shell ls -d $(NUGET_PKG_DIR)/microsoft.netcore.app.runtime.$(1)/
 #  after the full name, so that a *.fasl or *.core glob never matches one.)
 define R2R_RULES
 compile-core-fasl-r2r-$(1): compile-core-fasl prime-crossgen2
-	dotnet publish $$(DOTCL_ROOT)runtime/runtime.csproj -c Release -r $(1) --self-contained false -p:PublishReadyToRun=true >/dev/null
+	dotnet publish $$(DOTCL_ROOT)runtime/runtime.csproj -c Release -r $(1) --self-contained false -p:PublishReadyToRun=true $$(_PACK_VERSION_ARG) >/dev/null
 	@test -n "$$(CROSSGEN2)" || (echo "error: crossgen2 not found (HOST_RID=$(HOST_RID)). Is 'dotnet --info' showing the correct RID?" && exit 1)
 	@test -n "$$(call runtime_ref,$(1))" || (echo "error: runtime ref for $(1) not found" && exit 1)
 	cp $$(DOTCL_ROOT)compiler/dotcl.core $$(DOTCL_ROOT)compiler/dotcl.core.dll
@@ -1804,3 +1743,29 @@ loc:
 clean:
 	rm -f $(DOTCL_ROOT)runtime/Generated.cs
 	dotnet clean $(DOTCL_ROOT)runtime/runtime.csproj
+
+# Differential fuzz (test/fuzz/opt-fuzz.lisp: the shapes the optimizations compile specially; FZ_FILE=sem-fuzz: CLOS, conditions, FORMAT, sequences): the same generated
+# expressions run compiled and interpreted on dotcl, which must agree, and on SBCL when RANDOM_SBCL is set, whose
+# differing lines are only listed (a difference is a case to read, not a failure). Not part of any gate; run by hand.
+FZ_N ?= 3000
+FZ_SEED ?= 1
+FZ_FILE ?= opt-fuzz
+FZ_OUT ?= out/$(FZ_FILE)/
+.PHONY: test-opt-fuzz
+test-opt-fuzz: build $(DOTCL_ROOT)compiler/cil-out.sil
+	@mkdir -p $(DOTCL_ROOT)$(FZ_OUT)
+	$(RANDOM_DOTCL) --eval '(defparameter cl-user::*fz-n* $(FZ_N))' --eval '(defparameter cl-user::*fz-seed* $(FZ_SEED))' \
+		--eval '(defparameter cl-user::*fz-out* "$(FZ_OUT)compiled.txt")' --eval '(defparameter cl-user::*fz-cases* "$(FZ_OUT)cases.txt")' \
+		--load test/fuzz/$(FZ_FILE).lisp --eval '(dotcl:quit)' < /dev/null > $(DOTCL_ROOT)$(FZ_OUT)compiled.log 2>&1
+	$(RANDOM_DOTCL) --eval '(setq dotcl:*evaluator-mode* :interpret)' --eval '(defparameter cl-user::*fz-mode* :eval)' \
+		--eval '(defparameter cl-user::*fz-n* $(FZ_N))' --eval '(defparameter cl-user::*fz-seed* $(FZ_SEED))' \
+		--eval '(defparameter cl-user::*fz-out* "$(FZ_OUT)interp.txt")' --load test/fuzz/$(FZ_FILE).lisp --eval '(dotcl:quit)' < /dev/null > $(DOTCL_ROOT)$(FZ_OUT)interp.log 2>&1
+	cd $(DOTCL_ROOT)$(FZ_OUT) && diff -a compiled.txt interp.txt > compiled-vs-interp.diff || { echo "opt-fuzz: compiled and interpreted differ (see $(FZ_OUT)compiled-vs-interp.diff)"; exit 1; }
+	@if [ -n "$(RANDOM_SBCL)" ]; then cd $(DOTCL_ROOT) && $(RANDOM_SBCL) \
+		--eval '(defparameter cl-user::*fz-n* $(FZ_N))' --eval '(defparameter cl-user::*fz-seed* $(FZ_SEED))' \
+		--eval '(defparameter cl-user::*fz-out* "$(FZ_OUT)sbcl.txt")' --load test/fuzz/$(FZ_FILE).lisp --eval '(cl-user::quit)' < /dev/null > $(FZ_OUT)sbcl.log 2>&1; \
+		cd $(FZ_OUT) && diff -a compiled.txt sbcl.txt > compiled-vs-sbcl.diff; \
+		echo "opt-fuzz: $$(grep -ac '^<' compiled-vs-sbcl.diff) cases differ from SBCL (see $(FZ_OUT)compiled-vs-sbcl.diff, forms in $(FZ_OUT)cases.txt)"; \
+		else echo "opt-fuzz: RANDOM_SBCL is not set; compiled and interpreted agree on $(FZ_N) cases"; fi
+
+-include $(DOTCL_ROOT)Makefile.internal

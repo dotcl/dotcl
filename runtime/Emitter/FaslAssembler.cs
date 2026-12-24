@@ -1065,16 +1065,10 @@ public class FaslAssembler
             typeof(LispObject), directParamTypes);
         var dil = directMethod.GetILGenerator().ForLibrary();
 
-        dil.Emit(OpCodes.Ldarg_0);                   // self
-        for (int i = 0; i < paramCount; i++)
-        {
-            dil.Emit(OpCodes.Ldarg, i + 1);
-            // Checked, so the TYPE-ERROR names the value; a cast would lose it.
-            dil.Emit(OpCodes.Call, TypedArgLMI);
-        }
-        dil.Emit(OpCodes.Call, nativeMethod);
-        // native body already returns LispObject; no Fixnum.Make wrapping needed
-        dil.Emit(OpCodes.Ret);
+        // Checked, so the TYPE-ERROR names the value; a cast would lose it. The shell links a frame of its own when it can,
+        // as a typed shell does (the registration below marks the entry), so a boxed call takes InvokeN's entry-pointer path.
+        bool nativeSelfFramed = CilAssembler.CanSelfFrame(name, paramCount, noFrame);
+        CilAssembler.EmitNativeShell(dil, name, paramCount, nativeMethod, nativeSelfFramed, unit: false);
 
         // 3. Array wrapper: static LispObject Name_wrap_N(LispObject[] args)
         // This is the slow fallback (apply / arity-mismatched calls); the hot paths are
@@ -1123,7 +1117,7 @@ public class FaslAssembler
         if (defPkg != null) structMap.RecordPackageName(defPkg);
         EmitRegistrationInto(initIl, name, wrapperMethod, paramCount, defPkg,
             directBodyMethod: directMethod, nativeBodyMethod: nativeMethod,
-            selfBound: true, noFrame: noFrame, lambdaList: lambdaList);
+            selfBound: true, noFrame: noFrame, lambdaList: lambdaList, selfFramed: nativeSelfFramed);
     }
 
     // A small typed body is inlined into its shell (and into typed callers).
@@ -1252,6 +1246,119 @@ public class FaslAssembler
             lambdaList: f.LambdaList != null ? CilAssembler.FaslLambdaListText(f.LambdaList, f.Pkg) : null,
             typedEntry: (typedEntryMethod, f.Sig), typedFramedEntry: framedEntry,
             typedArgRanges: CilAssembler.TypedArgRanges(f), leafEntry: leaf, plainEntry: plainEntry);
+    }
+
+    /// <summary>A local function (LABELS / FLET) with a typed entry: as a DEFUN,
+    /// but the LispFunction is left on the stack for the binding.</summary>
+    internal static void EmitLocalTypedInto(
+        TypeBuilder tb, ILGenerator il, CilAssembler.FaslStructInternMap structMap,
+        CilAssembler.TypedForm f, int id)
+    {
+        int n = f.ParamCount;
+        string name = f.Name;
+
+        var typedMethod = tb.DefineMethod(SanitizeName(name) + "_typed_" + id,
+            MethodAttributes.Public | MethodAttributes.Static,
+            TypedEntrySig.ReturnType(f.Sig), TypedEntrySig.BodyParamTypes(f.Sig, f.SelfFree));
+        var bodyAsm = new CilAssembler();
+        bodyAsm._il = typedMethod.GetILGenerator().ForLibrary();
+        bodyAsm._faslMode = true;
+        bodyAsm._faslTypeBuilder = tb;
+        bodyAsm._faslStructMap = structMap;
+        bodyAsm._typedSelfMethod = typedMethod;
+        bodyAsm.AssembleTypedBody(f);
+        var typedEntryMethod = (MethodBuilder)CilAssembler.TypedEntryMethod(f, typedMethod,
+            () => tb.DefineMethod(SanitizeName(name) + "_typedw_" + id,
+                MethodAttributes.Public | MethodAttributes.Static,
+                TypedEntrySig.ReturnType(f.Sig), TypedEntrySig.ParamTypes(f.Sig)),
+            m => ((MethodBuilder)m).GetILGenerator().ForLibrary());
+
+        var shellTypes = new Type[n + 1];
+        shellTypes[0] = typeof(LispFunction);
+        for (int i = 0; i < n; i++) shellTypes[i + 1] = typeof(LispObject);
+        var shellMethod = tb.DefineMethod(SanitizeName(name) + "_shell_" + id,
+            MethodAttributes.Public | MethodAttributes.Static, typeof(LispObject), shellTypes);
+        bool selfFramed = CilAssembler.CanSelfFrame(name, n, f.NoFrame);
+        bool plainEntry = f.NoFrame && CilAssembler.CanSelfFrame(name, n, false);
+        CilAssembler.EmitTypedShell(shellMethod.GetILGenerator().ForLibrary(), f, typedMethod,
+            selfFramed, entryCheck: plainEntry ? ClosureEntryCheckMI : null);
+
+        MethodBuilder? framedEntry = null;
+        if (CilAssembler.CanTypedFrame(name, n, f.NoFrame))
+        {
+            framedEntry = tb.DefineMethod(SanitizeName(name) + "_tentry_" + id,
+                MethodAttributes.Public | MethodAttributes.Static,
+                TypedEntrySig.ReturnType(f.Sig), TypedEntrySig.ParamTypes(f.Sig));
+            CilAssembler.EmitTypedFramedEntry(framedEntry.GetILGenerator().ForLibrary(), f, typedMethod);
+        }
+
+        // The array entry needs no symbol: the shell ignores a SelfFree body's
+        // leading argument and a body that uses it is reached through _funcN.
+        var wrapperMethod = tb.DefineMethod(SanitizeName(name) + "_" + id,
+            MethodAttributes.Public | MethodAttributes.Static,
+            typeof(LispObject), new[] { typeof(LispObject[]) });
+        var wil = wrapperMethod.GetILGenerator().ForLibrary();
+        wil.Emit(OpCodes.Ldstr, name);
+        wil.Emit(OpCodes.Ldarg_0);
+        wil.Emit(OpCodes.Ldc_I4, n);
+        wil.Emit(OpCodes.Call, CheckArityExactMI);
+        wil.Emit(OpCodes.Ldnull);
+        for (int i = 0; i < n; i++)
+        {
+            wil.Emit(OpCodes.Ldarg_0);
+            wil.Emit(OpCodes.Ldc_I4, i);
+            wil.Emit(OpCodes.Ldelem_Ref);
+        }
+        wil.Emit(OpCodes.Call, shellMethod);
+        wil.Emit(OpCodes.Ret);
+
+        il.Emit(OpCodes.Ldnull);
+        il.Emit(OpCodes.Ldftn, wrapperMethod);
+        il.Emit(OpCodes.Newobj, typeof(Func<LispObject[], LispObject>)
+            .GetConstructor(new[] { typeof(object), typeof(IntPtr) })!);
+        il.Emit(OpCodes.Ldstr, name);
+        il.Emit(OpCodes.Ldc_I4, n);
+        il.Emit(OpCodes.Newobj, LispFuncCtor);
+
+        if (f.LambdaList != null)
+        {
+            il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Ldstr, CilAssembler.FaslLambdaListText(f.LambdaList, f.Pkg));
+            il.Emit(OpCodes.Call, SetLambdaListSourceMI);
+        }
+        if (f.NoFrame)
+        {
+            il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Callvirt, typeof(LispFunction).GetMethod("SuppressDebugFrame")!);
+        }
+
+        EmitInstallDirectOnStack(il, new List<DirectArity>
+            { new DirectArity(n, true, shellMethod, false) });
+        if (selfFramed)
+        {
+            il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Ldftn, shellMethod);
+            il.Emit(OpCodes.Ldc_I4, n);
+            il.Emit(OpCodes.Callvirt, SetSelfFramedEntryMI);
+        }
+
+        il.Emit(OpCodes.Dup);
+        il.Emit(OpCodes.Ldnull);
+        il.Emit(OpCodes.Ldftn, typedEntryMethod);
+        il.Emit(OpCodes.Newobj, TypedEntrySig.DelegateType(f.Sig)
+            .GetConstructor(new[] { typeof(object), typeof(IntPtr) })!);
+        il.Emit(OpCodes.Ldc_I4, TypedEntrySig.Code(f.Sig));
+        il.Emit(OpCodes.Callvirt, SetTypedEntryMI);
+        if (framedEntry != null)
+        {
+            il.Emit(OpCodes.Dup);
+            foreach (var v in CilAssembler.TypedArgRanges(f)) il.Emit(OpCodes.Ldc_I8, v);
+            il.Emit(OpCodes.Callvirt, SetTypedArgRangesMI);
+            il.Emit(OpCodes.Dup);
+            il.Emit(OpCodes.Ldftn, framedEntry);
+            il.Emit(OpCodes.Ldc_I4, TypedEntrySig.Code(f.Sig));
+            il.Emit(OpCodes.Callvirt, SetTypedFramedEntryMI);
+        }
     }
 
     /// <summary>One typed arity of an &amp;optional / &amp;key / &amp;rest function:

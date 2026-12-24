@@ -1,0 +1,75 @@
+;;; MAKE-ARRAY :INITIAL-CONTENTS with a list, for an unboxed numeric or character vector, stores the elements
+;;; in one pass. What is stored, and what is rejected, is what the boxed-array path gave.
+
+(defun mic-hits () (dotnet:static "DotCL.Runtime" "InitialContentsListFast"))
+
+(defun mic (type n contents)
+  (let* ((h0 (mic-hits))
+         (r (handler-case (let ((v (make-array n :element-type type :initial-contents contents)))
+                            (list (coerce v 'list) (array-element-type v)))
+              (error () :error))))
+    (list r (- (mic-hits) h0))))
+
+(deftest make-array-contents.sizes
+  (list (mic '(unsigned-byte 8) 0 '())
+        (mic '(unsigned-byte 8) 1 '(7))
+        (mic '(unsigned-byte 8) 3 '(0 255 7))
+        (mic '(unsigned-byte 8) 3 '(1 2))
+        (mic '(unsigned-byte 8) 2 '(1 2 3))
+        (mic '(unsigned-byte 8) 2 '(1 2 . 3)))
+  (((nil (unsigned-byte 8)) 0) (((7) (unsigned-byte 8)) 1) (((0 255 7) (unsigned-byte 8)) 1)
+   (:error 0) (:error 0) (:error 0)))
+
+(deftest make-array-contents.widths-and-limits
+  (list (mic '(unsigned-byte 16) 2 '(0 65535))
+        (mic '(unsigned-byte 32) 2 '(0 4294967295))
+        (mic '(unsigned-byte 15) 2 '(0 4095))
+        (mic '(signed-byte 8) 2 '(-128 127))
+        (mic '(signed-byte 32) 2 '(-2147483648 2147483647))
+        (mic '(signed-byte 64) 2 '(-9223372036854775808 9223372036854775807))
+        (mic 'fixnum 2 (list most-negative-fixnum most-positive-fixnum))
+        (mic 'double-float 2 '(1.5d0 -0.0d0))
+        (mic 'single-float 2 '(2.5f0 1f10))
+        (mic 'character 2 '(#\a #\b)))
+  ((((0 65535) (unsigned-byte 16)) 1) (((0 4294967295) (unsigned-byte 32)) 1)
+   (((0 4095) (unsigned-byte 15)) 1) (((-128 127) (signed-byte 8)) 1)
+   (((-2147483648 2147483647) (signed-byte 32)) 1)
+   (((-9223372036854775808 9223372036854775807) (signed-byte 64)) 1)
+   (((#.most-negative-fixnum #.most-positive-fixnum) fixnum) 1)
+   (((1.5d0 -0.0d0) double-float) 1) (((2.5f0 1f10) single-float) 1)
+   (((#\a #\b) character) 1)))
+
+(deftest make-array-contents.not-an-element
+  (list (mic '(unsigned-byte 8) 2 '(1 256))
+        (mic '(unsigned-byte 8) 2 '(-1 1))
+        (mic '(unsigned-byte 32) 2 '(1 4294967296))
+        (mic '(unsigned-byte 32) 2 '(1 100000000000000000000))
+        (mic '(signed-byte 8) 2 '(1 128))
+        (mic '(unsigned-byte 15) 2 '(1 32768))
+        (mic '(unsigned-byte 8) 2 '(1 1.5))
+        (mic 'double-float 2 '(1d0 1))
+        (mic 'single-float 2 '(1f0 1d0))
+        (mic 'character 2 '(#\a 97))
+        (mic '(unsigned-byte 8) 2 '(1 "a")))
+  ((:error 0) (:error 0) (:error 0) (:error 0) (:error 0) (:error 0) (:error 0)
+   (:error 0) (:error 0) (:error 0) (:error 0)))
+
+(deftest make-array-contents.other-containers-and-shapes
+  (let ((h0 (mic-hits))
+        (a (make-array '(2 2) :element-type '(unsigned-byte 8) :initial-contents '((1 2) (3 4))))
+        (b (make-array 3 :element-type '(unsigned-byte 8) :initial-contents (vector 5 6 7)))
+        (c (make-array 3 :element-type '(unsigned-byte 8) :initial-contents '(5 6 7) :fill-pointer 2 :adjustable t)))
+    (list (list (aref a 0 0) (aref a 0 1) (aref a 1 0) (aref a 1 1))
+          (coerce b 'list)
+          (list (length c) (aref c 1) (progn (setf (fill-pointer c) 3) (aref c 2)))
+          (- (mic-hits) h0)))
+  ((1 2 3 4) (5 6 7) (2 6 7) 1))
+
+(deftest-compiled-only make-array-contents.list-pass-is-taken
+  (let ((h0 (mic-hits)) (l (list 1 2 3 4)))
+    (make-array 4 :element-type '(unsigned-byte 8) :initial-contents l)
+    (make-array 4 :element-type '(unsigned-byte 32) :initial-contents l)
+    (make-array 4 :element-type 'bit :initial-contents (list 1 0 1 0))
+    (make-array 4 :element-type t :initial-contents l)
+    (- (mic-hits) h0))
+  2)

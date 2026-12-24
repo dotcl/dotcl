@@ -30,9 +30,7 @@
 
 (defun %fail-bytes (f)
   (funcall f)
-  (let ((b0 (dotnet:static "System.GC" "GetAllocatedBytesForCurrentThread")))
-    (funcall f)
-    (- (dotnet:static "System.GC" "GetAllocatedBytesForCurrentThread") b0)))
+  (min-allocated-bytes-logged f 3))
 
 (deftest-compiled-only float-accumulator-inner-let-value.results
   (list (%fail-clamp-loop) (%fail-clamp-loop-let*) (%fail-clamp-loop-shadow) (%fail-clamp-loop-shadow-acc))

@@ -13,8 +13,6 @@ bench/il-parity/tool/bin/
 bench/il-parity/tool/obj/
 bench/csharp-parity/bin/
 bench/csharp-parity/obj/
-bench/ablation/bin/
-bench/ablation/obj/
 output/
 
 ## Generated
@@ -44,6 +42,7 @@ bench-state.json
 ## temp Scripts
 *.sh
 # ...but committed tooling scripts are kept.
+!test/ci/mem-sample.sh
 !scripts/ilverify-check.sh
 !scripts/fasl-shape-check.sh
 !scripts/build-quicklisp.sh
@@ -67,35 +66,13 @@ bench-state.json
 !runtime/sdk/dev-feed.sh
 !test/ansi-failures.sh
 !test/ci/*.sh
+!test/pack-library-e2e/tool-package.sh
 !test/ansi-gate.sh
 !test/call-coverage/run.sh
 !test/call-coverage/report.sh
 !bench/cl-bench-runner/make-state.sh
-!bench/gate/check-ratios.sh
 !bench/il-parity/check-counts.sh
-!bench/coalton/compare.sh
-!bench/sil-shapes/count-sil.sh
-!bench/library-status/native.sh
 !bench/csharp-parity/make-parity-state.sh
-!bench/gate/regression-time.sh
-!bench/library-status/run-quickload.sh
-!bench/library-status/run-tests.sh
-!bench/library-status/net.sh
-!bench/library-status/scrub.sh
-!bench/library-status/check-scrub.sh
-!bench/library-status/run-forks.sh
-!bench/library-status/delta.sh
-!bench/jit-minopts/run.sh
-!bench/library-status/fetch-ql-projects.sh
-!bench/library-status/dists.sh
-!bench/library-status/runtime.sh
-!bench/library-status/ffi/run.sh
-!bench/ledger/run.sh
-!bench/ledger/remote.sh
-!bench/ledger/doc.sh
-!bench/ledger/build.sh
-!bench/jit-tiering/run.sh
-!bench/jit-tiering/gc-matrix.sh
 !samples/**/*.sh
 !test/*/check.sh
 !test/pack-nuspec/tool-deps.sh
@@ -122,16 +99,6 @@ scratch.txt
 *.txt
 # ...except the per-case method maps, which are the comparator's input, not output.
 !bench/il-parity/*/methods.txt
-# ...except the library-status target list: it is generated, but from dist
-# metadata rather than from a run, so it is checked in and reviewed as the input
-# to the next stage (bench/library-status/README.md).
-!bench/library-status/targets.txt
-# ...and the hand-picked list, which is the opposite: written by hand and read
-# by rank.lisp, so losing it would lose the only record of why those targets
-# are on the list at all.
-!bench/library-status/hand-picked.txt
-# ...and the oldest dotcl dist the ledger measures with, read by bench/ledger/run.sh.
-!bench/ledger/dotcl-dist-min.txt
 *.fasl
 # A fasl a released dotcl wrote, loaded by the regression suite as it is.
 !test/regression/legacy-fasl/*.fasl

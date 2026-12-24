@@ -57,6 +57,8 @@ the `--`, and reading the first element answers `"dotcl"`. Use it when handing
 the whole command line to code that expects the uiop shape; use
 `dotcl:script-arguments` for everything else.
 
+An application fasl run as `dotcl app.fasl a b` is given its arguments the same way as a script: `uiop:command-line-arguments` and `dotcl:script-arguments` both answer `("a" "b")`.
+
 ## Exit code
 
 Falling off the end of the file exits 0. `dotcl:quit` sets the code:

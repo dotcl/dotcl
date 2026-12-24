@@ -266,7 +266,7 @@
     (%sppr-row "FBOUNDP" 0 (fboundp *sppr-fsym*))
     (%sppr-row "SYMBOL-FUNCTION" 0 (symbol-function *sppr-fsym*))
     (%sppr-row "KEYWORDP" 0 (keywordp :sppr-kw))
-    (%sppr-row "MAKE-SYMBOL" 152 (make-symbol *sppr-long*))
+    (%sppr-row "MAKE-SYMBOL" 160 (make-symbol *sppr-long*))
     (%sppr-row "STRING-SYMBOL" 0 (string *sppr-long-sym*))
     (%sppr-row "EQ-SYMBOL" 0 (eq *sppr-esym* *sppr-esym*))
     (%sppr-row "TYPEP-SYMBOL" 0 (typep *sppr-long-sym* 'symbol))))

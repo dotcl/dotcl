@@ -55,7 +55,9 @@ public class LispPathname : LispObject
     // Quoting in a name, type or directory piece (not on Windows, where \ separates directories):
     // a backslash before * ? [ makes that character literal. The piece keeps the backslash
     // (it is the SBCL namestring syntax); the file system sees the character alone.
-    internal static bool IsQuotable(char c) => c == '*' || c == '?' || c == '[';
+    // A backslash before a . is the way a dot that belongs to the name or type is spelled in a namestring
+    // where a plain dot would split name from type. The component itself holds the plain dot.
+    internal static bool IsQuotable(char c) => c == '*' || c == '?' || c == '[' || c == '.';
 
     /// <summary>True when S holds a * or ? that is not quoted.</summary>
     internal static bool HasWildChar(string s)
@@ -77,8 +79,26 @@ public class LispPathname : LispObject
         var sb = new System.Text.StringBuilder();
         foreach (var c in s)
         {
-            if (IsQuotable(c)) sb.Append('\\');
+            if (c is '*' or '?' or '[') sb.Append('\\');
             sb.Append(c);
+        }
+        return sb.ToString();
+    }
+
+    /// <summary>A piece of a namestring with the backslash of each quoted dot removed.</summary>
+    private static string UnquoteDots(string s)
+        => Compat.IsWindows() || s.IndexOf("\\.", StringComparison.Ordinal) < 0 ? s : s.Replace("\\.", ".");
+
+    /// <summary>A name or type string as a namestring spells it: its dots quoted, except the first character
+    /// of a name (a dotfile), so that the piece reads back as it is.</summary>
+    private static string QuoteDots(string s, int from)
+    {
+        if (Compat.IsWindows() || s.IndexOf('.', from) < 0) return s;
+        var sb = new System.Text.StringBuilder(s.Length + 2);
+        for (int i = 0; i < s.Length; i++)
+        {
+            if (s[i] == '.' && i >= from && !(i > 0 && s[i - 1] == '\\')) sb.Append('\\');
+            sb.Append(s[i]);
         }
         return sb.ToString();
     }
@@ -105,7 +125,7 @@ public class LispPathname : LispObject
         for (int i = 0; i < chars.Length; i++)
         {
             if (chars[i] != '\\') continue;
-            if (i + 1 < chars.Length && chars[i + 1] is '*' or '?' or '[') continue;
+            if (i + 1 < chars.Length && chars[i + 1] is '*' or '?' or '[' or '.') continue;
             chars[i] = '/';
         }
         return new string(chars);
@@ -175,7 +195,6 @@ public class LispPathname : LispObject
             foreach (var part in parts)
             {
                 if (part == "..") dirs.Add(Startup.Keyword("UP"));
-                else if (part == ".") continue; // skip current dir
                 else if (part == "**") dirs.Add(Startup.Keyword("WILD-INFERIORS"));
                 else if (part == "*") dirs.Add(Startup.Keyword("WILD"));
                 else dirs.Add(new LispString(part));
@@ -186,22 +205,24 @@ public class LispPathname : LispObject
         // Parse filename
         if (!string.IsNullOrEmpty(filePart))
         {
+            // The last dot that is not quoted (a\.b) splits name from type; a quoted dot is part of the piece.
             int dotPos = filePart.LastIndexOf('.');
+            while (dotPos > 0 && !Compat.IsWindows() && filePart[dotPos - 1] == '\\') dotPos = filePart.LastIndexOf('.', dotPos - 1);
             if (dotPos > 0)
             {
-                string namePart = filePart[..dotPos];
-                string typePart = filePart[(dotPos + 1)..];
+                string namePart = UnquoteDots(filePart[..dotPos]);
+                string typePart = UnquoteDots(filePart[(dotPos + 1)..]);
                 name = namePart == "*" ? (LispObject)Startup.Keyword("WILD") : new LispString(namePart);
                 type = typePart == "*" ? (LispObject)Startup.Keyword("WILD") : new LispString(typePart);
             }
             else if (dotPos == 0)
             {
                 // Dotfile like ".gitignore"
-                name = new LispString(filePart);
+                name = new LispString(UnquoteDots(filePart));
             }
             else
             {
-                name = filePart == "*" ? (LispObject)Startup.Keyword("WILD") : new LispString(filePart);
+                name = filePart == "*" ? (LispObject)Startup.Keyword("WILD") : new LispString(UnquoteDots(filePart));
             }
         }
 
@@ -220,7 +241,14 @@ public class LispPathname : LispObject
                                 p.NameComponent, p.TypeComponent, version);
     }
 
-    public virtual string ToNamestring()
+    public virtual string ToNamestring() => Spell(false);
+
+    /// <summary>The namestring with the dots of a typeless name and of a type quoted (a\.b), so that it reads
+    /// back as this pathname. For data that is read again; NAMESTRING itself gives the plain spelling, which
+    /// is what .NET and other programs take.</summary>
+    internal virtual string ToReadBackNamestring() => Spell(true);
+
+    private string Spell(bool quoteDots)
     {
         var sb = new System.Text.StringBuilder();
 
@@ -277,14 +305,18 @@ public class LispPathname : LispObject
             if (IsWild(NameComponent))
                 sb.Append('*');
             else if (NameComponent is LispString nameStr)
-                sb.Append(nameStr.Value);
+            {
+                // With no type, a dot in the name would read back as the start of a type: quote it.
+                bool hasType = TypeComponent != null && TypeComponent is not Nil && TypeComponent is not Symbol { Name: "UNSPECIFIC" };
+                sb.Append(!quoteDots || hasType || nameStr.Value == "." ? nameStr.Value : QuoteDots(nameStr.Value, 1));
+            }
         }
         if (TypeComponent != null && TypeComponent is not Nil)
         {
             if (IsWild(TypeComponent))
                 sb.Append(".*");
             else if (TypeComponent is LispString typeStr)
-                sb.Append($".{typeStr.Value}");
+                sb.Append('.').Append(quoteDots ? QuoteDots(typeStr.Value, 0) : typeStr.Value);
         }
 
         return sb.ToString();
@@ -424,6 +456,8 @@ public class LispLogicalPathname : LispPathname
             string.IsNullOrEmpty(host) ? null : new LispString(host),
             null, directory, name, type, version);
     }
+
+    internal override string ToReadBackNamestring() => ToNamestring();
 
     public override string ToNamestring()
     {

@@ -321,16 +321,37 @@ Lisp name is tried after these.")
                                 "error" (list :obj "code" -32603
                                               "message" (princ-to-string e))))))))))
 
-(defun serve-stream (input output)
+(defun %json-object-p (message)
+  (and (consp message) (eq (car message) :obj)))
+
+(defparameter *idle-timeout* 60
+  "Seconds a TCP client may stay silent between messages before its connection is closed.")
+(defparameter *message-timeout* 10
+  "Seconds a TCP client may take, once a message has begun, to send the rest of it.")
+
+(defun serve-stream (input output &optional set-timeout)
   "Serve one client on the binary streams INPUT and OUTPUT until it sends exit
 or the input ends. Returns the exit code the protocol asks for: 0 after
-shutdown, else 1."
+shutdown, else 1. A message that is valid JSON but not an object (an array, a
+number, a string, true) is ignored; a message whose handling fails in a way the
+dispatcher does not answer is dropped. Neither ends the serving. SET-TIMEOUT, a
+function of a number of seconds (or NIL), sets how long a read of INPUT may wait:
+*IDLE-TIMEOUT* while a message is awaited, *MESSAGE-TIMEOUT* once one has begun;
+a read that times out ends the serving like the end of the input."
   (let ((session (make-session :input input :output output)))
     (loop until (or (session-exit session) (not (session-open session)))
-          do (let ((message (handler-case (read-message input)
+          do (let ((message (handler-case
+                                (progn
+                                  (when set-timeout (funcall set-timeout *idle-timeout*))
+                                  (read-message input
+                                                :on-first-byte
+                                                (and set-timeout
+                                                     (lambda () (funcall set-timeout *message-timeout*)))))
                               (error () nil))))
                (unless message (return))
-               (%dispatch session message)))
+               (when (%json-object-p message)
+                 (handler-case (%dispatch session message)
+                   (error () nil)))))
     (setf (session-open session) nil)
     (if (session-shutdown session) 0 1)))
 
@@ -362,9 +383,15 @@ connection at a time in a background thread. SERVER-PORT tells the port."
           (dotcl-thread:make-thread
            (lambda ()
              (loop
-               (let ((stream (handler-case (dotcl-socket:socket-accept socket :binary t)
-                               (error () (return)))))
-                 (unwind-protect (serve-stream stream stream)
+               (let* ((sock (handler-case (dotcl-bsd-sockets:socket-accept socket)
+                                (error () (return))))
+                      (stream (dotcl-bsd-sockets:socket-make-stream
+                               sock :element-type '(unsigned-byte 8))))
+                 (unwind-protect
+                      (serve-stream stream stream
+                                    (lambda (seconds)
+                                      (ignore-errors
+                                       (setf (dotcl-bsd-sockets:sockopt-receive-timeout sock) seconds))))
                    (ignore-errors (close stream))))))
            :name "lsp-server"))
     (setf *server* server)))

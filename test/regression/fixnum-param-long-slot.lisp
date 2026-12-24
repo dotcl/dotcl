@@ -39,7 +39,7 @@
 
 ;; The DO from the parallel-step work: the end test reads N once an iteration.
 (defun %fpl-sum-do (n)
-  (declare (fixnum n) (optimize (speed 3) (safety 0) (debug 0)))
+  (declare (fixnum n) (notinline %fpl-sum-do) (optimize (speed 3) (safety 0) (debug 0)))
   (do ((i 0 (1+ i)) (s 0 (+ s (logand i 255))))
       ((>= i n) s)
     (declare (fixnum i s))))
@@ -47,7 +47,7 @@
 ;; Same loop with the bound copied into a local by hand -- what users had to
 ;; write to get the native comparison. It must now compile to the same thing.
 (defun %fpl-sum-hoisted (n)
-  (declare (fixnum n) (optimize (speed 3) (safety 0) (debug 0)))
+  (declare (fixnum n) (notinline %fpl-sum-hoisted) (optimize (speed 3) (safety 0) (debug 0)))
   (let ((lim n))
     (declare (fixnum lim))
     (do ((i 0 (1+ i)) (s 0 (+ s (logand i 255))))

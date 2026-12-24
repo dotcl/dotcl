@@ -3,6 +3,175 @@
 User-facing release notes for dotcl. Each section corresponds to a tagged
 release on the public mirror (dotcl/dotcl).
 
+## v0.1.39 -- 2026-12-23
+
+This release makes ratio, integer and typed numeric code, structures, streams, generic functions and .NET calls
+allocate less and run faster, makes more wrong arguments signal errors, fixes several concurrency bugs, and
+changes how decimals are written.
+
+### Upgrading
+
+- **Decimals are written and printed as `1.50m0`, and only so.** `[sign] digits . digits m [sign] digits` is an ordinary
+  number token, read in every readtable, and printing a decimal gives the same token back with its scale kept: `1.50m0`,
+  and `15.m0` for scale 0. The decimal point and the exponent are both required. The digits are always base 10, whatever
+  `*read-base*`, `*print-base*` and `*print-radix*` are. The value is the mantissa times ten to the exponent, and the
+  scale is the number of fraction digits less the exponent (never below 0): `1.50m0` keeps its trailing zero (scale 2),
+  `1.50m1` is `15.0` (scale 1) and `1.5m1` is `15` (scale 0). A literal that does not fit a `System.Decimal`, or whose
+  scale would exceed 28, is a reader error. `1m0` (no point) is still an ordinary symbol, or an integer in base 23 and
+  up, as before. A decimal is also written into a fasl and read back by another process.
+- **`#m1.50` and `#m"1.50"` are gone, and `#M` is no longer defined in any readtable**: a program or a library may
+  define its own `#M` (a `named-readtables` `(:merge :standard)` that adds `#M` works). Replace `#m1.50` by `1.50m0` and
+  `#m15` by `15.m0`; to make a decimal from a string use `(read-from-string "1.50m0")` or `(coerce 3/2 'dotcl:decimal)`.
+- **More wrong arguments and malformed forms signal errors**: assigning a non-package to `*package*` is a
+  TYPE-ERROR; `format` rejects `~:[` with fewer than two clauses, `~?` without its argument list, a repeated
+  modifier, a colon or at-sign a directive does not define, and a `V` parameter that is not a real number, a
+  character or NIL; `~<...~:>` with no argument left signals instead of reading NIL; `make-pathname` and `logical-pathname`
+  reject components of the wrong type; `(concatenate 'cons)` of nothing and `rassoc` on a non-cons element signal;
+  `error` and `signal` with a condition object and further arguments signal a TYPE-ERROR; `make-array` rejects an
+  invalid `(unsigned-byte s)` element type; a `declaim`ed special with a type checks its value in `set`, `progv`,
+  `let` and `defvar`.
+- **Declared types are checked at binding**: a `let`, `let*`, `multiple-value-bind`, `destructuring-bind` or `&aux`
+  variable bound to a value of another type is a TYPE-ERROR (0.1.38 went on); `(safety 0)` does not check.
+- **Numbers**: an integer too large for a double is a FLOATING-POINT-OVERFLOW in `/`, `sqrt` and `expt` (not an
+  infinity); a bignum past the double range is less than an infinity, not equal to it; the imaginary part of an
+  infinite or NaN float is a float zero; complex `atanh`, `atan`, `asin`, `acos` and `asinh` follow Kahan's
+  formulas (poles, large and tiny parts, signs of zero).
+- **Array classes**: methods on `simple-vector`, `simple-string` and `simple-array` are chosen only for simple arrays, and
+  `(class-of "abc")` is the class `simple-string`, not `string`; methods on `string` and `vector` still apply.
+- `./` at the start of a namestring stays in the directory: `(merge-pathnames "./x" "/a/")` is `/a/./x`.
+- **Foreign calls**: a Lisp string passed as a pointer is freed when the call returns, so a C function that keeps the
+  pointer (`putenv`) needs memory you allocate yourself; an `:int` argument has to be an integer that fits (`nil` and
+  `t` are for `:bool`).
+- **Output**: `print` and `prin1` no longer flush a file stream each time, and standard output to a pipe or a file is
+  written at a newline, before a read from standard input, and at exit; use `finish-output` to have it earlier.
+- `compile-file` signals a read error to the handlers around it before it returns failure; `dotnet:mem-write` of a value
+  that does not fit is a TYPE-ERROR.
+- A Gray character input stream needs a `stream-unread-char` method for `(peek-char t s)` and `(peek-char #\x s)`, as in the
+  Gray streams proposal.
+- **REPL**: the REPL and debugger prompt print every value a form returns, one per line, and nothing for `(values)`.
+- The expansion of a `deftype` is kept: `typep`, `typecase` and `check-type` have the one from when they were compiled, and
+  `make-array` and `make-string` the first one. After changing a `deftype`, compile the functions that use it again; after
+  changing a variable its expansion reads, evaluate the `deftype` again first.
+- **C# hosts**: `LispStringOutputStream` is sealed, `LispCondition.CompilerSource` is no longer public, and
+  `ByteTrackingReader.TryReadLineAscii` is replaced by `TryReadLineChars`. `DotclHost` is unchanged.
+
+### Added
+
+- `dotcl:float-nan-p`, `dotcl:float-infinity-p`, `dotcl:with-float-traps-masked`, `dotcl:with-timeout` and
+  `dotcl:timeout-error` (the body that runs too long gets the error in its own thread; cleanups run; calls nest),
+  `dotcl:unix-time` (seconds and nanoseconds), `dotcl:function-name`, `dotcl:stream-fd`, and `dotcl:last-errno`
+  (the errno a foreign call left, per thread).
+- `dotcl:process-kill` sends SIGTERM by default and kills after a grace period; it takes a signal.
+- `dotcl:async` accepts `if`, `when`, `cond`, `case`, `and`, `or`, `setq`, an `await` in a call argument or a `let`
+  binding, `multiple-value-bind`, and `dotimes` / `dolist` / `do` / `loop` / `block` / `tagbody` loops with an
+  `await` in the body; `dotcl-async` has a green-thread backend.
+- `inspect` is an interactive inspector (numbered components, descend, up, evaluate, quit); `describe` of a function
+  defined in a file names that file.
+- `load`, `compile-file` and `dotcl --load` skip a first line that starts with `#!`. An application fasl started
+  with `dotcl app.fasl a b` gets `(a b)` from `uiop:command-line-arguments`.
+- `save-application :executable t` embeds the ReadyToRun core when it sits beside `compiler/dotcl.core` (start
+  0.65 to 0.25 s).
+- `dotcl-dap` (debug adapter for editors): `launch` works like `attach`, with an optional token, `dotcl/eval` and
+  `dotcl/loadFile`; `jack-in-lite.lisp` starts it for an editor (token required). Also `completions`, `setVariable` (the debugger's copy
+  of a local), breakpoints in `defmacro`, and conditions and `evaluate` that read symbols in the frame's package.
+- **.NET interop**: a name that is not a member of an enum parameter's type is a type error that lists the members;
+  extension methods and properties with arguments (`match.Groups[1]`) work and have clearer messages; a `void*`
+  result is an integer address and an integer is accepted for a `void*` parameter; `dotnet:mem-read-utf8` and
+  `dotnet:alloc-utf8`; a member two interfaces declare takes the one that hides the other (`Request.Headers`); an
+  omitted trailing argument takes its default from the base declaration when an override does not repeat it.
+- **MOP**: a class made with `make-instance` on a metaclass defines the reader and writer methods of its direct
+  slots; custom slot-definition classes run their `initialize-instance` methods; the `finalize-inheritance` methods of a
+  custom metaclass run at the first `make-instance` or subclass definition, as in SBCL; `no-primary-method` is called
+  when methods apply but none is primary.
+- **Library compatibility**: the library status table (`docs/library-status.md`, Quicklisp 2026-01-01, published dotcl
+  dist) has 437 rows, 179 `ok` (the library's own test suite passed), up from 169 of 425 in 0.1.38; of the rows in both,
+  17 became `ok` and 13 no longer are, each with its reason in the `why` column.
+
+### Faster
+
+Against v0.1.38 on one Linux x64 machine, the geometric mean of the run time is 0.26 over 7 typed numeric benchmarks
+(matrix multiply 0.05), 0.73 over 63 basic operations and 0.79 over 21 typical programs, none of which is slower. Slower:
+`gethash` of a fixnum key 34 to 46 ns, `assoc` over 10 pairs 26 to 41, `pop` 12 to 18, `member` of 10 20 to 23, `nth` 15
+to 18, and some calls of small functions by 8 to 20 percent. Also slower than v0.1.38 in cl-bench on an arm64 Mac: about
+30 percent for a CLOS method-combination benchmark and 10 percent for a double-float loop. The numbers below are one
+before/after measurement per change, on the maintainer's machines.
+
+- Rationals: a ratio whose parts fit a long is computed as two longs: `+` of two small ratios 91 to 48 ns, `floor` of one 64 to 31 ns.
+- Integer arithmetic on int64: `(mod (+ a i) d)` 7.5 to 1.9 ns, `(ceiling x 60)` 8.83 to 1.31 ns, `(floor (* (+ a i) b) d)`
+  16.57 to 6.58 ns, `(incf s (logcount i))` over 3M calls 62 to 7.6 ms, `(ldb (byte n p) x)` with a variable size about
+  100 to 19 ns.
+- Loops: a `do` counted up to a fixnum variable 5.30 to 0.94 ns per iteration; a type-declared `make-string` filled in a loop
+  4.13 to 1.04 ms; `(reduce #'+ v)` over 1e6 doubles 18.1 to 1.0 ms.
+- A `loop` with several arithmetic `for` clauses or `with` variables keeps its counters on raw integers behind a guard
+  whatever their initial values (chipz's `copy-match` over 1000 steps 77 to 56 us, a 64 KB zlib inflate 5% faster;
+  inflating a run of zero bytes allocates about one sixth as much).
+- Bit operations in a loop (chipz's `read-bits`): `(ldb (byte s p) x)` with a size variable the compiler proves to be
+  below 63, and a `prog1` or `progn` whose value is a fixnum, are computed on raw integers; a `logxor` of such an `ldb` over 1000
+  steps 6164 to 647 ns, chipz `read-bits` 6451 to 2340 ns.
+- Structures: `incf` of a fixnum slot 9.8 to 0.56 ns with no allocation, a read through `:include` 5.2 to 3.1 ns,
+  `atomic-incf` and `compare-and-swap` of a slot or an `svref` no longer take a lock (70.4 to 28.6 ns).
+- Non-local exits: `throw` inside typed code no longer raises an exception (cl-bench ctak 48 to 1.2 ms), and a
+  `return-from` out of an `unwind-protect` cleanup is a jump (3106 to 20 ns).
+- `handler-bind` builds its binding array once per frame and the handler stack is an array: a `handler-bind` in a loop
+  32.6 to 18.9 us per 1000 entries (`#'identity` as the handler 28.5 to 14.1).
+- A small local function (`flet` or `labels`) whose `declare` carries `optimize` is substituted at its call sites: an
+  `flet` with `(optimize (speed 3))` 8.9 to 2.1 us per 1000 calls. `typep` and `typecase` of a `deftype` written with
+  arguments, such as `(index 5000)`, are answered from a test built once: 22066 to 119 ns per 16 values.
+- Generic functions and `make-instance`: a dispatch on EQL values scans its cache once (cl-store restore 950 to
+  471 ms), `slot-value` with a computed name 34 to 5.0 ns, a five-slot `make-instance` 38 to 31 ns, a ContextL layered
+  call 176 to 120 ns, and `make-instance` of a class with an `:around` method of `initialize-instance` 183 to 127 ns (the
+  same for `shared-initialize` and an `:around` that calls `call-next-method` with `apply`).
+- Streams and strings: `read-line` and `read-char` on UTF-8 and UTF-16 files decode in blocks (`read-sequence` of Japanese
+  text 30 to 2013 MB/s), `string-equal` of long strings 2.86 to 0.11 ns per character, `(elt string i)` and `(setf (elt string i) ch)` with a fixnum
+  subscript 6.25 and 5.89 to 2.91 ns (cxml's string buffer store 21% faster), `search` of two strings
+  3.98 to 0.63 ms per 20000, `(format nil "~,2F" x)` 369 to 308 ns, `(setf gethash)` 15.3 to 12.8 ns.
+- Arrays and sequences: a 64M-bit `subseq` of a bit vector 329 to 4.5 ms, `make-array :initial-element` of 1M octets
+  1.57 to 0.026 ms, `remove-duplicates :test #'string=` of 20000 strings 840 to 1.3 ms.
+- .NET interop: `dotnet:invoke`, `dotnet:static` and `dotnet:new` answer from a call table (LINQ `Where(function)`
+  6.1 to 0.2 us and `Select(function)` 7.2 to 1.4 us, `StringBuilder.Append` 177 to 101 ns).
+- Loading: bundled contrib systems are found by one search (903 lookups 200 to 9 ms), reloading a fasl 0.26 to
+  0.031 s, `(expt 2 100000000)` 83 s to 6 ms.
+- Libraries: babel's UTF-16 decoder about 5%, cxml's string sink about 4.5%, `cl-ppcre` `do-matches` about 4%,
+  `str:contains?` 5.35 to 1.93 ms.
+
+### Fixed
+
+- `setq` and `multiple-value-setq` could skip the assignment when an `inline` function left by `return`.
+- The `end-of-file` error of an unbalanced source file read by `load` or `compile-file` names the file: `Unexpected end of
+  input in list (the "(" opened at line 2, column 10 is never closed) in /path/bad.lisp`, so a broken system in the middle
+  of a `ql:quickload` dependency chain can be found. A `handler-bind` around `compile-file` now sees it as well.
+- The REPL starts the value of a form on a fresh line: `(princ "abc")` no longer prints `abc"abc"`.
+- `(sleep 60)` at the REPL can be stopped with Ctrl+C: `sleep` waits in 50 ms slices and checks for the interrupt after
+  each (the total length is unchanged).
+- A script read from a pipe is run whole: `echo '(print 1)' | dotcl /dev/stdin` and `dotcl <(cmd)` no longer exit silently.
+- Method combination objects are one per name and `equal` options, and are instances of the `metaobject` class tree: `generic-function-method-combination` and `find-method-combination` return the same object.
+- An error that nothing handles in a worker thread ends only that thread (its `join-thread` returns NIL); set `*debugger-hook*` to a function that calls `dotcl:exit` if you want it to end the process with a non-zero status.
+- `destroy-thread` now ends a thread that is accepting connections or waiting in `usocket:wait-for-input`, and waits
+  up to 250 ms for it to unwind, so a server stopped from another thread releases its listening socket.
+- A weak hash table no longer loses entries whose key or value is a fixnum, a character or a single float when the garbage collector runs; these values are not collected, as in SBCL.
+- `~F`, `~E`, `~G` and `~$` of an integer or ratio too large for a single float signal FLOATING-POINT-OVERFLOW instead of printing `Infinity` or a garbled string, as SBCL does.
+- `~E` of zero with a scale factor prints the mantissa `0.d` and the exponent `1-k` (`(format nil "~,2,2,3E" 0.0)` gives `0.0e-02`), as SBCL does, not a row of zeros with `e+00`.
+- `slot-missing` and `slot-unbound` have a default method, and `slot-missing` dispatches on its instance: a `:before` method alone no longer ends in "No primary method", and a method on one class is no longer run for an instance of an unrelated class.
+- Redefining a class while other threads call `make-instance` or read slots, or call `shared-initialize` or
+  `reinitialize-instance` on its instances, no longer raises index errors.
+- A receive timeout on a connection the peer already reset is not an error: one reset client no longer kills an acceptor.
+- A `defun` of five or more fixnum parameters compiles to a valid program; a circular literal no longer hangs the compiler.
+- `abs` and `signum` of a masked integer read the exact operand (`(logand (signum (ash a 5)) 255)` was 1 and is 255).
+- A struct accessor `setf` stores into the object the structure form named, even when the value form assigns that
+  variable.
+- `format`: `~D ~B ~O ~X` of a non-integer, `~_` `~I` and `pprint-newline` on a stream that wraps the block's
+  stream. A shared cons under a user pprint-dispatch entry is printed as `#n#` the second time.
+- An integer that does not fit the declared width of an `ffi` argument is an error, not its low bits; a string
+  passed to `dotnet:%ffi-call` as a pointer is freed after the call.
+- A compiler warning names the file, line and definition (`file:` and `in:` lines), also in `load` and project builds.
+- `dotnet build` of a second copy of a project, for example in another Git worktree, no longer fails with "that name
+  resolves to" the first copy: a build does not use the systems an earlier build left in the MSBuild process.
+
+### Thanks
+
+- Douglas P. Fields, Jr. -- for reporting that FSet from the dotcl dist did not compile against Quicklisp 2026-11-29,
+  and for asking for check-it and cl-quickcheck in the library status table.
+
 ## v0.1.38 -- 2026-11-23
 
 This release makes more malformed code and wrong arguments signal errors,

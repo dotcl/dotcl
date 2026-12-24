@@ -71,3 +71,26 @@
         (< (min-allocated-bytes (lambda () (dotimes (i 1000) (setq *cc-sink* (%cc-alloc-rest i)))) 5)
            (* 1000 200)))
   (t t))
+
+;;; The analysis of a lambda form is made once, but whether calls in tail position are handed on
+;;; reads the DECLAIMed (debug N) at each creation: the same form, evaluated before and after a
+;;; DECLAIM, gives a different closure (the 7th element of the info list is that flag).
+(defvar *cc-tail-form* '(function (lambda (x) x)))
+(defvar *cc-tail-form-debug3* '(function (lambda (x) (declare (optimize (debug 3))) x)))
+(defun cc-tail-flag (form)
+  (seventh (dotcl-internal::%fn-interp-info (dotcl.cil-compiler::%mini-eval form nil))))
+(deftest closure-creation.tail-flag-follows-the-declaim
+  (let ((old dotcl-internal::*optimize-debug*) (r nil))
+    (unwind-protect
+         (progn
+           (push (cc-tail-flag *cc-tail-form*) r)
+           (push (cc-tail-flag *cc-tail-form-debug3*) r)
+           (proclaim '(optimize (debug 3)))
+           (push (cc-tail-flag *cc-tail-form*) r)
+           (push (cc-tail-flag *cc-tail-form-debug3*) r)
+           (proclaim `(optimize (debug ,(if (eql old 3) 1 old))))
+           (push (cc-tail-flag *cc-tail-form*) r)
+           (push (cc-tail-flag *cc-tail-form*) r))
+      (proclaim `(optimize (debug ,old))))
+    (list (nreverse r) (eql dotcl-internal::*optimize-debug* old)))
+  ((t nil nil nil t t) t))

@@ -68,10 +68,12 @@ public static partial class Runtime
         }
         else
         {
-            var baseSym = Startup.Sym("*PRINT-BASE*");
+            var baseSym = PrintSyms.Base;
             DynamicBindings.Push(baseSym, Fixnum.Make(10));
+            var radixSym = PrintSyms.Radix;
+            DynamicBindings.Push(radixSym, Nil.Instance);
             try { Princ2(x, stream); }
-            finally { DynamicBindings.Pop(baseSym); }
+            finally { DynamicBindings.Pop(radixSym); DynamicBindings.Pop(baseSym); }
         }
         return Nil.Instance;
     }
@@ -126,10 +128,12 @@ public static partial class Runtime
         }
         else
         {
-            var baseSym = Startup.Sym("*PRINT-BASE*");
+            var baseSym = PrintSyms.Base;
             DynamicBindings.Push(baseSym, Fixnum.Make(radix));
+            var radixSym = PrintSyms.Radix;
+            DynamicBindings.Push(radixSym, Nil.Instance);
             try { Princ2(x, stream); }
-            finally { DynamicBindings.Pop(baseSym); }
+            finally { DynamicBindings.Pop(radixSym); DynamicBindings.Pop(baseSym); }
         }
         return Nil.Instance;
     }
@@ -154,6 +158,204 @@ public static partial class Runtime
            : control is LispVector v && v.IsCharVector ? v.ToCharString()
            : throw new LispErrorException(new LispTypeError("FORMAT: format string must be a string", control));
 
+
+    // ---- a control string of literal text and plain ~A / ~S / ~D, run without the directive parser ----
+
+    /// <summary>A control string made only of literal text and the directives ~A, ~S, ~D (no parameters, no
+    /// modifiers), ~~ and ~%: LITS[i] is the text before directive DIRS[i]; the last entry's directive is
+    /// the NUL character and its text is what follows the last directive.</summary>
+    private sealed class SimpleFormatPlan
+    {
+        internal readonly string[] Lits;
+        internal readonly char[] Dirs;
+        internal readonly int Directives;
+        internal SimpleFormatPlan(string[] lits, char[] dirs, int directives)
+        { Lits = lits; Dirs = dirs; Directives = directives; }
+    }
+
+    private static SimpleFormatPlan? ParseSimpleFormat(string t)
+    {
+        var lits = new List<string>(); var dirs = new List<char>();
+        var cur = new System.Text.StringBuilder();
+        int directives = 0;
+        bool inCase = false;
+        for (int i = 0; i < t.Length; i++)
+        {
+            char c = t[i];
+            if (c != '~') { cur.Append(c); continue; }
+            if (++i >= t.Length) return null;
+            // A case conversion ~( ~:( ~@( ~:@( ... ~) around plain directives and text, not nested: its markers
+            // are plan entries that take no argument ('1' lower, '2' capitalize, '3' first word, '4' upper, ')' end).
+            if (t[i] == ':' || t[i] == '@' || t[i] == '(')
+            {
+                bool colon = false, at = false;
+                while (i < t.Length && (t[i] == ':' || t[i] == '@')) { if (t[i] == ':') colon = true; else at = true; i++; }
+                if (i >= t.Length || t[i] != '(' || inCase) return null;
+                lits.Add(cur.ToString()); cur.Clear();
+                dirs.Add(colon && at ? '4' : colon ? '2' : at ? '3' : '1');
+                inCase = true;
+                continue;
+            }
+            if (t[i] == ')')
+            {
+                if (!inCase) return null;
+                lits.Add(cur.ToString()); cur.Clear(); dirs.Add(')');
+                inCase = false;
+                continue;
+            }
+            switch (t[i])
+            {
+                case '~': cur.Append('~'); break;
+                case '%': cur.Append('\n'); break;
+                case 'a': case 'A': lits.Add(cur.ToString()); dirs.Add('A'); cur.Clear(); directives++; break;
+                case 's': case 'S': lits.Add(cur.ToString()); dirs.Add('S'); cur.Clear(); directives++; break;
+                case 'd': case 'D': lits.Add(cur.ToString()); dirs.Add('D'); cur.Clear(); directives++; break;
+                default: return null;
+            }
+        }
+        lits.Add(cur.ToString()); dirs.Add('\0');
+        if (inCase) return null;
+        return directives == 0 ? null : new SimpleFormatPlan(lits.ToArray(), dirs.ToArray(), directives);
+    }
+
+    // The plans of the last control strings seen, by reference (a string never changes): a literal
+    // control string is parsed once. A string that is not of this shape is remembered as such.
+    private struct SimpleFormatSlot { internal string? Template; internal SimpleFormatPlan? Plan; }
+    [ThreadStatic] private static SimpleFormatSlot[]? _simpleFormatPlans;
+    [ThreadStatic] private static int _simpleFormatNext;
+
+    private static SimpleFormatPlan? SimpleFormatPlanFor(string template)
+    {
+        var slots = _simpleFormatPlans ??= new SimpleFormatSlot[16];
+        for (int i = 0; i < slots.Length; i++)
+            if (ReferenceEquals(slots[i].Template, template)) return slots[i].Plan;
+        var plan = ParseSimpleFormat(template);
+        int k = _simpleFormatNext;
+        slots[k].Template = template; slots[k].Plan = plan;
+        _simpleFormatNext = (k + 1) & 15;
+        return plan;
+    }
+
+    /// <summary>The text ~A prints for a string, or for a fixnum when the integer is printed in base 10 without a radix
+    /// prefix; null for anything else (the printer then decides). A string is its characters whatever the
+    /// printer variables say, as PRINC prints it.</summary>
+    private static bool AppendPlainAesthetic(System.Text.StringBuilder sb, LispObject o)
+    {
+        if (o is LispString s) { sb.Append(s.Value); return true; }
+        if (o is Fixnum f && GetPrintBase() == 10 && !GetPrintRadix()) { sb.Append(f.Value); return true; }
+        return false;
+    }
+
+    // The builder TryFormatSimple fills, kept per thread: the only allocations of a call are then the result
+    // string and its LispString. A nested use (never happens: an atom prints without running Lisp code) takes
+    // a builder of its own.
+    [ThreadStatic] private static System.Text.StringBuilder? _simpleFormatSb;
+
+    private static readonly char[] QuoteOrBackslash = { '"', '\\' };
+
+    /// <summary>Nothing that could print an atom differently from its plain text is in force: no pretty printing, no
+    /// PRINT-OBJECT method of the program on a built-in class, no circularity bookkeeping under way.</summary>
+    private static bool PlainFormatAllowed()
+    {
+        if (_pprintActive || _fmtToPretty || PrintObjectOnAtoms || _circleCollect != null || _circleTable != null)
+            return false;
+        if (!GetPrintPretty()) return true;
+        // Pretty printing: an atom is dispatched on only when the table has an entry of the program's own
+        // (the standard entries are for lists, vectors, arrays and structures).
+        var tbl = PrintSyms.PprintDispatch;
+        LispObject? tv = DynamicBindings.TryGet(tbl, out var bound) ? bound : (tbl.IsBound ? tbl.Value : null);
+        return tv is LispPprintDispatchTable t && t.Entries.Count == 0;
+    }
+
+    private static bool PlainFormatAtom(LispObject o)
+        => o is Fixnum || o is LispString || o is Symbol || o is Nil || o is T || o is LispChar || o is Bignum;
+
+    /// <summary>(FORMAT NIL TEMPLATE ARGS...) for a control string of the shape above and arguments that are
+    /// plain atoms (numbers, strings, symbols, characters: printing one runs no user code and asks for no
+    /// column), when nothing pretty is in progress. Null when it does not apply; the general path then runs
+    /// and reports whatever is wrong (too few arguments, a ~D of a non-integer).</summary>
+    /// <summary>Calls that ran the simple path (tests read it).</summary>
+    [ThreadStatic] public static long SimpleFormatRuns;
+
+    private static LispObject? TryFormatSimple(string template, LispObject[] args, int n)
+    {
+        var text = TryFormatSimpleString(template, args, 0, n);
+        return text == null ? null : new LispString(text);
+    }
+
+    /// <summary>The text the simple path produces, or null when the general path must run.</summary>
+    internal static string? TryFormatSimpleString(string template, LispObject[] args, int offset, int n)
+    {
+        if (!PlainFormatAllowed()) return null;
+        var plan = SimpleFormatPlanFor(template);
+        if (plan == null || plan.Directives > n) return null;
+        var sb = _simpleFormatSb ?? new System.Text.StringBuilder(128);
+        _simpleFormatSb = null;
+        sb.Clear();
+        int ai = 0, caseStart = 0; char caseMode = '1';
+        for (int i = 0; i < plan.Dirs.Length; i++)
+        {
+            sb.Append(plan.Lits[i]);
+            char d = plan.Dirs[i];
+            if (d == '\0') break;
+            if (d >= '1' && d <= '4') { caseStart = sb.Length; caseMode = d; continue; }
+            if (d == ')')
+            {
+                string inner = sb.ToString(caseStart, sb.Length - caseStart);
+                sb.Length = caseStart;
+                sb.Append(ApplyCaseConversion(inner, caseMode == '2' || caseMode == '4', caseMode == '3' || caseMode == '4'));
+                continue;
+            }
+            var o = args[offset + ai++];
+            if (!PlainFormatAtom(o)) { _simpleFormatSb = sb; return null; }
+            switch (d)
+            {
+                case 'A':
+                    if (!AppendPlainAesthetic(sb, o))
+                    {
+                        if (o is Symbol syA) sb.Append(ApplyPrintCase(syA.Name));
+                        else sb.Append(FormatAesthetic(o));
+                    }
+                    break;
+                case 'S':
+                    if (o is Fixnum sf && GetPrintBase() == 10 && !GetPrintRadix())
+                        sb.Append(sf.Value);
+                    else if (o is LispString ss && ss.Value is var sv && sv.IndexOfAny(QuoteOrBackslash) < 0)
+                        sb.Append('"').Append(sv).Append('"');
+                    else if (o is Symbol syS) sb.Append(FormatSymbol(syS, true));
+                    else sb.Append(FormatTop(o, true));
+                    break;
+                default:
+                    if (o is Fixnum f) sb.Append(f.Value);
+                    else if (o is Bignum b) sb.Append(b.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    else { _simpleFormatSb = sb; return null; }
+                    break;
+            }
+        }
+        SimpleFormatRuns++;
+        var result = sb.ToString();
+        if (sb.Capacity <= 4096) _simpleFormatSb = sb;
+        return result;
+    }
+
+    /// <summary>Try the simple path with the format arguments in a list (no argument array allocated).</summary>
+    internal static string? TryFormatSimpleStringList(string template, LispObject? argsList)
+    {
+        int n = 0;
+        for (LispObject cur = argsList ?? Nil.Instance; cur is Cons c; cur = c.Cdr) n++;
+        if (n == 0)
+            return template.IndexOf('~') < 0 ? template : TryFormatSimpleString(template, Array.Empty<LispObject>(), 0, 0);
+        if (n > 8) return null;
+        var arr = RentFormatArgs(n);
+        try
+        {
+            int i = 0;
+            for (LispObject cur = argsList!; cur is Cons c; cur = c.Cdr) arr[i++] = c.Car;
+            return TryFormatSimpleString(template, arr, 0, n);
+        }
+        finally { _fmtArgDepth--; }
+    }
+
     private static LispObject FormatNilCore(string template, LispObject[] formatArgs)
     {
         if (!_pprintActive && !_fmtToPretty)
@@ -175,7 +377,15 @@ public static partial class Runtime
         {
             switch (CharCase.AsciiUpper(template[1]))
             {
-                case 'A': return new LispString(FormatAesthetic(a));
+                case 'A':
+                    if (PlainFormatAllowed())
+                    {
+                        // The string itself, or the fixnum's digits: one string, as FormatAesthetic made.
+                        if (a is LispString sa) return new LispString(sa.Value);
+                        if (a is Fixnum fa && GetPrintBase() == 10 && !GetPrintRadix())
+                            return new LispString(fa.Value.ToString(System.Globalization.CultureInfo.InvariantCulture));
+                    }
+                    return new LispString(FormatAesthetic(a));
                 case 'S': return new LispString(FormatTop(a, true));
                 case 'D':
                     if (a is Fixnum f)
@@ -186,21 +396,21 @@ public static partial class Runtime
             }
         }
         var args = RentFormatArgs(1);
-        try { args[0] = a; return FormatNilCore(template, args); }
+        try { args[0] = a; if (TryFormatSimple(template, args, 1) is { } fast) return fast; return FormatNilCore(template, args); }
         finally { _fmtArgDepth--; }
     }
 
     public static LispObject FormatNil2(LispObject control, LispObject a, LispObject b)
     {
         var args = RentFormatArgs(2);
-        try { args[0] = a; args[1] = b; return FormatNilCore(FormatNilTemplate(control), args); }
+        try { args[0] = a; args[1] = b; var t2 = FormatNilTemplate(control); if (TryFormatSimple(t2, args, 2) is { } fast) return fast; return FormatNilCore(t2, args); }
         finally { _fmtArgDepth--; }
     }
 
     public static LispObject FormatNil3(LispObject control, LispObject a, LispObject b, LispObject c)
     {
         var args = RentFormatArgs(3);
-        try { args[0] = a; args[1] = b; args[2] = c; return FormatNilCore(FormatNilTemplate(control), args); }
+        try { args[0] = a; args[1] = b; args[2] = c; var t3 = FormatNilTemplate(control); if (TryFormatSimple(t3, args, 3) is { } fast) return fast; return FormatNilCore(t3, args); }
         finally { _fmtArgDepth--; }
     }
 
@@ -210,7 +420,9 @@ public static partial class Runtime
         try
         {
             args[0] = a; args[1] = b; args[2] = c; args[3] = d;
-            return FormatNilCore(FormatNilTemplate(control), args);
+            var t4 = FormatNilTemplate(control);
+            if (TryFormatSimple(t4, args, 4) is { } fast) return fast;
+            return FormatNilCore(t4, args);
         }
         finally { _fmtArgDepth--; }
     }
@@ -287,7 +499,13 @@ public static partial class Runtime
             // gathered so far to the block's stream and it went missing from the
             // returned string.
             if (!_pprintActive && !_fmtToPretty)
+            {
+                // Literal text, plain ~A ~S ~D and ~( ~) of plain atoms: no directive parser, no nested body.
+                if (TryFormatSimpleString(formatString, formatArgs2, 0, formatArgs2.Length) is string simpleText)
+                    return new LispString(simpleText);
                 return new LispString(FormatStringTop(formatString, formatArgs2));
+            }
+
             var suspended = PprintSuspend();
             bool savedToPretty = _fmtToPretty;
             _fmtToPretty = false;
@@ -310,13 +528,19 @@ public static partial class Runtime
 
         bool savedToPretty2 = _fmtToPretty;
         _fmtToPretty = IsStagedPrettyDest(resolved);
+        var savedDestObj = _fmtDestObj;
+        _fmtDestObj = dest is T ? null : dest;
         // A string output stream that is neither the stream of the enclosing
         // pretty logical block nor a buffer staged for it is unrelated to that
         // block, like the string of (format nil ...): set the block's state aside
         // so a nested ~? does not flush this FORMAT's text to the block's stream.
         PprintSuspendedState? suspended2 = null;
-        if (_pprintActive && !_fmtToPretty && resolved is LispStringOutputStream sos
-            && !ReferenceEquals(sos.Writer, _pprintStream))
+        // The same holds for a Gray stream: its
+        // text must not be flushed to the block's stream by a nested ~? or ~{.
+        if (_pprintActive && !_fmtToPretty
+            && ((resolved is LispStringOutputStream sos && !ReferenceEquals(sos.Writer, _pprintStream))
+                || (resolved is LispInstance gdest && IsGrayStream(gdest)
+                    && !(_pprintStream is GrayStreamTextWriter pgw && ReferenceEquals(pgw.Stream, gdest)))))
             suspended2 = PprintSuspend();
         string result2;
         try
@@ -324,7 +548,7 @@ public static partial class Runtime
             result2 = FormatStringTop(formatString, formatArgs2, atLineStart,
                                       PendingFormatColumn(resolved));
         }
-        finally { PprintResume(suspended2); _fmtToPretty = savedToPretty2; }
+        finally { PprintResume(suspended2); _fmtToPretty = savedToPretty2; _fmtDestObj = savedDestObj; }
 
         // Write result and update AtLineStart
         if (dest is T)
@@ -964,6 +1188,40 @@ public static partial class Runtime
     /// <param name="k">The ~F scale factor RAW has already been shifted by.</param>
     private static string RoundShortestToFixed(string raw, int d, double exactAbs, int k = 0)
     {
+        // The usual case, plain digits "I.FFFF" with more fraction digits than D and no tie to settle on the binary
+        // value: round the digit run once in a stack buffer instead of through the intermediate strings below.
+        if (d > 0 && d <= 32)
+        {
+            int fdot = raw.IndexOf('.');
+            if (fdot > 0 && fdot <= 40 && raw.Length - fdot - 1 > d && raw.AsSpan().IndexOfAny('E', 'e') < 0)
+            {
+                char fc = raw[fdot + 1 + d];
+                if (!(fc == '5' && !HasNonZeroAfter(raw, fdot + d + 2)))
+                {
+                    int fn = fdot + d;
+                    Span<char> fbuf = stackalloc char[fn + 1];
+                    raw.AsSpan(0, fdot).CopyTo(fbuf.Slice(1));
+                    raw.AsSpan(fdot + 1, d).CopyTo(fbuf.Slice(1 + fdot));
+                    int fstart = 1;
+                    if (fc >= '5')
+                    {
+                        int fi = fn;
+                        while (fi >= 1)
+                        {
+                            if (fbuf[fi] == '9') { fbuf[fi] = '0'; fi--; }
+                            else { fbuf[fi]++; break; }
+                        }
+                        if (fi < 1) { fbuf[0] = '1'; fstart = 0; }
+                    }
+                    int fIntLen = fdot + (1 - fstart);
+                    Span<char> fres = stackalloc char[fn + 2];
+                    fbuf.Slice(fstart, fIntLen).CopyTo(fres);
+                    fres[fIntLen] = '.';
+                    fbuf.Slice(fstart + fIntLen, d).CopyTo(fres.Slice(fIntLen + 1));
+                    return fres.Slice(0, fIntLen + 1 + d).ToString();
+                }
+            }
+        }
         var fixedStr = (raw.Contains('E') || raw.Contains('e'))
             ? ExpandScientificToFixed(raw)
             : (raw.Contains('.') ? raw : raw + ".0");
@@ -1456,35 +1714,26 @@ public static partial class Runtime
         // Handle zero
         if (absVal == 0.0)
         {
-            int dVal = d ?? 1;
             int eVal = e ?? 1;
             string zSign = negative ? "-" : (atSign ? "+" : "");
-            // k digits before decimal (when k>=1), rest after
             string digits;
-            if (k <= 0)
-            {
-                // 0 digits before decimal, then |k| zeros, then dVal+k zeros for fraction
-                digits = "0." + new string('0', Math.Max(dVal, 1));
-            }
+            if (!d.HasValue)
+                digits = "0.0";
+            else if (k <= 0)
+                digits = "0." + new string('0', Math.Max(d.Value, 1));
             else
-            {
-                // k-1 zeros before decimal, then dVal-k+1 zeros after
-                digits = new string('0', k) + "." + new string('0', Math.Max(dVal - k + 1, 0));
-                // But if fraction is empty, keep at least the dot
-            }
-            // Trim to match d digits after decimal if d specified
-            if (d.HasValue)
-            {
-                int dotIdx = digits.IndexOf('.');
-                string intPart = digits.Substring(0, dotIdx);
-                int fracLen = k <= 0 ? dVal : dVal - k + 1;
-                if (fracLen < 0) fracLen = 0;
-                digits = intPart + "." + new string('0', fracLen);
-            }
-            string expStr = expChar + "+";
-            string expDigits = "0";
-            if (e.HasValue) expDigits = expDigits.PadLeft(eVal, '0');
-            string result = zSign + digits + expStr + expDigits;
+                digits = "0." + new string('0', Math.Max(1, d.Value - k + 1));
+            int zeroExp = 1 - k;
+            string expDigits = Math.Abs(zeroExp).ToString(System.Globalization.CultureInfo.InvariantCulture);
+            if (e.HasValue && expDigits.Length < eVal)
+                expDigits = expDigits.PadLeft(eVal, '0');
+            if (e.HasValue && expDigits.Length > eVal && overflowChar.HasValue && w.HasValue)
+                return new string(overflowChar.Value, w.Value);
+            string tail = expChar + (zeroExp >= 0 ? "+" : "-") + expDigits;
+            if (w.HasValue && zSign.Length + digits.Length + tail.Length > w.Value
+                && digits.StartsWith("0.", StringComparison.Ordinal))
+                digits = digits.Substring(1);
+            string result = zSign + digits + tail;
             if (w.HasValue)
             {
                 if (result.Length > w.Value && overflowChar.HasValue)
@@ -1836,6 +2085,46 @@ public static partial class Runtime
         => throw new LispErrorException(new LispProgramError(
             $"FORMAT: no argument left for directive ~{directive}"));
 
+    private static LispErrorException FormatError(string message)
+        => new LispErrorException(new LispError(message) { ConditionTypeName = "FORMAT-ERROR" });
+
+    private static void BadFormatDirective(char directive, string problem)
+        => throw FormatError($"FORMAT: {problem} with ~{directive}");
+
+    private static void ValidateFormatModifiers(char directive, bool colon, bool at)
+    {
+        string? problem = null;
+        switch (directive)
+        {
+            case 'F':
+            case 'E':
+            case 'G':
+            case '?':
+                if (colon) problem = "the colon modifier is not allowed";
+                break;
+            case 'I':
+                if (at) problem = "the at-sign modifier is not allowed";
+                break;
+            case '%':
+            case '&':
+            case '|':
+            case '~':
+                problem = colon && at ? "the colon and at-sign modifiers are not allowed"
+                        : colon ? "the colon modifier is not allowed"
+                        : at ? "the at-sign modifier is not allowed" : null;
+                break;
+            case '*':
+            case '[':
+            case '\n':
+                if (colon && at) problem = "the colon and at-sign modifiers cannot be combined";
+                break;
+            case '^':
+                if (at) problem = "the at-sign modifier is not allowed";
+                break;
+        }
+        if (problem != null) BadFormatDirective(directive, problem);
+    }
+
     /// <summary>~@R prints 1 to 3999 and, with the colon (old Roman numerals), 1 to 4999.
     /// Outside that there is no Roman numeral to print: an error, as in SBCL and ECL,
     /// not the number in decimal.</summary>
@@ -1844,6 +2133,15 @@ public static partial class Runtime
         if (n < 1 || n > (old ? 4999 : 3999))
             throw new LispErrorException(new LispError(
                 $"FORMAT: ~{(old ? ":@" : "@")}R cannot print {n} as a Roman numeral (the range is 1 to {(old ? 4999 : 3999)})"));
+    }
+
+    /// <summary>The control argument of ~{~}, ~:{~}, ~@{~} and ~:@{~} is a format control: a string or a function.</summary>
+    private static void RequireIterationControl(LispObject control)
+    {
+        if (control is LispString || control is LispFunction || (control is LispVector v && v.IsCharVector)) return;
+        throw new LispErrorException(new LispTypeError(
+            "FORMAT: the control argument of ~{~} must be a string or a function", control,
+            List(Startup.Sym("OR"), Startup.Sym("STRING"), Startup.Sym("FUNCTION"))));
     }
 
     private static void RequireFormatInt(object?[] parameters, int index, char directive)
@@ -1966,8 +2264,7 @@ public static partial class Runtime
                 return;
         }
         if (parameters.Length > max)
-            throw new LispErrorException(new LispProgramError(
-                $"FORMAT: too many parameters for ~{directive}"));
+            throw FormatError($"FORMAT: too many parameters for ~{directive}");
     }
     private static bool PprintIntegrateFormat(System.Text.StringBuilder sb)
     {
@@ -2330,6 +2627,9 @@ public static partial class Runtime
     // staged for that block. ~T then counts the column from what that block has
     // printed, not from this FORMAT's own buffer alone.
     [ThreadStatic] private static bool _fmtToPretty;
+    // The stream object the running FORMAT writes to (null for T and NIL): ~_ and ~I do nothing on a
+    // two-way, echo or broadcast stream that is not itself a pretty stream.
+    [ThreadStatic] private static LispObject? _fmtDestObj;
     // Column at which the content of a FORMAT logical block's writer starts.
     [ThreadStatic] private static Dictionary<TextWriter, int>? _fmtBlockStartCol;
 
@@ -2466,6 +2766,29 @@ public static partial class Runtime
     // the pooled one is handed out at most once per thread at a time and any
     // nested use allocates as before.
     [ThreadStatic] private static System.Text.StringBuilder? _fmtBuilder;
+    // The largest width, column or repeat count FORMAT builds output for. Only the parameters that size
+    // output are checked: ~2,,,,1000000000000000000R (a comma interval) and ~10000000000000000[..~] (a
+    // selector) are ordinary uses of an enormous number.
+    private const int MaxFormatParameter = 1 << 26;
+
+    private static void CheckFormatSizeParams(char directive, object?[] p)
+    {
+        int first, last;
+        switch (directive)
+        {
+            case 'A': case 'a': case 'S': case 's': case '<': first = 0; last = 2; break;
+            case 'D': case 'd': case 'B': case 'b': case 'O': case 'o': case 'X': case 'x': first = 0; last = 0; break;
+            case 'R': case 'r': first = 1; last = 1; break;
+            case 'F': case 'f': case 'E': case 'e': case 'G': case 'g': case '$': first = 0; last = 3; break;
+            case 'T': case 't': first = 0; last = 1; break;
+            case '%': case '&': case '|': case '~': first = 0; last = 0; break;
+            default: return;
+        }
+        for (int i = first; i <= last && i < p.Length; i++)
+            if (p[i] is int v && v > MaxFormatParameter)
+                throw new LispErrorException(new LispStorageCondition("FORMAT: a directive parameter is too large for the output it asks for"));
+    }
+
     [ThreadStatic] private static bool _fmtBuilderInUse;
 
     private static string FormatString(string template, LispObject[] args, ref int argIdx, bool? streamAtLineStart = null,
@@ -2773,6 +3096,7 @@ public static partial class Runtime
                 // parameter to its function, whatever its type.
                 // (allocated at the first V parameter: most parameters are plain numbers)
                 var rawVParams = System.Array.Empty<LispObject?>();
+                LispObject? badVArg = null; // a V argument that is neither an integer, a character nor NIL
                 // First pass: resolve V params (which consume args)
                 for (int pi = 0; pi < pcount; pi++)
                 {
@@ -2788,7 +3112,8 @@ public static partial class Runtime
                             else if (a is Bignum) resolvedParams[pi] = a; // keep Bignum for ~^ comparison
                             else if (a is LispChar cv) resolvedParams[pi] = cv.Value;
                             else if (a is Nil) resolvedParams[pi] = null;
-                            else resolvedParams[pi] = null;
+                            else if (a is Number) resolvedParams[pi] = null; // a float or ratio: SBCL takes it too (it is not used)
+                            else { resolvedParams[pi] = null; badVArg ??= a; }
                         }
                     }
                     else if (p is string sh && sh == "#")
@@ -2817,10 +3142,11 @@ public static partial class Runtime
                 int? prefixParam = GetIntParam(0);
 
                 // Parse modifiers : and @
+                bool repeatedMod = false;
                 while (i < template.Length && (template[i] == ':' || template[i] == '@'))
                 {
-                    if (template[i] == ':') colonMod = true;
-                    if (template[i] == '@') atMod = true;
+                    if (template[i] == ':') { repeatedMod |= colonMod; colonMod = true; }
+                    if (template[i] == '@') { repeatedMod |= atMod; atMod = true; }
                     i++;
                 }
 
@@ -2829,7 +3155,19 @@ public static partial class Runtime
                         "FORMAT: string ended before directive was found"));
                 char directive = CharCase.AsciiUpper(template[i]);
                 i++;
+                if (repeatedMod) BadFormatDirective(directive, "a modifier is repeated");
+                ValidateFormatModifiers(directive, colonMod, atMod);
+                // A non-integer argument to a radix directive is printed as ~A before any parameter is used.
+                bool radixArgNonInteger = (directive == 'D' || directive == 'B' || directive == 'O' || directive == 'X')
+                    && argIdx < args.Length && args[argIdx] is not Fixnum && args[argIdx] is not Bignum;
+                // ~/function/ hands its parameters to the function as they are; for every other directive
+                // a V parameter is an integer or a character (or NIL for the default).
+                if (badVArg != null && directive != '/' && !radixArgNonInteger)
+                    throw new LispErrorException(new LispTypeError(
+                        $"FORMAT: the argument of a V parameter of ~{directive} must be an integer or a character",
+                        badVArg, List(Startup.Sym("OR"), Startup.Sym("INTEGER"), Startup.Sym("CHARACTER"))));
                 ValidateFormatParams(directive, resolvedParams);
+                CheckFormatSizeParams(directive, resolvedParams);
 
                 switch (directive)
                 {
@@ -2937,8 +3275,11 @@ public static partial class Runtime
                             if (arg is not Fixnum && arg is not Bignum)
                             {
                                 int nonIntRadix = directive == 'D' ? 10 : directive == 'B' ? 2 : directive == 'O' ? 8 : 16;
-                                var baseSym = Startup.Sym("*PRINT-BASE*");
+                                var baseSym = PrintSyms.Base;
                                 DynamicBindings.Push(baseSym, Fixnum.Make(nonIntRadix));
+                                // A non-integer is printed as ~A in this base without the radix prefix.
+                                var radixSym = PrintSyms.Radix;
+                                DynamicBindings.Push(radixSym, Nil.Instance);
                                 try
                                 {
                                     // As ~A does: FormatTop establishes *print-circle* for the argument,
@@ -2947,6 +3288,7 @@ public static partial class Runtime
                                 }
                                 finally
                                 {
+                                    DynamicBindings.Pop(radixSym);
                                     DynamicBindings.Pop(baseSym);
                                 }
                                 argIdx++;
@@ -3208,7 +3550,7 @@ public static partial class Runtime
                                 {
                                     SingleFloat sfD => (double)sfD.Value,
                                     DoubleFloat dfD => dfD.Value,
-                                    Fixnum or Bignum or Ratio => (double)Arithmetic.ToSingle((Number)dArg),
+                                    Fixnum or Bignum or Ratio => (double)Arithmetic.ToSingleChecked((Number)dArg, "FLOAT"),
                                     _ => 0.0
                                 };
                                 bool negative = Compat.IsNegative(dDv);
@@ -3278,7 +3620,7 @@ public static partial class Runtime
                                 {
                                     SingleFloat sf2 => sf2.Value,
                                     DoubleFloat df2 => df2.Value,
-                                    Fixnum or Bignum or Ratio => (double)Arithmetic.ToSingle((Number)fArg),
+                                    Fixnum or Bignum or Ratio => (double)Arithmetic.ToSingleChecked((Number)fArg, "FLOAT"),
                                     _ => 0.0
                                 };
                                 sb.Append(FormatFixedFloat(dv, fW, fD, fK, fOverflowChar, fPadChar, atMod, fIsSingle, fIsDouble, kOmitted: GetIntParam(2) == null));
@@ -3319,7 +3661,7 @@ public static partial class Runtime
                                 {
                                     SingleFloat sf3 => sf3.Value,
                                     DoubleFloat df3 => df3.Value,
-                                    Fixnum or Bignum or Ratio => (double)Arithmetic.ToSingle((Number)eArg),
+                                    Fixnum or Bignum or Ratio => (double)Arithmetic.ToSingleChecked((Number)eArg, "FLOAT"),
                                     _ => 0.0
                                 };
                                 sb.Append(FormatExponentialFloat(edv, eW, eD, eE, eK, eOverflowChar, ePadChar, eExpChar, atMod, eIsSingle, eIsDouble));
@@ -3338,7 +3680,7 @@ public static partial class Runtime
                             {
                                 SingleFloat sf4 => (double)sf4.Value,
                                 DoubleFloat df4 => df4.Value,
-                                Fixnum or Bignum or Ratio => (double)Arithmetic.ToSingle((Number)gArg),
+                                Fixnum or Bignum or Ratio => (double)Arithmetic.ToSingleChecked((Number)gArg, "FLOAT"),
                                 _ => 0.0
                             };
                             int? gW = GetIntParam(0);
@@ -3498,6 +3840,10 @@ public static partial class Runtime
                     {
                         // Find matching ~] and ~; separators
                         var (clauses, hasDefault) = ParseConditionalClauses(template, ref i);
+                        if (atMod && clauses.Count > 1)
+                            BadFormatDirective('[', "the at-sign form takes a single clause");
+                        if (colonMod && !atMod && clauses.Count != 2)
+                            BadFormatDirective('[', "the colon form takes exactly two clauses (false and true)");
                         if (atMod)
                         {
                             // ~@[...~]: if arg is non-nil, process body without consuming arg
@@ -3605,6 +3951,7 @@ public static partial class Runtime
                         {
                             // ~{~} or ~:{~}: first arg = format string/function, second arg = data list (or list of sublists)
                             var fmtArg = args[argIdx++];
+                            RequireIterationControl(fmtArg);
                             if (argIdx < args.Length)
                             {
                                 var listArg = args[argIdx++];
@@ -3637,6 +3984,7 @@ public static partial class Runtime
                         {
                             // ~@{~}: first arg = format string/function, remaining args used directly
                             var fmtArg = args[argIdx++];
+                            RequireIterationControl(fmtArg);
                             var remainArr = args.SubArray(argIdx);
                             int elemIdx = 0;
                             FormatIterateFlat(fmtArg, remainArr, ref elemIdx, maxIter, forceOnce, sb, ref iterCount);
@@ -3646,6 +3994,7 @@ public static partial class Runtime
                         {
                             // ~:@{~}: first arg = format string/function, remaining args are sublists
                             var fmtArg = args[argIdx++];
+                            RequireIterationControl(fmtArg);
                             var sublists = new List<LispObject>();
                             while (argIdx < args.Length) sublists.Add(args[argIdx++]);
                             try
@@ -3899,6 +4248,7 @@ public static partial class Runtime
                                 // ~? - next arg is a list of sub-args
                                 // ~^ inside ~? terminates the recursive processing only
                                 var subArgs = new List<LispObject>();
+                                if (argIdx >= args.Length) MissingFormatArg(directive);
                                 if (argIdx < args.Length)
                                 {
                                     var cur = args[argIdx];
@@ -3975,7 +4325,7 @@ public static partial class Runtime
                         {
                             // ~:T = pprint-tab :section, ~:@T = pprint-tab :section-relative
                             // Only effective inside logical blocks with pretty printing
-                            var ppValT = DynamicBindings.TryGet(Startup.Sym("*PRINT-PRETTY*"), out var ppvT) ? ppvT : Startup.Sym("*PRINT-PRETTY*").Value;
+                            var ppValT = DynamicBindings.TryGet(PrintSyms.Pretty, out var ppvT) ? ppvT : PrintSyms.Pretty.Value;
                             if (ppValT is not Nil && _pprintActive && _pprintStream != null)
                             {
                                 PprintFlushStagedOuter();
@@ -3993,7 +4343,7 @@ public static partial class Runtime
                         }
                         // Inside a logical block a tab is a queued token, so it
                         // sees the column after the block's output is laid out.
-                        var ppValTab = DynamicBindings.TryGet(Startup.Sym("*PRINT-PRETTY*"), out var ppvTab) ? ppvTab : Startup.Sym("*PRINT-PRETTY*").Value;
+                        var ppValTab = DynamicBindings.TryGet(PrintSyms.Pretty, out var ppvTab) ? ppvTab : PrintSyms.Pretty.Value;
                         if (ppValTab is not Nil && _pprintActive && _pprintStream != null)
                         {
                             PprintFlushStagedOuter();
@@ -4169,7 +4519,8 @@ public static partial class Runtime
                                     else
                                     {
                                         // ~<...~:>: consume one list arg, use its elements as body args
-                                        var listArg = argIdx < args.Length ? args[argIdx++] : Nil.Instance;
+                                        if (argIdx >= args.Length) MissingFormatArg('<');
+                                        var listArg = args[argIdx++];
                                         if (listArg is not Cons && listArg is not Nil)
                                         {
                                             // CLHS pprint-logical-block: non-list arg is output via write
@@ -4259,7 +4610,7 @@ public static partial class Runtime
                                     var prefixStr = FormatString(prefix, Array.Empty<LispObject>());
                                     var suffixStr = FormatString(suffix, Array.Empty<LispObject>());
                                     // Set up pprint state for logical block
-                                    var prettyVal = DynamicBindings.TryGet(Startup.Sym("*PRINT-PRETTY*"), out var ppv) ? ppv : Startup.Sym("*PRINT-PRETTY*").Value;
+                                    var prettyVal = DynamicBindings.TryGet(PrintSyms.Pretty, out var ppv) ? ppv : PrintSyms.Pretty.Value;
                                     bool isPretty = prettyVal is not Nil;
                                     if (isPretty)
                                     {
@@ -4766,8 +5117,8 @@ public static partial class Runtime
                     }
                     case '_': // pprint-newline
                     {
-                        var ppVal = DynamicBindings.TryGet(Startup.Sym("*PRINT-PRETTY*"), out var ppv3) ? ppv3 : Startup.Sym("*PRINT-PRETTY*").Value;
-                        if (ppVal is not Nil && _pprintActive)
+                        var ppVal = DynamicBindings.TryGet(PrintSyms.Pretty, out var ppv3) ? ppv3 : PrintSyms.Pretty.Value;
+                        if (ppVal is not Nil && _pprintActive && !Runtime.PprintDestIsForeignWrapper(_fmtDestObj))
                         {
                             // Flush sb to the pprint stream so _pprintColumn is accurate
                             if (_pprintStream != null) PprintFlushStagedOuter();
@@ -4812,8 +5163,8 @@ public static partial class Runtime
                     }
                     case 'I': // pprint-indent
                     {
-                        var ppVal2 = DynamicBindings.TryGet(Startup.Sym("*PRINT-PRETTY*"), out var ppv4) ? ppv4 : Startup.Sym("*PRINT-PRETTY*").Value;
-                        if (ppVal2 is not Nil)
+                        var ppVal2 = DynamicBindings.TryGet(PrintSyms.Pretty, out var ppv4) ? ppv4 : PrintSyms.Pretty.Value;
+                        if (ppVal2 is not Nil && !Runtime.PprintDestIsForeignWrapper(_fmtDestObj))
                         {
                             // Flush sb to the pprint stream so _pprintColumn is accurate
                             if (_pprintActive && _pprintStream != null) PprintFlushStagedOuter();
@@ -4858,11 +5209,11 @@ public static partial class Runtime
                         if (integrateW) _pprintIntegrate = true;
                         // ~:W binds *print-pretty* to true; ~@W binds *print-level* and
                         // *print-length* to NIL (CLHS 22.3.7.1).
-                                                if (colonMod) { DynamicBindings.Push(Startup.Sym("*PRINT-PRETTY*"), T.Instance); }
+                                                if (colonMod) { DynamicBindings.Push(PrintSyms.Pretty, T.Instance); }
                         if (atMod)
                         {
-                            DynamicBindings.Push(Startup.Sym("*PRINT-LEVEL*"), Nil.Instance);
-                            DynamicBindings.Push(Startup.Sym("*PRINT-LENGTH*"), Nil.Instance);
+                            DynamicBindings.Push(PrintSyms.Level, Nil.Instance);
+                            DynamicBindings.Push(PrintSyms.Length, Nil.Instance);
                         }
                         try { sb.Append(FormatTopStaged(obj, GetPrintEscapePublic(), sb)); }
                         finally
@@ -4870,10 +5221,10 @@ public static partial class Runtime
                             _pprintIntegrate = savedIntW;
                             if (atMod)
                             {
-                                DynamicBindings.Pop(Startup.Sym("*PRINT-LENGTH*"));
-                                DynamicBindings.Pop(Startup.Sym("*PRINT-LEVEL*"));
+                                DynamicBindings.Pop(PrintSyms.Length);
+                                DynamicBindings.Pop(PrintSyms.Level);
                             }
-                            if (colonMod) DynamicBindings.Pop(Startup.Sym("*PRINT-PRETTY*"));
+                            if (colonMod) DynamicBindings.Pop(PrintSyms.Pretty);
                         }
                         break;
                     }
@@ -5045,6 +5396,8 @@ public static partial class Runtime
                 pos++;
                 if (d == '>' && depth == 1)
                 {
+                    if (hasAt && !hasColon)
+                        BadFormatDirective('>', "the at-sign modifier is not allowed in the close directive");
                     depth--;
                     closedWithColon = hasColon;
                     closedWithAt = hasAt;

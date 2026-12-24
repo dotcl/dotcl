@@ -55,7 +55,7 @@
                         (:stloc ,val-local)
                         (:ldloc ,sym-local)
                         (:ldloc ,val-local)
-                        (:call "DynamicBindings.Set")
+                        (:call "Runtime.DefvarSet")
                         (:pop)
                         (:label ,skip-label))
                       ;; defparameter: always set. defconstant goes through
@@ -67,7 +67,7 @@
                         (:stloc ,val-local)
                         (:ldloc ,sym-local)
                         (:ldloc ,val-local)
-                        (:call ,(if is-defconstant "Runtime.DefineConstant" "DynamicBindings.Set"))
+                        (:call ,(if is-defconstant "Runtime.DefineConstant" "Runtime.DefvarSet"))
                         (:pop)))))
             '())
       ;; Mark the symbol as special at runtime (needed for self-hosting)
@@ -776,8 +776,9 @@
 
    The second one keeps a single copy of the body: which key was named is a
    per-binding IF, not a copy of the body per key. It is only built when every
-   key is an implicit keyword -- an explicit ((:kw var) default) names a symbol
-   whose package the generated comparison would have to reconstruct."
+   key is an implicit keyword or an explicit one in the KEYWORD package; an explicit
+   ((pkg::kw var) default) names a symbol whose package the generated comparison
+   would have to reconstruct."
   (when (and implicit-keys-p (<= (+ (length required) 2) 8)
              (<= (+ (length required) (length key)) 32))
     (let ((shared (%build-key-shared-specs required key shared-body fn-name fn-pkg
@@ -828,6 +829,7 @@
 
 (defun %rest-subst-tree-mentions-p (x sym)
   (cond ((eq x sym) t)
+        ((and (consp x) (eq (car x) (quote quote))) nil)
         ((consp x) (or (%rest-subst-tree-mentions-p (car x) sym)
                        (%rest-subst-tree-mentions-p (cdr x) sym)))
         (t nil)))
@@ -886,6 +888,11 @@
                  ((or (is form 'cadr) (is form 'second)) (nth-of 1))
                  ((or (is form 'caddr) (is form 'third)) (nth-of 2))
                  ((or (is form 'null) (is form 'not) (is form 'endp)) (if (= n 0) t nil))
+                 ;; An APPLY form that is a place is not a call: (setf (apply #'f a REST) v) takes the
+                 ;; list REST is, through the setf expansion of F.
+                 ((and (member (car form) '(setf psetf incf decf push pushnew pop rotatef shiftf remf))
+                       (some (lambda (y) (and (consp y) (eq (car y) 'apply))) (cdr form)))
+                  (fail))
                  ((and (eq (car form) 'apply) (consp (cdr form)) (consp (cddr form))
                        (let ((l (last form))) (and (consp l) (eq (car l) rest) (null (cdr l)))))
                   `(funcall ,@(walk-list (butlast (cdr form))) ,@xs))
@@ -1167,6 +1174,17 @@
    of the body (the entry checked it, and a tail self-call checks its arguments
    the same way before looping back).")
 
+(defvar *typed-self-local-key* nil
+  "While the body of a typed entry of a local function is compiled: the local
+   function key of the binding it recurs through. A self-call must resolve to
+   that key, so a same-named local function nested inside the body is not
+   mistaken for it.")
+
+(defvar *local-typed-entry-request* nil
+  "The typed entry a local function being compiled by COMPILE-LAMBDA may take:
+   (NAME-STRING NAME KEY (ARG-SPECS . RET-SPEC) MODE), MODE :LABELS or :FLET,
+   or NIL.")
+
 (defun %typed-entry-ranges (required local-keys arg-specs)
   (loop for p in required
         for spec in arg-specs
@@ -1198,6 +1216,11 @@
              (or (null (cdr rest)) (equal (cdr rest) '(&optional)))
              (car rest)))
       type))
+
+(defvar *declared-typed-entries* (make-hash-table :test #'eq :synchronized t)
+  "Name -> the (ARG-SPECS . RET-SPEC) of the typed entry the last DEFUN of the name compiled in
+   this image gave it from its own parameter declarations (DECLARED-TYPED-ENTRY-SPECS).
+   Dropped when a later DEFUN of the name has none.")
 
 (defvar *typed-entry-denied* (make-hash-table :test #'eq :synchronized t)
   "Names whose last DEFUN asked for a typed entry and was compiled without one.
@@ -1280,6 +1303,110 @@
           (when (and ret-spec (every #'identity arg-specs))
             (cons arg-specs ret-spec)))))))
 
+(defparameter +multiple-value-producers+
+  '(values-list multiple-value-call multiple-value-list nth-value
+    floor ceiling truncate round ffloor fceiling ftruncate fround
+    gethash decode-float integer-decode-float parse-integer read-line read-from-string
+    get-properties macroexpand macroexpand-1 get-setf-expansion sxhash))
+
+(defun %form-may-return-multiple-values-p (x)
+  "True when the value of the form X, read from its source, may be other than a single value: its
+   tail is (VALUES a b ...), FLOOR / GETHASH ..., or one of those through the forms a value passes
+   out of (IF, COND, CASE, PROGN, LET, WHEN, BLOCK, MULTIPLE-VALUE-BIND, THE, the result form of a
+   DO ...). A macro form is taken as one value: a macro that hides a second value costs only the
+   MvReturn it allocates."
+  (cond ((atom x) nil)
+        ((eq (car x) 'quote) nil)
+        ((not (symbolp (car x))) nil)
+        ((eq (car x) 'values) (and (consp (cdr x)) (consp (cddr x))))
+        ((member (car x) +multiple-value-producers+) t)
+        ((eq (car x) 'if) (or (%form-may-return-multiple-values-p (caddr x))
+                              (%form-may-return-multiple-values-p (cadddr x))))
+        ((member (car x) '(progn locally when unless))
+         (%form-may-return-multiple-values-p (car (last x))))
+        ((member (car x) '(let let* flet labels macrolet symbol-macrolet multiple-value-bind block))
+         (and (consp (cdr x)) (consp (cddr x)) (%form-may-return-multiple-values-p (car (last x)))))
+        ((eq (car x) 'the) (and (consp (cdr x)) (%form-may-return-multiple-values-p (caddr x))))
+        ((member (car x) '(cond))
+         (some (lambda (cl) (and (consp cl) (cdr cl) (%form-may-return-multiple-values-p (car (last cl)))))
+               (cdr x)))
+        ((member (car x) '(case ecase ccase typecase etypecase ctypecase))
+         (some (lambda (cl) (and (consp cl) (cdr cl) (%form-may-return-multiple-values-p (car (last cl)))))
+               (cddr x)))
+        ((member (car x) '(do do* dotimes dolist))
+         (let ((spec (cdr x)))
+           (and (consp spec)
+                (let ((ends (if (member (car x) '(do do*)) (cadr spec) (car spec))))
+                  (and (consp ends) (consp (cdr ends))
+                       (%form-may-return-multiple-values-p (car (last ends))))))))
+        (t nil)))
+
+(defun %body-may-return-multiple-values-p (forms)
+  "True when the value of the body FORMS may be other than a single value (see
+   %FORM-MAY-RETURN-MULTIPLE-VALUES-P), or a RETURN / RETURN-FROM in it returns one. A typed entry
+   of an object result is called without the caller's value mode (the boxed entry does not hand it
+   to the body), so such a result allocates an MvReturn that the ordinary entry would not. Read from
+   the source, not the macro expansion: an expansion would run the user's macros a second time,
+   which they can observe."
+  (or (%form-may-return-multiple-values-p (car (last forms)))
+      (labels ((walk (x)
+                 (cond ((atom x) nil)
+                       ((eq (car x) 'quote) nil)
+                       ((and (member (car x) '(return return-from)) (consp (cdr x))
+                             (%form-may-return-multiple-values-p (car (last x))))
+                        t)
+                       (t (loop for c on x thereis (and (consp c) (walk (car c))))))))
+        (walk (cons 'progn forms)))))
+
+(defun declared-typed-entry-specs (name required body)
+  "(ARG-SPECS . RET-SPEC) for a DEFUN of NAME with no declaimed FTYPE whose required
+   parameters (at most six, no other parameter kind) are declared in BODY: a parameter
+   declared FIXNUM, a bounded INTEGER or (UNSIGNED-BYTE N) with N < 64 and read in a
+   native integer position has the raw kind of that type, any other (undeclared, an
+   array type, a double, ...) is an object, and at least one raw integer is present. The result is an object. Else NIL.
+   A function written with (DECLARE (TYPE FIXNUM OFFSET)) in its body, the usual way,
+   gets the typed entry a declaimed FTYPE would give it."
+  (when (and name (symbolp name) (not *cross-compiling*)
+             required (<= (length required) 6)
+             (not (member name (extract-notinline body)))
+             (not (%body-may-return-multiple-values-p (nth-value 1 (%split-leading-declares body))))
+             ;; A parameter declared a float or a character has a raw slot representation
+             ;; of its own in the ordinary body; leave such a function as it is.
+             (let ((other (append (extract-single-float-locals body)
+                                  (extract-decimal-locals body) (extract-character-locals body))))
+               (notany (lambda (p) (member (var-name p) other :test #'string=)) required)))
+    (let* ((expanded :none)
+           (arg-specs (mapcar (lambda (p)
+                                (let* ((ty (%declared-param-type p body))
+                                       (spec (and ty (%typed-kind-spec ty))))
+                                  ;; An integer the body reads in a native integer position;
+                                  ;; one used only generically would be boxed again on every read.
+                                  ;; Looked for in the source first, then in its macro expansion
+                                  ;; (a WITH-WORDS style macro reads the index inside its expansion).
+                                  (if (or (and spec (eq (car spec) :double)
+                                               ;; likewise a double read only generically is boxed again
+                                               (%native-float-use-p p (nth-value 1 (%split-leading-declares body))))
+                                          (and spec (eq (car spec) :long)
+                                           (or (%native-int-use-p p body)
+                                               (progn
+                                                 (when (eq expanded :none)
+                                                   (setq expanded
+                                                         (ignore-errors
+                                                          (list (%macroexpand-all
+                                                                 (cons 'progn (nth-value 1 (%split-leading-declares body))))))))
+                                                 (and expanded (%native-int-use-p p expanded))))))
+                                      spec
+                                      (list :object))))
+                              required)))
+      ;; At least one raw parameter. The result is raw when the body's result type is inferred
+      ;; (RECORD-INFERRED-RETURN-TYPE) as a fixnum-range integer or a double, else an object.
+      (when (some (lambda (s) (member (car s) '(:long :double))) arg-specs)
+        (cons arg-specs
+              (or (let ((ret (let ((*notinline-functions* (append (extract-notinline body) *notinline-functions*)))
+                               (function-return-type name))))
+                    (and ret (%typed-kind-spec ret)))
+                  (list :object)))))))
+
 (defun %typed-sig-string (arg-specs ret-spec)
   "The signature the assembler reads (see TypedEntrySig): \"LD>L\"."
   (flet ((ch (s) (case (car s) (:double #\D) (:object #\O) (t #\L))))
@@ -1323,6 +1450,14 @@
                       (and r (<= lo (car r)) (<= (cdr r) hi)))))
       `((:ldc-i8 ,lo) (:ldc-i8 ,hi) (:call "Runtime.CheckLongRange")))))
 
+(defun %typed-self-call-leaves-p (expr kind)
+  "True when EXPR is a call from a typed body to that same function (TYPED-SELF-CALL-P) and the
+   raw value it leaves is of KIND (:LONG or :DOUBLE). A function whose result is an object leaves
+   the object: used as a raw argument it is read as an integer address (a wrong value, and
+   recursion that never ends), so it goes through the checked conversion instead."
+  (and (typed-self-call-p expr)
+       (eq (car (third (cstate-typed-self))) kind)))
+
 (defun compile-typed-value (expr spec &optional (range-check t))
   "EXPR compiled leaving the raw value SPEC describes, for an argument of a
    typed entry. Native when the typed paths can produce it; otherwise as an
@@ -1334,12 +1469,12 @@
     (case (car spec)
       (:object (compile-expr expr))
       (:double
-        (cond ((typed-self-call-p expr) (compile-typed-self-call expr))
+        (cond ((%typed-self-call-leaves-p expr :double) (compile-typed-self-call expr))
               ((double-float-typed-p expr) (compile-as-double expr))
               (t `(,@(compile-expr expr)
                    ,(if (%typed-checks-p) '(:call "Runtime.TypedArgD") '(:unbox-double))))))
       (t
-        (if (typed-self-call-p expr)
+        (if (%typed-self-call-leaves-p expr :long)
             (compile-typed-self-call expr)
             `(,@(cond ((fixnum-arith-unboxed-safe-p expr) (compile-as-long expr))
                       ((checked-long-arith-p expr) (compile-checked-long-arith expr))
@@ -1361,7 +1496,7 @@
                              tagbody return-from return))
                 (some (lambda (s) (%self-call-in-tail-p s self)) (cdr x)))
                ((and (find-macro-expander op) (not (special-operator-name-p op)))
-                (labels ((occurs (y) (or (eq y self) (and (consp y) (or (occurs (car y)) (occurs (cdr y)))))))
+                (labels ((occurs (y) (or (eq y self) (and (consp y) (not (eq (car y) (quote quote))) (or (occurs (car y)) (occurs (cdr y)))))))
                   (occurs (cdr x))))
                (t nil)))))
 
@@ -1454,9 +1589,12 @@
    as many arguments as it takes."
   (let ((ts (and (boundp '*cstate*) (cstate-typed-self))))
     (and ts (consp expr) (symbolp (car expr))
-         (eq (car expr) (first ts))
+         (if (fourth ts)
+             (let ((entry (local-function-entry (car expr))))
+               (and entry (eq (second entry) (fourth ts))))
+             (and (eq (car expr) (first ts))
+                  (not (local-function-entry (car expr)))))
          (self-call-shortcut-p (car expr))
-         (not (local-function-entry (car expr)))
          (= (length (cdr expr)) (length (second ts))))))
 
 (defun %typed-slot-type (spec)
@@ -1637,14 +1775,64 @@
 (defun %speculative-typed-self-p (ts)
   (some #'%speculative-spec-p (second ts)))
 
+(defun %live-declared-entry-specs (name)
+  "The (ARG-SPECS . RET-SPEC) of the typed entry of the function NAME is bound to now, when it
+   is of the shape DECLARED-TYPED-ENTRY-SPECS makes (objects and raw integers, an object result),
+   else NIL. A function loaded from a fasl got its entry when it was compiled in another process,
+   so *DECLARED-TYPED-ENTRIES* does not know it; its signature is on the function."
+  (when (and (symbolp name) name (not *cross-compiling*) (fboundp name)
+             (not (macro-function name)) (not (special-operator-p name)))
+    (let* ((sym (find-symbol "%TYPED-ENTRY-SIGNATURE" "DOTCL"))
+           (sig (and sym (fboundp sym)
+                     (ignore-errors (funcall sym (symbol-function name))))))
+      (when (and (stringp sig) (> (length sig) 3)
+                 (char= (char sig (- (length sig) 2)) #\>)
+                 (member (char sig (- (length sig) 1)) '(#\O #\L #\D))
+                 (<= (- (length sig) 2) 6)
+                 (every (lambda (c) (member c '(#\O #\L #\D))) (subseq sig 0 (- (length sig) 2)))
+                 (or (find #\L sig :end (- (length sig) 2)) (find #\D sig :end (- (length sig) 2))))
+        (flet ((spec (c) (case c (#\L (list :long nil nil)) (#\D (list :double)) (t (list :object)))))
+          (cons (loop for c across (subseq sig 0 (- (length sig) 2)) collect (spec c))
+                (spec (char sig (- (length sig) 1)))))))))
+
+(defun %declared-entry-call-specs (name args)
+  "The specs recorded for NAME in *DECLARED-TYPED-ENTRIES* when a call of it with the argument
+   forms ARGS may use the entry: as many arguments as parameters, every one that goes in raw is
+   known to be a fixnum here, and no declaimed FTYPE of the name disagrees. Else NIL."
+  (let ((specs (or (gethash name *declared-typed-entries*)
+                   (%live-declared-entry-specs name))))
+    (and specs
+         (= (length args) (length (car specs)))
+         (not (nth-value 1 (gethash name *function-arg-types*)))
+         (not (member name *notinline-functions*))
+         (not (%global-notinline-p name))
+         (every (lambda (a spec)
+                  (case (car spec)
+                    (:long (fixnum-typed-p a))
+                    (:double (double-float-typed-p a))
+                    (t t)))
+                args (car specs))
+         specs)))
+
+(defun %typed-call-raw-result-p (expr kind)
+  "True when EXPR is a call of a global function through a typed entry whose result is a raw
+   value of KIND (:LONG or :DOUBLE)."
+  (and (boundp '*cstate*)
+       (consp expr) (symbolp (car expr)) (car expr) (cdr expr)
+       (not (local-function-entry (car expr)))
+       (let ((specs (typed-call-specs (car expr) (cdr expr))))
+         (and specs (eq (car (cdr specs)) kind)))))
+
 (defun typed-call-specs (name args)
   "(ARG-SPECS . RET-SPEC) when a call of the global function NAME with the
    argument forms ARGS can go through its typed entry: the entry a DEFUN of NAME
    gets under the same declaimed FTYPE (TYPED-ENTRY-SPECS), unless its DEFUN was
-   compiled without one. Else NIL."
+   compiled without one; or else the entry its own DEFUN gave it from its
+   parameter declarations (%DECLARED-ENTRY-CALL-SPECS). Else NIL."
   (and args
        (not (gethash name *typed-entry-denied*))
-       (typed-entry-specs name args)))
+       (or (typed-entry-specs name args)
+           (%declared-entry-call-specs name args))))
 
 (defun compile-typed-call (name args specs)
   "A call of the global function NAME through its typed entry of SPECS, leaving
@@ -1934,11 +2122,19 @@
                               (function-return-type name)))
                 (null (fn-body-special-params wrapped-body required))
                 (null (remove-if-not #'global-special-p required))
-                (null (nth-value 1 (params-needs-boxing direct-wrapped-body required))))))
+                (null (nth-value 1 (params-needs-boxing direct-wrapped-body required)))))
+         ;; The typed entry the body's own declarations give it (DECLARED-TYPED-ENTRY-SPECS),
+         ;; when no declaimed FTYPE and no inferred one decides.
+         (declared-spec
+           (and (not native-eligible)
+                (not (typed-entry-specs name required))
+                (not (inferred-typed-entry-specs name required wrapped-body))
+                (declared-typed-entry-specs name required wrapped-body))))
     (multiple-value-bind (direct-body direct-self-p typed)
         (let ((*typed-entry-request*
                 (or (typed-entry-specs name required)
-                    (inferred-typed-entry-specs name required wrapped-body))))
+                    (inferred-typed-entry-specs name required wrapped-body)
+                    declared-spec)))
           (compile-function-body-direct params direct-wrapped-body mangled pkg-name name))
      (let ((generic nil))
       ;; A typed body returns the raw value, so a call to an ordinary function
@@ -1975,7 +2171,12 @@
       (when (and (symbolp name) name (not *cross-compiling*))
         (if (and (not typed) (typed-entry-specs name required))
             (setf (gethash name *typed-entry-denied*) t)
-            (remhash name *typed-entry-denied*)))
+            (remhash name *typed-entry-denied*))
+        ;; What a call compiled from here on may rely on: the entry this DEFUN got from its
+        ;; own declarations, and nothing when this definition has none.
+        (if (and typed declared-spec (eq typed declared-spec))
+            (setf (gethash name *declared-typed-entries*) typed)
+            (remhash name *declared-typed-entries*)))
       `(,(cond
            (typed
             `(:defmethod-typed ,mangled
@@ -2095,6 +2296,161 @@
        (not (eql *optimize-debug* 3))
        (setf (gethash name *same-file-functions*) :forward)))
 
+;;; --- Declaimed global arrays and numbers read in a function that runs no Lisp code ---
+;;;
+;;; (DECLAIM (TYPE (SIMPLE-ARRAY DOUBLE-FLOAT (*)) *A*)) followed by reads of *A* in a numeric
+;;; function costs a symbol-value read and a generic element access per element, where a local
+;;; holding the array takes the hoisted buffer. A function whose compiled code only does arithmetic
+;;; and element access (no call of Lisp code, no assignment or binding of the variable: those need
+;;; calls the lists below do not allow) cannot change the variable while it runs, so it reads the
+;;; variable once, on entry, into a typed local.
+
+(defun %hoist-safe-ops ()
+  '("LDLOC" "STLOC" "LDLOCA" "DECLARE-LOCAL" "LOAD-SYM-PKG" "LOAD-SYM" "CASTCLASS" "POP" "DUP" "MUL" "ADD" "SUB" "DIV"
+    "NEG" "AND" "OR" "XOR" "NOT" "SHL" "SHR" "SHR-UN" "REM" "LDC-I4" "LDC-I8" "LDC-R8" "LDC-R4" "LEAVE" "BR" "BRFALSE"
+    "BRTRUE" "BEQ" "BNE-UN" "BGE" "BGT" "BLE" "BLT" "CLT" "CGT" "CEQ" "CLT-UN" "CGT-UN" "LABEL" "TAIL-SELF" "RET" "LDARG"
+    "STARG" "LDSFLD" "LDNULL" "LINE" "SCOPE-BEGIN" "SCOPE-END" "CONV-I8" "CONV-R8" "CONV-I4" "CONV-R4" "CONV-U8"
+    "LDLEN" "LDELEM" "STELEM" "LDELEM-R8" "STELEM-R8" "LDELEM-I8" "STELEM-I8" "LDELEM-U1" "STELEM-I1" "UNBOX-FIXNUM"))
+
+(defun %hoist-safe-calls ()
+  '("DynamicBindings.GetLazy" "DynamicBindings.Get" "MultipleValues.Reset" "MultipleValues.ResetOnExit"
+    "Runtime.UnwrapMv" "Fixnum.Make" "DoubleFloat.Box" "ConditionSystem.PollInterrupt" "Runtime.CheckLongRange"
+    "Runtime.UnboxFixnumChecked"))
+
+(defun %hoist-safe-call-prefixes ()
+  '("Math." "Runtime.ArefNum" "Runtime.ArefSetNum" "Runtime.Backing" "Runtime.TypedArg" "Runtime.CheckArg" "Runtime.AddFixnum" "Runtime.SubtractFixnum" "Runtime.MultiplyFixnum"
+    "ConditionSystem.Poll" "Runtime.Aref" "Runtime.Add" "Runtime.Subtract" "Runtime.Multiply" "Runtime.Divide" "Runtime.Increment" "Runtime.Decrement"
+    "Runtime.IsTrueLt" "Runtime.IsTrueGt" "Runtime.IsTrueLe" "Runtime.IsTrueGe" "Runtime.IsTrueNumEq" "Runtime.IsTrueZerop"
+    "Runtime.IsTrueMinusp" "Runtime.IsTruePlusp" "Runtime.IsTrueEq" "Runtime.IsTrueEql"))
+
+(defun %hoist-safe-call-p (name)
+  (or (member name (%hoist-safe-calls) :test #'string=)
+      (some (lambda (p) (and (>= (length name) (length p)) (string= p name :end2 (length p))))
+            (%hoist-safe-call-prefixes))))
+
+(defun %leaf-instrs-p (instrs)
+  "True when every instruction of INSTRS is a safe one (see %HOIST-SAFE-OPS) and every call a safe call."
+  (and (listp instrs)
+       (every (lambda (i)
+                (or (atom i)
+                    (let ((op (car i)))
+                      (and (symbolp op)
+                           (let ((n (symbol-name op)))
+                             (or (and (member n (%hoist-safe-ops) :test #'string=) t)
+                                 (some (lambda (p) (and (>= (length n) (length p)) (string= p n :end2 (length p))))
+                                       '("LDC-" "LDELEM" "STELEM" "CONV" "UNBOX" "BOX-" "LDLOC" "STLOC" "LDARG" "BR"))
+                                 (and (string= n "NEWOBJ") (consp (cdr i))
+                                      (member (cadr i) (quote ("DoubleFloat" "SingleFloat")) :test (function equal)))
+                                 (and (string= n "CALL")
+                                      (consp (cdr i)) (stringp (cadr i))
+                                      (%hoist-safe-call-p (cadr i)))))))))
+              instrs)))
+
+(defun %may-wait-p (name body)
+  "True unless the loops of BODY, the body of the function NAME, are all DOTIMES that run to their end. In
+   another loop, or a call of the function itself, the function may be waiting for another thread to change
+   a global number; a macro of the program may hide such a loop."
+  (or (%let-subst-hidden-reads-p body)
+      (labels ((walk (x)
+                 (loop
+                   (cond ((atom x)
+                          (return (and x (symbolp x)
+                                       (or (eq x name)
+                                           (member (symbol-name x)
+                                                   '("LOOP" "DO" "DO*" "DO-SYMBOLS" "DO-EXTERNAL-SYMBOLS" "DO-ALL-SYMBOLS"
+                                                     "TAGBODY" "GO" "PROG" "PROG*" "RETURN" "RETURN-FROM" "LABELS")
+                                                   :test #'string=))
+                                       t)))
+                         ((eq (car x) 'quote) (return nil))
+                         ((walk (car x)) (return t))
+                         (t (setf x (cdr x)))))))
+        (walk body))))
+
+(defun %hoistable-global-type (sym)
+  (and (symbolp sym) sym (not (keywordp sym)) (not (eq sym t))
+       (boundp '*proclaimed-variable-types*)
+       (boundp sym)
+       (let ((ty (gethash sym *proclaimed-variable-types*)))
+         (and ty
+              (or (%array-type-numeric-info ty) (member ty '(double-float fixnum)))
+              ty))))
+
+(defun %hoistable-globals (body)
+  "The declaimed numeric globals BODY mentions outside quoted data, as a list of (SYMBOL . TYPE)."
+  (let ((found '()))
+    (labels ((walk (x)
+               (cond ((consp x)
+                      (unless (eq (car x) 'quote)
+                        (loop for tail = x then (cdr tail) while (consp tail) do (walk (car tail))
+                              finally (when tail (walk tail)))))
+                     ((and (symbolp x) x (not (assoc x found)))
+                      (let ((ty (%hoistable-global-type x)))
+                        (when ty (push (cons x ty) found)))))))
+      (walk body)
+      (labels ((init-walk (x)
+                 (when (consp x)
+                   (unless (eq (car x) (quote quote))
+                     (when (and (member (car x) (quote (let let*))) (consp (cdr x)) (listp (cadr x)))
+                       (dolist (b (cadr x))
+                         (when (and (consp b) (consp (cdr b)) (symbolp (cadr b)) (assoc (cadr b) found))
+                           (setf found (remove (cadr b) found :key (function car))))))
+                     (loop for tail = x then (cdr tail) while (consp tail) do (init-walk (car tail)))))))
+        (init-walk body)))
+    (and (<= (length found) 12) (nreverse found))))
+
+(defun %substitute-globals (form alist)
+  "FORM with each symbol of ALIST ((SYMBOL . VAR) ...) replaced by VAR, quoted data left alone."
+  (cond ((consp form)
+         (if (eq (car form) 'quote)
+             form
+             (let ((head (%substitute-globals (car form) alist))
+                   (tail (%substitute-globals (cdr form) alist)))
+               (if (and (eq head (car form)) (eq tail (cdr form))) form (cons head tail)))))
+        ((and (symbolp form) form (assoc form alist)) (cdr (assoc form alist)))
+        (t form)))
+
+(defun %hoist-globals-body (body cands)
+  "BODY with the globals of CANDS ((SYMBOL . TYPE) ...) read once into typed locals under the leading declarations."
+  (let* ((doc (and (stringp (car body)) (cdr body) (list (car body))))
+         (after-doc (if doc (cdr body) body)))
+    (multiple-value-bind (decls rest) (%split-leading-declares after-doc)
+      (let* ((alist (loop for (sym . nil) in cands collect (cons sym (make-symbol (format nil "%HG-~a" (symbol-name sym))))))
+             (bindings (loop for (sym . var) in alist collect (list var sym)))
+             (types (loop for (sym . ty) in cands collect `(type ,ty ,(cdr (assoc sym alist))))))
+        `(,@doc ,@decls
+          (let ,bindings
+            (declare ,@types)
+            ,@(%substitute-globals rest alist)))))))
+
+(defun %defun-body-instrs (instrs)
+  "The body instructions of the function a DEFUN's instruction list makes, or :NONE."
+  (let ((mf (find-if (lambda (i) (and (consp i) (member (car i) (quote (:make-function-direct :defmethod-direct))))) instrs)))
+    (let ((plist (and mf (if (eq (car mf) :defmethod-direct) (cddr mf) (cdr mf)))))
+      (if (and (listp plist) (evenp (length plist)) (getf plist :body))
+          (getf plist :body)
+          :none))))
+
+(defun %try-hoist-global-reads (name params body instrs)
+  "The instructions of the DEFUN recompiled with its declaimed numeric globals read once on entry, when
+   INSTRS, its first compilation, runs no Lisp code (see %HOIST-SAFE-OPS); else NIL."
+  (unless (or *cross-compiling* (not (listp body)))
+    (let ((cands (%hoistable-globals body)))
+      ;; A number read once would never show a waiting loop the change it waits for.
+      (when (and (some (lambda (c) (member (cdr c) '(double-float fixnum))) cands)
+                 (%may-wait-p name body))
+        (setf cands (remove-if (lambda (c) (member (cdr c) '(double-float fixnum))) cands)))
+      (when (and cands
+                 (let ((fi (%defun-body-instrs instrs)))
+                   (and (not (eq fi :none)) (%leaf-instrs-p fi))))
+        (let ((new-body (%hoist-globals-body body cands)))
+          (setf *xref-edges* '() *xref-uses* '() *xref-walked* nil)
+          (let* ((*return-type-self* (and (symbolp name) name))
+                 (cell (list* 0 name new-body nil))
+                 (sf-cell (list 0))
+                 (*large-inline-cell* cell)
+                 (*same-file-inline-cell* sf-cell))
+            (%compile-defun-1 name params new-body)))))))
+
 (defun compile-defun (name params body)
   "Compile (defun name (params) body...) -> :defmethod directive + return symbol."
   ;; xref: collect CALLER->CALLEE edges while this body (and any nested lambda)
@@ -2126,6 +2482,7 @@
                                  (*same-file-inline-defs* nil))
                              (%compile-defun-1 name params body)))
                          instrs)))
+           (instrs (or (%try-hoist-global-reads name params body instrs) instrs))
            (instrs (progn
                      (unless *cross-compiling*
                        (%note-inline-def-il-size name instrs)
@@ -2150,8 +2507,10 @@
         (if note (append note instrs) instrs)))))
 
 (defun %ftype-arg-declarations (name params body)
-  "BODY with (TYPE spec param) declarations for the required parameters NAME's
-   declaimed FTYPE gives a type."
+  "BODY with (TYPE spec param) declarations for the required parameters, and
+   the &OPTIONAL ones that have an initform, NAME's declaimed FTYPE gives a
+   type. An &OPTIONAL parameter without an initform is left alone: its
+   unsupplied value is NIL, which the type need not admit."
   (if (or *cross-compiling* (not (symbolp name))
           ;; Code under (safety 0) does not check argument types.
           (eql (body-safety body) 0))
@@ -2159,13 +2518,22 @@
       (multiple-value-bind (args found) (gethash name *function-arg-types*)
         (if (not (and found (listp args)))
             body
-            (let ((decls (loop for p in (parse-lambda-list params)
-                               for a in args
-                               until (member a lambda-list-keywords)
-                               unless (or (member a '(t *))
-                                          (and (symbolp a) (not (%declared-type-known-p a))))
-                                 collect `(type ,a ,p))))
-              (if decls `((declare ,@decls) ,@body) body))))))
+            (let ((decls '()) (mode :required) (aopt nil))
+              (flet ((usable (a) (not (or (member a '(t *))
+                                          (and (symbolp a) (not (%declared-type-known-p a)))))))
+                (when (member '&optional args) (setq aopt (cdr (member '&optional args))))
+                (let ((as (loop for a in args until (member a lambda-list-keywords) collect a)))
+                  (dolist (p params)
+                    (cond ((eq p '&optional) (setq mode :optional as aopt))
+                          ((member p lambda-list-keywords) (return))
+                          ((null as) (return))
+                          (t (let ((a (pop as))
+                                   (var (if (consp p) (car p) p)))
+                               (when (and (usable a) (symbolp var)
+                                          (or (eq mode :required)
+                                              (and (consp p) (cdr p) (not (null (cadr p))))))
+                                 (push `(type ,a ,var) decls))))))))
+              (if decls `((declare ,@(nreverse decls)) ,@body) body))))))
 
 (defun %compile-defun-1 (name params body)
   (unless *cross-compiling* (%note-defun-arity name params))
@@ -2175,7 +2543,8 @@
   ;; and a redefinition must not inherit its predecessor's.
   (when (symbolp name)
     (record-inferred-return-type
-     name (infer-body-return-type body (mangle-defun-name name))))
+     name (infer-body-return-type body (mangle-defun-name name)
+                                   (if (consp name) (cadr name) name))))
   (when (symbolp name)
     (%record-inferred-array-return-type name params body))
   (setq body (%ftype-arg-declarations name params body))
@@ -2392,7 +2761,7 @@
                             required key wrapped-body
                             (mangle-defun-name name) (cadr pkg-spec) name
                             allow-other-keys-p
-                            (every (lambda (k) (null (fifth k))) key)
+                            (every (lambda (k) (or (null (fifth k)) (equal (fifth k) "KEYWORD"))) key)
                             ;; Without a RETURN-FROM the implicit block has
                             ;; nothing to catch, and leaving it out keeps the
                             ;; body's last form in tail position, so a tail
@@ -2494,6 +2863,8 @@
   ;; the call-site construction: the new definition decides what the call means.
   ;; The structure's own constructor DEFUN precedes its registration, so this
   ;; never clears the entry the same expansion is about to make.
+  (when (and (consp (cadr expr)) (eq (car (cadr expr)) 'setf) (consp (cdr (cadr expr))))
+    (remhash (cadr (cadr expr)) *typed-vector-struct-setters*))
   (when (symbolp (cadr expr))
     (remhash (cadr expr) *struct-keyword-ctors*)
     (remhash (cadr expr) *typed-struct-keyword-ctors*)
@@ -2515,7 +2886,7 @@
          (defun-instrs (compile-defun name params
                                       (if *cross-compiling*
                                           real-body
-                                          (%rebind-u64-params name params real-body)))))
+                                          (%hoist-literal-array-reads (%rebind-u64-params name params real-body))))))
     (if has-docstring
         ;; defun-instrs ends with sym on stack. Set documentation
         ;; via (funcall #'(setf documentation) docstring 'name 'function),
@@ -2621,6 +2992,54 @@
 
 (defun %rebind-u64-params (name params body)
   (or (%rebind-u64-params-1 name params body) body))
+
+;;; A table written into the code as an object (#.*TABLE*) and read with AREF is a constant whose type
+;;; the compiler can see, but the typed element reads are keyed on variables. A word table read this way
+;;; (the power-of-ten table of a float parser) came out of the generic AREF as a boxed bignum at every
+;;; read. The DEFUN body is wrapped in a LET binding each such object to a variable declared its
+;;; SIMPLE-ARRAY type, and the reads name the variable. Not inside a closure, a local function or a
+;;; quoted form: there the variable would be captured or the object is data.
+(defun %literal-numeric-array-p (x)
+  (and (arrayp x) (not (stringp x)) (typep x '(simple-array * (*)))
+       (not (member (array-element-type x) '(t character base-char nil)))
+       (let ((kind (ignore-errors (%simple-array-backing-kind
+                                   `(simple-array ,(array-element-type x) ,(array-dimensions x))))))
+         (and kind (not (eq kind :char))))))
+
+(defun %hoist-literal-array-reads (body)
+  "BODY with the numeric array objects it reads through AREF bound to typed variables, or BODY itself."
+  (if (or *cross-compiling* (local-function-entry 'aref) (macrolet-shadowed-p 'aref))
+      body
+      (let ((table '()) (budget 100000) (original body))
+        (labels ((var-for (arr)
+                   (or (cdr (assoc arr table :test #'eq))
+                       (let ((v (gensym "LITARR")))
+                         (push (cons arr v) table)
+                         v)))
+                 (walk (x)
+                   (cond ((<= (decf budget) 0) (return-from %hoist-literal-array-reads original))
+                         ((atom x) x)
+                         ((member (car x) '(quote function lambda flet labels macrolet symbol-macrolet
+                                            load-time-value))
+                          x)
+                         ((and (eq (car x) 'aref) (consp (cdr x)) (%literal-numeric-array-p (cadr x))
+                               (listp (cddr x)) (null (cdr (last x))))
+                          `(aref ,(var-for (cadr x)) ,@(mapcar #'walk (cddr x))))
+                         ((cdr (last x)) x)
+                         (t (mapcar #'walk x)))))
+          (let* ((decls (loop while (and (consp body) (consp (car body)) (eq (caar body) 'declare))
+                              collect (pop body)))
+                 (new (mapcar #'walk body)))
+            (if (null table)
+                (append decls body)
+                (append decls
+                        (list `(let ,(mapcar (lambda (e) (list (cdr e) (car e))) (reverse table))
+                                 (declare ,@(mapcar (lambda (e)
+                                                      `(type (simple-array ,(array-element-type (car e))
+                                                                           ,(array-dimensions (car e)))
+                                                             ,(cdr e)))
+                                                    (reverse table)))
+                                 ,@new)))))))))
 
 (defun %doc-first (body)
   "BODY with a docstring that follows leading declarations moved in front of them:
@@ -3222,9 +3641,27 @@
   (let ((r '()))
     (dolist (x a (nreverse r)) (unless (%string-member-p x b) (push x r)))))
 
-(defun params-needs-boxing (body all-params)
-  "Names of params that must be boxed: mutated AND captured in BODY (single
-   walk), minus special params; those are bound on the dynamic
+(defun %default-forms (optional key)
+  "The initializer forms of the parsed &OPTIONAL and &KEY parameters."
+  (append (remove nil (mapcar #'second optional)) (remove nil (mapcar #'third key))))
+
+(defun %body-mutated-and-captured (body defaults names)
+  "FIND-MUTATED-AND-CAPTURED-VARS of a function's BODY and of DEFAULTS, the initializer forms of its
+   lambda list, together: a closure made in an initializer shares a parameter with the body that
+   assigns it, and the other way round. The declaration frames of an initializer are not known here."
+  (multiple-value-bind (mutated captured)
+      (let ((*fmc-frames-trusted* t))
+        (find-mutated-and-captured-vars body names))
+    (if (every (lambda (f) (or (keywordp f) (not (or (consp f) (symbolp f))))) defaults)
+        (values mutated captured)
+        (multiple-value-bind (m c)
+            (let ((*fmc-frames-trusted* nil))
+              (find-mutated-and-captured-vars defaults names))
+          (values (union mutated m :test #'string=) (union captured c :test #'string=))))))
+
+(defun params-needs-boxing (body all-params &optional defaults)
+  "Names of params that must be boxed: mutated AND captured in BODY or DEFAULTS
+   (the lambda list's initializer forms), minus special params; those are bound on the dynamic
    stack, not in a box.
 
    Second value: the names captured by a closure at all, boxed or not. A
@@ -3232,7 +3669,7 @@
    never assigned, because the environment a closure captures stores objects.
    Third value: the names assigned anywhere in BODY."
   (let* ((mc (multiple-value-list
-              (find-mutated-and-captured-vars body (mapcar #'var-name all-params))))
+              (%body-mutated-and-captured body defaults (mapcar #'var-name all-params))))
          (mutated (first mc))
          (captured (second mc)))
     (values
@@ -3670,6 +4107,17 @@
 
 (defvar *lift-block-tags* nil)
 
+(defvar *lift-siblings* t
+  "NIL turns off passing a lifted sibling to a lifted LABELS function (for comparison in tests).")
+
+(defvar *lifted-sibling-count* 0
+  "How many lifted-sibling entries lifted bodies were given (read by tests).")
+
+(defvar *lifted-siblings* nil
+  "While the body of a capture-lifted local function is compiled: an alist of (CELL-SYMBOL . ENTRY), one per lifted
+   sibling the function calls. The cell travels as an extra parameter, so the body can call the sibling directly.
+   Read and reset by %COMPILE-FUNCTION-BODY-DIRECT-1.")
+
 (defun %lift-param-block-tags (params local-keys)
   "The *BLOCK-TAGS* entries a lifted function gets from its own parameters."
   (loop for outer in *lift-block-tags*
@@ -3761,12 +4209,15 @@
   (warn-unknown-declared-types body)
   (multiple-value-bind (required optional key rest-param aux) (parse-lambda-list params)
     (declare (ignore optional key rest-param aux))
-    (setq body (%simd-param-rebind (insert-simple-decl-checks body required) required))
+    (setq body (%scope-assigned-array-params (%simd-param-rebind (insert-simple-decl-checks body required) required) required))
     (let* ((all-params required)
            ;; Set by %BUILD-KEY-DIRECT-SPECS for exactly this body; a function
            ;; compiled inside it must not see it.
            (key-shared *key-shared-tco*)
            (*key-shared-tco* nil)
+           ;; Lifted siblings this body calls: set by the FLET that lifted it, for this body only.
+           (lifted-sibs *lifted-siblings*)
+           (*lifted-siblings* nil)
            ;; Set by DEFUN-DIRECT-INSTRS for exactly this body, like the above.
            (typed-req *typed-entry-request*)
            (*typed-entry-request* nil)
@@ -3783,7 +4234,7 @@
                          (and spec (string= fn-name (car spec)) spec)))
            (*cstate* (cstate-with *cstate*
                        +cs-locals+ '() +cs-boxed-vars+ '()
-                       +cs-block-tags+ '() +cs-go-tags+ '()
+                       +cs-block-tags+ '() +cs-go-tags+ '() +cs-catch-tags+ '()
                        +cs-local-functions+
                        (if spec-entry
                            (list (list (car spec-entry) (cdr spec-entry) t))
@@ -3855,6 +4306,9 @@
                           (remove-if-not #'global-special-p all-params))))
            (pre-native-eligible
              (and fn-symbol
+                  ;; DEFUN-DIRECT-INSTRS emits :DEFMETHOD-NATIVE for at most four parameters;
+                  ;; a body compiled raw for more would be loaded as an ordinary direct one.
+                  (<= (length required) 4)
                   (not typed)
                   (not (eq typed-req :boxed-only))
                   (null needs-boxing)
@@ -3928,6 +4382,9 @@
                                                                 (car spec-entry))))
                                               pb))
                         +cs-block-tags+ (%lift-param-block-tags all-params local-keys)
+                        +cs-local-functions+
+                        (append (%lifted-sibling-local-functions lifted-sibs local-keys)
+                                (cstate-local-functions))
                         +cs-no-safepoint+ (safepoints-off-p body)))
             (*function-safety* (body-safety body))
             (*lift-block-tags* nil)
@@ -4016,9 +4473,12 @@
                    ;; method gets the self LispFunction as arg0 (see ThrowReturn).
                    (throw-return
                      (when (and (cstate-self-fn-local)
-                                (not (eq (cstate-self-fn-local) :arg0))
+                                (or (not (eq (cstate-self-fn-local) :arg0))
+                                    ;; a typed entry that returns an object: its method takes the self
+                                    ;; LispFunction as arg0 and a CATCH may arm a direct self-call of it
+                                    (and typed (eq (car (cdr typed)) :object)))
                                 (not pre-native-eligible)
-                                (not typed)
+                                (or (not typed) (eq (car (cdr typed)) :object))
                                 (null special-param-syms)
                                 (%mentions-throw-p body))
                        (list (gen-local "TRCLAIM") (gen-label "TREXIT")
@@ -4124,7 +4584,8 @@
                    ;; (simple-array <integer type> (*)) declarations whose element
                    ;; buffer can be fetched once here instead of per element.
                    (backing-entries (append (extract-array-backing-locals body)
-                                            (extract-constant-array-backing-locals body)))
+                                            (extract-constant-array-backing-locals body)
+                                            (extract-bit-backing-locals body)))
                    (*cstate* (cstate-with *cstate* +cs-array-backing-locals+
                                           (append backing-entries
                                                   (cstate-array-backing-locals))))
@@ -4154,7 +4615,8 @@
                                      ((and pre-native-eligible use-tco) fn-name)
                                      (t (cstate-native-self-name)))
                                +cs-typed-self+
-                               (and typed (list fn-symbol (car typed) (cdr typed)))))
+                               (and typed (list fn-symbol (car typed) (cdr typed)
+                                                *typed-self-local-key*))))
                    ;; A typed body's DOUBLE-FLOAT parameters sit in raw r8 slots,
                    ;; and an integer parameter of a narrower type than FIXNUM
                    ;; has that range for as long as nothing assigns it.
@@ -4183,7 +4645,8 @@
                    (*in-try-block* (or *in-try-block* (not (null special-param-syms))))
                    (constant-backings (cons '() (%written-constant-arrays body)))
                    (body-instrs (let ((*constant-backing-collector* constant-backings))
-                                  (when (and fn-symbol (not *cross-compiling*))
+                                  (when (and fn-symbol (not *cross-compiling*)
+                                             (null *typed-self-local-key*))
                                     (%record-inline-return-range fn-symbol body))
                                   (unswitch-array-backing backing-entries body
                                     (if typed
@@ -4332,7 +4795,7 @@
            (*constant-backing-collector* nil)
            (*large-inline-cell* nil)
            (local-keys (gen-param-local-keys all-params))
-           (needs-boxing (params-needs-boxing body all-params))
+           (needs-boxing (params-needs-boxing body all-params (%default-forms optional key)))
            (n-required (length required))
            (key-start (+ n-required (length optional))))
       (let ((*cstate* (cstate-with *cstate*
@@ -4402,3 +4865,29 @@
                     ,@(%tail-self-instrs fn-name body body-instrs)
                     ,@body-instrs
                     (:ret))))))))))))
+
+(defun compile-local-typed-function (name-str name key specs params body)
+  "The instructions of a local function NAME-STR whose typed entry SPECS the
+   declarations gave it, or NIL when its body cannot be one (a captured or
+   mutated parameter, a special one). BODY is the wrapped body; NAME and KEY
+   identify the local binding a self-call has to reach."
+  (let* ((*typed-entry-request* specs)
+         (*typed-self-local-key* key))
+    (multiple-value-bind (instrs self-arg0 typed)
+        (compile-function-body-direct params (%direct-body-with-aux params body)
+                                      name-str nil name)
+      (declare (ignore self-arg0))
+      (when typed
+        (values
+         `((:make-typed-function-direct
+            ,name-str
+            ,@(when (debug-frames-off-p body) '(:no-frame t))
+            :lambda-list ,(sil-portable-lambda-list params)
+            :params ,(mapcar #'var-name params)
+            :sig ,(%typed-sig-string (car typed) (cdr typed))
+            :arg-ranges ,(mapcar (lambda (s) (and (eq (car s) :long) (second s)
+                                                  (list (second s) (third s))))
+                                 (car typed))
+            :checks ,(not (safepoints-off-p body))
+            :body ,instrs))
+         t)))))

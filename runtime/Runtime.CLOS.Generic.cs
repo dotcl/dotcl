@@ -418,6 +418,10 @@ public static partial class Runtime
             throw new LispErrorException(new LispTypeError("SET-METHOD-COMBINATION: not a generic function", gfObj));
         if (mcName is not Symbol mcSym)
             throw new LispErrorException(new LispTypeError("SET-METHOD-COMBINATION: not a symbol", mcName));
+        // A combination that nothing defines is an error at the DEFGENERIC, not at the first call.
+        if (mcSym.Name != "STANDARD" && !IsKnownMethodCombination(mcSym))
+            throw new LispErrorException(new LispError(
+                $"DEFGENERIC: undefined method combination {FormatObject(mcSym, true)}"));
         // The standard combination is the absence of a built-in one.
         var now = mcSym.Name == "STANDARD" ? null : mcSym;
         if (!ReferenceEquals(gf.MethodCombination, now))
@@ -427,6 +431,16 @@ public static partial class Runtime
         }
         return gfObj;
     }
+
+    private static readonly HashSet<string> s_standardShortCombinations =
+        new() { "+", "AND", "OR", "PROGN", "NCONC", "MAX", "MIN", "LIST", "APPEND" };
+
+    /// <summary>A method combination the standard names (+ AND OR PROGN NCONC MAX MIN LIST APPEND)
+    /// or one that DEFINE-METHOD-COMBINATION registered, short or long form.</summary>
+    internal static bool IsKnownMethodCombination(Symbol sym)
+        => s_standardShortCombinations.Contains(sym.Name)
+           || TryGetMC(_methodCombinationRegistry, sym, out _)
+           || TryGetMC(_longFormMCRegistry, sym, out _);
 
     public static LispObject SetMethodCombinationOrder(LispObject gfObj, LispObject order)
     {
@@ -446,6 +460,17 @@ public static partial class Runtime
         var args = new List<LispObject>();
         var cur = argsList;
         while (cur is Cons c) { args.Add(c.Car); cur = c.Cdr; }
+        // A short-form combination takes only the order option (CLHS DEFGENERIC, DEFINE-METHOD-COMBINATION).
+        if (args.Count > 0 && gf.MethodCombination is { } mc && !TryGetMC(_longFormMCRegistry, mc, out _))
+        {
+            bool ok = args.Count == 1 && args[0] is Symbol o
+                      && (o.Name == "MOST-SPECIFIC-FIRST" || o.Name == "MOST-SPECIFIC-LAST")
+                      && o.HomePackage?.Name == "KEYWORD";
+            if (!ok)
+                throw new LispErrorException(new LispProgramError(
+                    $"DEFGENERIC: illegal options to the short method combination {FormatObject(mc, true)}: "
+                    + FormatObject(argsList, true)));
+        }
         gf.MethodCombinationArgs = args.ToArray();
         return gfObj;
     }
@@ -924,13 +949,14 @@ public static partial class Runtime
 
     /// <summary>Set aside the unqualified method of the generic function named FN (or (SETF FN)
     /// when SETFP is true) that is specialized on the class NAME names and is not an accessor
-    /// method, when that class has a metaclass of its own.</summary>
+    /// method, when that class has a metaclass of its own. An accessor method made by the
+    /// metaclass's method class carries no accessor slot; the class knows it.</summary>
     public static LispObject ClassHookSave(LispObject fnName, LispObject className, LispObject setfP)
     {
         if (HookKey(fnName, className, setfP) is not { } key) return Nil.Instance;
         foreach (var m in key.Item1.Methods)
             if (m.Qualifiers.Length == 0 && m.AccessorSlot == null
-                && Array.IndexOf(m.Specializers, key.Item2) >= 0)
+                && Array.IndexOf(m.Specializers, key.Item2) >= 0 && !key.Item2.HasAccessorMethod(m))
             {
                 (s_savedHookMethods ??= new())[key] = m;
                 return T.Instance;
@@ -949,6 +975,70 @@ public static partial class Runtime
         key.Item1.RecomputeAccessorFlags();
         return T.Instance;
     }
+
+    /// <summary>Called from the class metaobject's SHARED-INITIALIZE primary, so inside the
+    /// metaclass's INITIALIZE-INSTANCE methods as in AMOP: ask READER-METHOD-CLASS /
+    /// WRITER-METHOD-CLASS for each reader and writer of each direct slot and, when a
+    /// metaclass named a class of its own, make the method with MAKE-INSTANCE (so that
+    /// class's INITIALIZE-INSTANCE methods run now and may replace :FUNCTION). The methods
+    /// wait in PreparedAccessors for RegisterAccessorMethod. Nothing happens, and nothing
+    /// is allocated, unless a metaclass has specialised one of the two protocols.</summary>
+    internal static void PrepareCustomAccessorMethods(LispClass klass)
+    {
+        var hook = AccessorMethodClassHook;
+        if (hook == null) return;
+        klass.PreparedAccessors = null;
+        foreach (var sd in klass.DirectSlots)
+        {
+            foreach (var r in sd.Readers) PrepareCustomAccessor(klass, sd, r, hook, true);
+            foreach (var w in sd.Writers) PrepareCustomAccessor(klass, sd, w, hook, false);
+        }
+    }
+
+    private static void PrepareCustomAccessor(LispClass klass, SlotDefinition sd, LispObject name,
+        Func<LispClass, SlotDefinition, bool, LispClass?> hook, bool isReader)
+    {
+        var chosen = hook(klass, sd, isReader);
+        if (chosen == null) return;
+        if (IsSystemClass(chosen, isReader ? "STANDARD-READER-METHOD" : "STANDARD-WRITER-METHOD"))
+        {
+            // Asked once: RegisterAccessorMethod uses this answer instead of asking again.
+            (klass.PreparedAccessors ??= new()).Add((sd.Name, name, null, chosen));
+            return;
+        }
+        if (Startup.Sym("MAKE-INSTANCE").Function is not LispFunction miFn) return;
+        var slotName = sd.Name;
+        LispFunction fn = isReader
+            ? new LispFunction(a => ((LispFunction)Startup.Sym("SLOT-VALUE").Function!)
+                .Invoke(new LispObject[] { ((Cons)a[0]).Car, slotName }), "ACCESSOR-METHOD-FUNCTION", -1)
+            : new LispFunction(a =>
+            {
+                var argList = (Cons)a[0];
+                var val = argList.Car;
+                ((LispFunction)Startup.Sym("%SET-SLOT-VALUE").Function!)
+                    .Invoke(new LispObject[] { ((Cons)argList.Cdr).Car, slotName, val });
+                return val;
+            }, "ACCESSOR-METHOD-FUNCTION", -1);
+        var self = (LispObject)klass;
+        var tCls = (LispObject)Runtime.FindClass(Startup.Sym("T"));
+        var method = miFn.Invoke(new LispObject[] {
+            chosen,
+            Startup.Keyword("QUALIFIERS"), Nil.Instance,
+            Startup.Keyword("LAMBDA-LIST"),
+                isReader ? List(Startup.Sym("OBJECT")) : List(Startup.Sym("NEW-VALUE"), Startup.Sym("OBJECT")),
+            Startup.Keyword("SPECIALIZERS"), isReader ? List(self) : List(tCls, self),
+            Startup.Keyword("SLOT-DEFINITION"), sd,
+            Startup.Keyword("FUNCTION"), fn,
+        });
+        (klass.PreparedAccessors ??= new()).Add((slotName, name, method, chosen));
+    }
+
+    /// <summary>The generic function a reader or writer name stands for: NAME's
+    /// function, or the SETF function of a (SETF NAME) writer.</summary>
+    private static LispObject? AccessorFunctionOf(LispObject name)
+        => name is Symbol s ? s.Function
+           : name is Cons c && c.Cdr is Cons c2 && c2.Car is Symbol s2 ? s2.SetfFunction
+           : null;
 
     public static LispObject RegisterAccessorMethod(LispObject gfObj, LispObject clsObj, LispObject slotNameObj)
     {
@@ -990,12 +1080,34 @@ public static partial class Runtime
             // method should be. dotcl picks the class itself (above), so the answer is
             // not used to build anything -- what the protocol buys here is the call.
             // A writer generic function is named (SETF name).
+            int preparedAt = -1;
+            if (slotd != null && cls.PreparedAccessors is { } prep0)
+                for (int pi = 0; pi < prep0.Count; pi++)
+                    if (ReferenceEquals(prep0[pi].Slot, slotName) && ReferenceEquals(AccessorFunctionOf(prep0[pi].Name), gf))
+                    { preparedAt = pi; break; }
             if (slotd != null && classPosition >= 0
-                && AccessorMethodClassHook?.Invoke(cls, slotd, classPosition == 0) is { } chosen)
+                && (preparedAt >= 0 ? cls.PreparedAccessors![preparedAt].Chosen
+                                    : AccessorMethodClassHook?.Invoke(cls, slotd, classPosition == 0)) is { } chosen)
             {
                 // The class the protocol named is the class of the accessor method.
                 foreach (var m in gf.Methods)
                     if (ReferenceEquals(m.AccessorSlot, slotd)) { m.MetaClass = chosen; break; }
+            }
+            // A method the metaclass's own class made while the class was initialized
+            // (PrepareCustomAccessorMethods) takes the place of the accessor DEFCLASS
+            // just defined.
+            if (preparedAt >= 0)
+            {
+                var pmethod = cls.PreparedAccessors![preparedAt].Method;
+                cls.PreparedAccessors.RemoveAt(preparedAt);
+                if (pmethod != null)
+                {
+                    AddMethodProtocol(gf, pmethod);
+                    // It is the accessor method a later redefinition has to remove;
+                    // the one it replaced is no longer on the generic function.
+                    if (pmethod is LispMethod made) cls.AddAccessorMethod(gf, made);
+                    gf.RecomputeAccessorFlags();
+                }
             }
         }
         return Nil.Instance;
@@ -1141,6 +1253,27 @@ public static partial class Runtime
         throw NoApplicableMethodError(gf, args);
     }
 
+    /// <summary>A generic function was called, some method applies, and none of them is primary:
+    /// call NO-PRIMARY-METHOD (DOTCL-MOP, as SB-PCL on SBCL, AMOP style) with the generic function
+    /// and the arguments, so a method a program defines on it decides what happens and its value
+    /// is the value of the call. Its default method signals the error the call always signalled.</summary>
+    internal static LispObject CallNoPrimaryMethod(GenericFunction gf, LispObject[] args)
+    {
+        var sym = Mop.MopPkg.FindSymbol("NO-PRIMARY-METHOD").symbol;
+        if (sym?.Function is LispFunction npm && !ReferenceEquals(npm, gf))
+        {
+            var npmArgs = new LispObject[args.Length + 1];
+            npmArgs[0] = gf;
+            Array.Copy(args, 0, npmArgs, 1, args.Length);
+            return npm.Invoke(npmArgs);
+        }
+        throw NoPrimaryMethodError(gf);
+    }
+
+    internal static LispErrorException NoPrimaryMethodError(LispObject gf) =>
+        new LispErrorException(new LispError(
+            $"No primary method for generic function {(gf is GenericFunction g ? g.Name.Name : gf.ToString())}"));
+
     /// <summary>The error NO-APPLICABLE-METHOD's default method signals. Falls back to
     /// a plain ERROR before the condition class is defined (early in startup).</summary>
     internal static LispErrorException NoApplicableMethodError(LispObject gf, LispObject[] args)
@@ -1185,41 +1318,79 @@ public static partial class Runtime
     // registered once at startup and CL forbids redefining them, so a one-shot
     // memo is safe. Types with special ClassOf handling (conditions, .NET
     // objects, class/GF/method metaobjects, vectors) fall through unchanged.
+    private static LispClass? _dcFunction;
     private static LispClass? _dcFixnum, _dcBignum, _dcNull, _dcSymbol, _dcCons,
-        _dcString, _dcCharacter, _dcDoubleFloat;
+        _dcString, _dcCharacter, _dcDoubleFloat, _dcSingleFloat, _dcRatio, _dcHashTable;
 
-    private static LispClass? ArgDispatchClass(LispObject obj) => obj switch
+    private static LispClass? ArgDispatchClass(LispObject obj)
+    {
+        // The leaf types most arguments are, told by their exact type before the chain below (which tests
+        // the open classes -- instances, classes, metaobjects, structures -- first): none of these exact types
+        // can be any of those.
+        var t = obj.GetType();
+        if (t == typeof(Symbol)) return _dcSymbol ??= FindClassOrNil(Startup.Sym("SYMBOL")) as LispClass;
+        if (t == typeof(Fixnum)) return _dcFixnum ??= FindClassOrNil(Startup.Sym("FIXNUM")) as LispClass;
+        if (t == typeof(Cons)) return _dcCons ??= FindClassOrNil(Startup.Sym("CONS")) as LispClass;
+        if (t == typeof(LispChar)) return _dcCharacter ??= FindClassOrNil(Startup.Sym("CHARACTER")) as LispClass;
+        return ArgDispatchClassSlow(obj);
+    }
+
+    private static LispClass? ArgDispatchClassSlow(LispObject obj) => obj switch
     {
         LispInstance inst => inst.Class,
+        LispClass lcls => MetaclassOfClass(lcls) as LispClass,
+        SlotDefinition or LispMethod or GenericFunction => MetaobjectDispatchClass(obj),
+        // A plain function (a closure, a compiled DEFUN): CLASS-OF is FUNCTION. ClassOf reaches that after
+        // fifteen type tests and a symbol lookup by name; cl-ppcre's SCAN dispatches on its scanner closure
+        // in every call.
+        LispFunction lf when lf.GetType() == typeof(LispFunction) => _dcFunction ??= FindClassOrNil(Startup.Sym("FUNCTION")) as LispClass,
         _ when LispStruct.TryAs(obj, out var st) => StructDispatchClass(st),
         Fixnum => _dcFixnum ??= FindClassOrNil(Startup.Sym("FIXNUM")) as LispClass,
         Bignum => _dcBignum ??= FindClassOrNil(Startup.Sym("BIGNUM")) as LispClass,
         Nil => _dcNull ??= FindClassOrNil(Startup.Sym("NULL")) as LispClass,
         Symbol or T => _dcSymbol ??= FindClassOrNil(Startup.Sym("SYMBOL")) as LispClass,
         Cons => _dcCons ??= FindClassOrNil(Startup.Sym("CONS")) as LispClass,
-        LispString => _dcString ??= FindClassOrNil(Startup.Sym("STRING")) as LispClass,
+        LispString => _dcString ??= FindClassOrNil(Startup.Sym("SIMPLE-STRING")) as LispClass,
         LispChar => _dcCharacter ??= FindClassOrNil(Startup.Sym("CHARACTER")) as LispClass,
         DoubleFloat => _dcDoubleFloat ??= FindClassOrNil(Startup.Sym("DOUBLE-FLOAT")) as LispClass,
+        SingleFloat => _dcSingleFloat ??= FindClassOrNil(Startup.Sym("SINGLE-FLOAT")) as LispClass,
+        Ratio => _dcRatio ??= FindClassOrNil(Startup.Sym("RATIO")) as LispClass,
+        LispHashTable => _dcHashTable ??= FindClassOrNil(Startup.Sym("HASH-TABLE")) as LispClass,
         LispVector v => VectorDispatchClass(v),
+        LispStream s => StreamDispatchClass(s),
         _ => ClassOf(obj) as LispClass
     };
 
-    // Indexed by the kinds CLASSOF tells arrays apart by.
-    private static readonly LispClass?[] _dcArray = new LispClass?[7];
+    private sealed class StreamClassMemo
+    {
+        internal readonly string? Name; internal readonly int Epoch; internal readonly LispClass Cls;
+        internal StreamClassMemo(string? name, int epoch, LispClass cls) { Name = name; Epoch = epoch; Cls = cls; }
+    }
+    private static StreamClassMemo? _dcStream;
+
+    /// <summary>The class of a built-in stream: ClassOf names it from the stream's type name, and
+    /// finds it by a string lookup. The answer depends on that name alone (and on the class
+    /// registry), so the last one is kept. A stream that is a CLOS instance (a Gray stream)
+    /// never gets here.</summary>
+    private static LispClass? StreamDispatchClass(LispStream s)
+    {
+        var name = s.StreamTypeName;
+        int epoch = System.Threading.Volatile.Read(ref ClassRegistry.Epoch);
+        var m = _dcStream;
+        if (m != null && ReferenceEquals(m.Name, name) && m.Epoch == epoch) return m.Cls;
+        var cls = ClassOf(s) as LispClass;
+        if (cls != null) _dcStream = new StreamClassMemo(name, epoch, cls);
+        return cls;
+    }
+
+    // Indexed by VectorClassKind: the kinds ClassOf tells arrays apart by. A kind is a class
+    // by itself (a simple and a non-simple vector are different classes), so the memo
+    // never answers for an array of another kind than the one it was made from.
+    private static readonly LispClass?[] _dcArray = new LispClass?[11];
 
     private static LispClass? VectorDispatchClass(LispVector v)
     {
-        int k;
-        if (v.Rank != 1) k = 0;
-        else
-        {
-            var et = v.ElementTypeName;
-            if (et.Length == 1) k = 6;
-            else if (et == "BIT") k = v.IsSimple ? 1 : 2;
-            else if (et is "BASE-CHAR" or "STANDARD-CHAR") k = v.IsSimple ? 3 : 4;
-            else if (et is "CHARACTER" or "NIL") k = 5;
-            else k = 6;
-        }
+        int k = VectorClassKind(v);
         return _dcArray[k] ??= ClassOf(v) as LispClass;
     }
 
@@ -1414,7 +1585,7 @@ public static partial class Runtime
     {
         // Decide the arity-1 fast shape once, here, where the entry is complete:
         // DISPATCHGF1 then reads one bool instead of re-deriving it per call.
-        entry.ComputePlainPrimaryChain();
+        entry.ComputePlainPrimaryChain(gf);
         var old = gf.DispatchCache;
         var list = new List<CachedDispatch>(GenericFunction.DispatchCacheWidth) { entry };
         if (old != null)
@@ -1427,7 +1598,7 @@ public static partial class Runtime
             }
         }
         gf.DispatchCache = list.ToArray();
-        if ((entry.PlainPrimaryChain && entry.Primary[0].IgnoresNextMethodState && entry.ArgTypes.Length <= 2)
+        if ((entry.ArgTypes.Length <= 2 && (entry.PlainPrimaryChain || entry.AroundPlainChain || (entry.ComboFn != null && entry.PrimaryChainWithBeforeAfter)))
             || (entry.HasEqlSpecializers && EqlLooseEligible(entry)))
             gf.LooseCache ??= new GenericFunction.LooseSlot?[8];
 
@@ -1534,19 +1705,21 @@ public static partial class Runtime
 
     private static void ParseLambdaListIntoGF(GenericFunction gf, LispObject ll)
     {
-        int req = 0; bool rest = false; bool key = false;
+        int req = 0, opt = 0; bool rest = false; bool key = false; bool inOpt = false, aux = false;
         var cur = ll;
         while (cur is Cons c)
         {
-            var sym = c.Car as Symbol;
+            Symbol? sym = c.Car is Symbol s0 ? s0 : c.Car is Cons sc0 ? sc0.Car as Symbol : null;
             if (sym?.Name == "&REST" || sym?.Name == "&BODY") { rest = true; }
             else if (sym?.Name == "&KEY") { key = true; }
-            else if (sym?.Name == "&OPTIONAL" || sym?.Name == "&AUX" ||
-                     sym?.Name == "&ALLOW-OTHER-KEYS") { }
-            else if (sym != null && sym.Name[0] != '&') { if (!rest && !key) req++; }
+            else if (sym?.Name == "&OPTIONAL") { inOpt = true; }
+            else if (sym?.Name == "&AUX") { aux = true; }
+            else if (sym?.Name == "&ALLOW-OTHER-KEYS") { }
+            else if (sym != null && sym.Name[0] != '&') { if (!rest && !key && !aux) { if (inOpt) opt++; else req++; } }
             cur = c.Cdr;
         }
         gf.RequiredCount = req;
+        gf.OptionalCount = opt;
         gf.HasRest = rest;
         gf.HasKey = key;
         gf.LambdaListInfoSet = true;
@@ -1555,7 +1728,7 @@ public static partial class Runtime
 
     private static void ParseLambdaListIntoMethod(LispMethod m, LispObject ll)
     {
-        int req = 0; bool rest = false; bool key = false;
+        int req = 0, opt = 0; bool rest = false; bool key = false; bool inOpt = false, aux = false;
         var cur = ll;
         while (cur is Cons c)
         {
@@ -1563,12 +1736,14 @@ public static partial class Runtime
             Symbol? sym = elem is Symbol s ? s : elem is Cons sc ? sc.Car as Symbol : null;
             if (sym?.Name == "&REST" || sym?.Name == "&BODY") { rest = true; }
             else if (sym?.Name == "&KEY") { key = true; }
-            else if (sym?.Name == "&OPTIONAL" || sym?.Name == "&AUX" ||
-                     sym?.Name == "&ALLOW-OTHER-KEYS") { }
-            else if (sym != null && sym.Name[0] != '&') { if (!rest && !key) req++; }
+            else if (sym?.Name == "&OPTIONAL") { inOpt = true; }
+            else if (sym?.Name == "&AUX") { aux = true; }
+            else if (sym?.Name == "&ALLOW-OTHER-KEYS") { }
+            else if (sym != null && sym.Name[0] != '&') { if (!rest && !key && !aux) { if (inOpt) opt++; else req++; } }
             cur = c.Cdr;
         }
         m.RequiredCount = req;
+        m.OptionalCount = opt;
         m.HasRest = rest;
         m.HasKey = key;
     }

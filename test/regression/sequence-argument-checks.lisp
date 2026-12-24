@@ -216,3 +216,31 @@
                     (subseq '(1) 0 2)))))
     (every (lambda (r) (equal r '(:type-error :type-error))) results))
   t)
+
+;;; Open-ended list scans still check :START and a dotted tail.
+(deftest sequence-list-scan-without-end
+  (list
+   (list (find 2 '(1 2 3) :start 1)
+         (position 2 '(1 2 3) :start 1)
+         (find-if #'evenp '(1 2 3) :start 1)
+         (position-if #'evenp '(1 2 3) :from-end t)
+         (count 2 '(1 2 2 3))
+         (count-if #'evenp '(1 2 2 3) :from-end t))
+   (mapcar (lambda (thunk)
+             (handler-case (progn (funcall thunk) :no-error)
+               (type-error () :type-error)))
+           (list (lambda () (find 1 '(1 2) :start 3))
+                 (lambda () (position 1 '(1 2) :start 3))
+                 (lambda () (count 1 '(1 2) :start 3))
+                 (lambda () (find-if #'oddp '(1 2) :start 3))
+                 (lambda () (position-if #'oddp '(1 2) :start 3))
+                 (lambda () (count-if #'oddp '(1 2) :start 3))
+                 (lambda () (find 3 '(1 2 . 3)))
+                 (lambda () (position 3 '(1 2 . 3)))
+                 (lambda () (find-if #'zerop '(1 2 . 3)))
+                 (lambda () (position-if #'zerop '(1 2 . 3)))
+                 (lambda () (count 1 '(1 2 . 3)))
+                 (lambda () (count-if #'oddp '(1 2 . 3))))))
+  ((2 1 2 1 2 2)
+   (:type-error :type-error :type-error :type-error :type-error :type-error
+    :type-error :type-error :type-error :type-error :type-error :type-error)))

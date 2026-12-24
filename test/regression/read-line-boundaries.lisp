@@ -1,0 +1,87 @@
+;;; READ-LINE over files whose lines straddle the byte buffer (65536): line lengths around the buffer
+;;; size, a missing final newline, CR LF, multi-byte characters at the boundary, and READ-LINE mixed
+;;; with READ-CHAR / PEEK-CHAR / FILE-POSITION. The checksums are those of SBCL 2.6.8.
+
+(defun %rlb-path () (regression-temp-file (format nil "rlb-~a" (random 1000000))))
+
+(defun %rlb-bytes (&rest parts)
+  (let ((l nil))
+    (dolist (p parts)
+      (cond ((stringp p) (loop for c across p do (push (char-code c) l)))
+            ((integerp p) (push p l))
+            ((consp p) (dotimes (i (car p)) (push (cdr p) l)))))
+    (coerce (nreverse l) '(simple-array (unsigned-byte 8) (*)))))
+
+(defun %rlb-write (path bytes)
+  (with-open-file (o path :direction :output :element-type '(unsigned-byte 8) :if-exists :supersede)
+    (write-sequence bytes o))
+  path)
+
+(defun %rlb-sum (s)
+  (let ((h 0)) (loop for c across s do (setf h (mod (+ (* h 31) (char-code c)) 1000000007))) h))
+
+(defun %rlb-lines (path)
+  (with-open-file (i path :external-format :utf-8)
+    (loop with r = nil
+          for (l nl) = (multiple-value-list (read-line i nil :eof))
+          until (eq l :eof)
+          do (push (list (length l) (%rlb-sum l) nl) r)
+          finally (return (nreverse r)))))
+
+(defun %rlb-hash (x)
+  (let ((h 0))
+    (labels ((walk (v) (cond ((consp v) (walk (car v)) (walk (cdr v)))
+                             ((integerp v) (setf h (mod (+ (* h 131) (+ 7 v)) 1000000007)))
+                             ((null v) (setf h (mod (+ (* h 131) 1) 1000000007)))
+                             ((eq v t) (setf h (mod (+ (* h 131) 2) 1000000007)))
+                             (t (setf h (mod (+ (* h 131) 3) 1000000007))))))
+      (walk x))
+    h))
+
+(deftest read-line-boundaries.buffer-sizes
+  (let ((path (%rlb-path)) (all nil))
+    (dolist (n '(0 1 2 65534 65535 65536 65537 65538 131071 131072 131073 200000))
+      (%rlb-write path (%rlb-bytes (cons n 97) 10 "xy"))
+      (push (%rlb-lines path) all)
+      (%rlb-write path (%rlb-bytes (cons n 97)))
+      (push (%rlb-lines path) all)
+      (%rlb-write path (%rlb-bytes (cons n 97) 13 10 "z" 10))
+      (push (%rlb-lines path) all))
+    (%rlb-write path (%rlb-bytes)) (push (%rlb-lines path) all)
+    (%rlb-write path (%rlb-bytes 10)) (push (%rlb-lines path) all)
+    (%rlb-write path (%rlb-bytes 10 10 10)) (push (%rlb-lines path) all)
+    (list (length all) (%rlb-hash all)
+          (%rlb-lines (progn (%rlb-write path (%rlb-bytes (cons 65535 97) 10 "xy")) path))))
+  (39 446705300 ((65535 938259009 nil) (2 3841 t))))
+
+(deftest read-line-boundaries.multibyte-at-the-boundary
+  (let ((path (%rlb-path)) (all nil))
+    (dolist (off '(65530 65533 65534 65535 65536 65537 70000))
+      (%rlb-write path (%rlb-bytes (cons off 97) #xC3 #xA9 (cons 100 98) 10 #xE3 #x81 #x82 "z" 10))
+      (push (%rlb-lines path) all)
+      (%rlb-write path (%rlb-bytes (cons off 97) #xE3 #x81 #x82 (cons 70000 99) 10))
+      (push (%rlb-lines path) all))
+    (list (length all) (%rlb-hash all)))
+  (14 514801426))
+
+(deftest read-line-boundaries.mixed-with-char-reads
+  (let ((path (%rlb-path)))
+    (%rlb-write path (%rlb-bytes (cons 70000 97) 10 "hello" 10 "world"))
+    (list (with-open-file (i path)
+            (let* ((a (read-line i)) (p (file-position i)) (c (read-char i)) (pc (peek-char nil i))
+                   (b (read-line i)) (p2 (file-position i)) (d (read-line i nil :e)))
+              (list (length a) p c pc b p2 d (read-line i nil :eof))))
+          (with-open-file (i path)
+            (let* ((c (read-char i)) (a (read-line i)) (u (progn (unread-char #\z i) (read-char i))) (p (file-position i)))
+              (list c (length a) u p)))
+          (with-open-file (i path) (read-line i) (file-position i 70001) (list (read-line i) (read-line i)))
+          (progn (%rlb-write path (%rlb-bytes (cons 100000 113) 10 "tail" 10))
+                 (with-open-file (i path)
+                   (read-line i) (list (read-char i) (read-char i) (read-line i) (read-char i nil :eof))))
+          (progn (%rlb-write path (%rlb-bytes (cons 70000 97) 233 10 "x" 10))
+                 (with-open-file (i path :external-format :latin-1) (list (length (read-line i)) (read-line i))))))
+  ((70000 70001 #\h #\e "ello" 70007 "world" :eof)
+   (#\a 69999 #\z 70001)
+   ("hello" "world")
+   (#\t #\a "il" :eof)
+   (70001 "x")))

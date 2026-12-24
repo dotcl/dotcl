@@ -280,9 +280,12 @@ of the first element not updated (i.e. START + number of elements read)."))
 
 (defmethod stream-write-sequence ((stream fundamental-character-output-stream) seq
                                   &optional (start 0) (end (length seq)))
-  (do ((i start (1+ i)))
-      ((>= i end) seq)
-    (stream-write-char stream (elt seq i))))
+  ;; A string goes out in one STREAM-WRITE-STRING, as SBCL does.
+  (if (stringp seq)
+      (progn (stream-write-string stream seq start end) seq)
+      (do ((i start (1+ i)))
+          ((>= i end) seq)
+        (stream-write-char stream (elt seq i)))))
 
 (defmethod stream-write-sequence ((stream fundamental-binary-output-stream) seq
                                   &optional (start 0) (end (length seq)))

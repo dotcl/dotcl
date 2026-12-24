@@ -80,23 +80,37 @@ public static class Mop
             "STANDARD-INSTANCE-ACCESS", "UPDATE-DEPENDENT",
         })
         {
+            // A name COMMON-LISP exports itself (METHOD-QUALIFIERS) is that very symbol, as
+            // SB-MOP re-exports it: code that defines a method on, or calls, the CL symbol
+            // and code that spells it DOTCL-MOP: must reach the same generic function.
+            var clPkg = Package.FindPackage("COMMON-LISP");
+            if (clPkg != null)
+            {
+                var (cs, cst) = clPkg.FindSymbol(name);
+                if (cst == SymbolStatus.External)
+                {
+                    MopPkg.Import(cs);
+                    MopPkg.Export(cs);
+                    continue;
+                }
+            }
             var (s, _) = MopPkg.Intern(name);
             MopPkg.Export(s);
         }
 
 
         // -- Class introspection ------------------------------------------
-        RegisterMop("CLASS-DIRECT-SUPERCLASSES", 1, args => Runtime.ClassDirectSuperclasses(args[0]));
+        RegisterMop1("CLASS-DIRECT-SUPERCLASSES", Runtime.ClassDirectSuperclasses);
 
-        RegisterMop("CLASS-DIRECT-SUBCLASSES", 1, args => Runtime.ClassDirectSubclasses(args[0]));
+        RegisterMop1("CLASS-DIRECT-SUBCLASSES", Runtime.ClassDirectSubclasses);
 
-        RegisterMop("CLASS-PRECEDENCE-LIST", 1, args => Runtime.ClassPrecedenceListOf(args[0]));
+        RegisterMop1("CLASS-PRECEDENCE-LIST", Runtime.ClassPrecedenceListOf);
 
-        RegisterMop("CLASS-FINALIZED-P", 1, args => Runtime.ClassFinalizedP(args[0]));
+        RegisterMop1("CLASS-FINALIZED-P", Runtime.ClassFinalizedP);
 
-        RegisterMop("CLASS-SLOTS", 1, args => Runtime.ClassSlots(args[0]));
+        RegisterMop1("CLASS-SLOTS", Runtime.ClassSlots);
 
-        RegisterMop("CLASS-DIRECT-SLOTS", 1, args => Runtime.ClassDirectSlots(args[0]));
+        RegisterMop1("CLASS-DIRECT-SLOTS", Runtime.ClassDirectSlots);
 
         RegisterMop("CLASS-DEFAULT-INITARGS", 1, args =>
         {
@@ -119,22 +133,38 @@ public static class Mop
         // AMOP: "an instance of class" without running initialize-instance, and the
         // SAME instance every call (memoized on the class): EQL-method dispatch
         // (e.g. McCLIM define-presentation-method) relies on that identity.
-        RegisterMop("CLASS-PROTOTYPE", 1, args => Runtime.ClassPrototypeOf(args[0]));
+        RegisterMop1("CLASS-PROTOTYPE", Runtime.ClassPrototypeOf);
 
         // -- Slot introspection -------------------------------------------
-        RegisterMop("SLOT-DEFINITION-NAME", 1, args => Runtime.SlotDefinitionName(args[0]));
+        RegisterMop1("SLOT-DEFINITION-NAME", Runtime.SlotDefinitionName);
 
-        RegisterMop("SLOT-DEFINITION-ALLOCATION", 1, args => Runtime.SlotDefinitionAllocation(args[0]));
+        RegisterMop1("SLOT-DEFINITION-ALLOCATION", Runtime.SlotDefinitionAllocation);
 
-        RegisterMop("SLOT-DEFINITION-INITARGS", 1, args => Runtime.SlotDefinitionInitargs(args[0]));
+        RegisterMop1("SLOT-DEFINITION-INITARGS", Runtime.SlotDefinitionInitargs);
 
-        RegisterMop("SLOT-DEFINITION-INITFUNCTION", 1, args => Runtime.SlotDefinitionInitfunction(args[0]));
+        RegisterMop1("SLOT-DEFINITION-INITFUNCTION", Runtime.SlotDefinitionInitfunction);
+        // (setf (slot-definition-initfunction slot-definition) function-or-nil): setf-function
+        // argument order is (new-value slot-definition).
+        {
+            var (initfunSym, _) = MopPkg.Intern("SLOT-DEFINITION-INITFUNCTION");
+            initfunSym.SetfFunction = new LispFunction(args =>
+            {
+                if (args[1] is not SlotDefinition sd)
+                    throw new LispErrorException(new LispTypeError(
+                        "(SETF SLOT-DEFINITION-INITFUNCTION): not a slot definition", args[1]));
+                if (args[0] is not Nil && args[0] is not LispFunction)
+                    throw new LispErrorException(new LispTypeError(
+                        "(SETF SLOT-DEFINITION-INITFUNCTION): not a function or NIL", args[0]));
+                sd.SetInitfunction(args[0] as LispFunction);
+                return args[0];
+            }, "(SETF DOTCL-MOP:SLOT-DEFINITION-INITFUNCTION)", 2);
+        }
 
-        RegisterMop("SLOT-DEFINITION-INITFORM", 1, args => Runtime.SlotDefinitionInitform(args[0]));
+        RegisterMop1("SLOT-DEFINITION-INITFORM", Runtime.SlotDefinitionInitform);
 
-        RegisterMop("SLOT-DEFINITION-TYPE", 1, args => Runtime.SlotDefinitionType(args[0]));
-        RegisterMop("SLOT-DEFINITION-READERS", 1, args => Runtime.SlotDefinitionReaders(args[0]));
-        RegisterMop("SLOT-DEFINITION-WRITERS", 1, args => Runtime.SlotDefinitionWriters(args[0]));
+        RegisterMop1("SLOT-DEFINITION-TYPE", Runtime.SlotDefinitionType);
+        RegisterMop1("SLOT-DEFINITION-READERS", Runtime.SlotDefinitionReaders);
+        RegisterMop1("SLOT-DEFINITION-WRITERS", Runtime.SlotDefinitionWriters);
         RegisterMop("SLOT-DEFINITION-LOCATION", 1, args =>
         {
             // AMOP: a non-negative integer index into the instance layout for
@@ -154,6 +184,9 @@ public static class Mop
         // differs, so a caller is told the function they actually called.
         RegisterMop("STANDARD-INSTANCE-ACCESS", 2,
             args => InstanceSlotRead("STANDARD-INSTANCE-ACCESS", args[0], args[1]));
+        // The object STANDARD-INSTANCE-ACCESS answers for an unbound slot, and that makes a slot
+        // unbound when written there with (SETF STANDARD-INSTANCE-ACCESS).
+        RegisterMop("UNBOUND-SLOT-MARKER", 0, args => UnboundSlotMarker.Instance);
         RegisterMop("FUNCALLABLE-STANDARD-INSTANCE-ACCESS", 2,
             args => InstanceSlotRead("FUNCALLABLE-STANDARD-INSTANCE-ACCESS", args[0], args[1]));
         // (setf (standard-instance-access instance location) new-value)
@@ -169,9 +202,9 @@ public static class Mop
         }
 
         // -- Generic function / method introspection ----------------------
-        RegisterMop("GENERIC-FUNCTION-NAME", 1, args => Runtime.GenericFunctionName(args[0]));
+        RegisterMop1("GENERIC-FUNCTION-NAME", Runtime.GenericFunctionName);
 
-        RegisterMop("GENERIC-FUNCTION-METHODS", 1, args => Runtime.GenericFunctionMethods(args[0]));
+        RegisterMop1("GENERIC-FUNCTION-METHODS", Runtime.GenericFunctionMethods);
 
         // (setf (generic-function-name gf) new-name): AMOP defines this as
         // reinitialization, not a field write, so that a dependent or a
@@ -196,6 +229,12 @@ public static class Mop
             // of the program applies, as AMOP's own primary method would.
             Runtime.SetfKeySymbol(nameSym).Function = setName;
         }
+
+        // NO-PRIMARY-METHOD (generic-function &rest args): called when methods apply but none is
+        // primary. The default method signals the error that case has always signalled.
+        RegisterMopGF("NO-PRIMARY-METHOD", -1,
+            new LispClass[] { (LispClass)Runtime.FindClass(Startup.Sym("T")) },
+            args => throw Runtime.NoPrimaryMethodError(args.Length > 0 ? args[0] : Nil.Instance));
 
         RegisterMopGF("GENERIC-FUNCTION-METHOD-CLASS", 1,
             new LispClass[] { (LispClass)Runtime.FindClass(Startup.Sym("GENERIC-FUNCTION")) },
@@ -222,7 +261,7 @@ public static class Mop
             var typeName = gf.MethodCombination ?? Startup.Sym("STANDARD");
             var options = gf.MethodCombinationArgs is { Length: > 0 } given
                 ? Runtime.List(given) : (LispObject)Nil.Instance;
-            return new MethodCombinationObject(typeName, options);
+            return MethodCombinationObject.Intern(typeName, options);
         });
 
         RegisterMop("METHOD-COMBINATION-NAME", 1, args =>
@@ -280,9 +319,9 @@ public static class Mop
             return result;
         });
 
-        RegisterMop("METHOD-GENERIC-FUNCTION", 1, args => Runtime.MethodGenericFunction(args[0]));
+        RegisterMop1("METHOD-GENERIC-FUNCTION", Runtime.MethodGenericFunction);
 
-        RegisterMop("METHOD-LAMBDA-LIST", 1, args => Runtime.MethodLambdaList(args[0]));
+        RegisterMop1("METHOD-LAMBDA-LIST", Runtime.MethodLambdaList);
 
         // -- Specializer / EQL specializer --------------------------------
         RegisterMop("EQL-SPECIALIZER-OBJECT", 1, args =>
@@ -290,7 +329,7 @@ public static class Mop
             ?? throw new LispErrorException(new LispTypeError(
                    "EQL-SPECIALIZER-OBJECT: not an eql specializer", args[0])));
 
-        RegisterMop("INTERN-EQL-SPECIALIZER", 1, args => Runtime.InternEqlSpecializer(args[0]));
+        RegisterMop1("INTERN-EQL-SPECIALIZER", Runtime.InternEqlSpecializer);
 
         // ACCESSOR-METHOD-SLOT-DEFINITION (method) -> the slot-definition the accessor
         // reads/writes. DEFCLASS tags reader/writer/accessor methods with their slot
@@ -709,6 +748,7 @@ public static class Mop
             new LispClass[] { (LispClass)Runtime.FindClass(Startup.Sym("CLASS")) },
             args =>
             {
+                if (args[0] is LispClass pc) pc.FinalizeHooksPending = false;
                 if (args[0] is LispClass fc && !Runtime.IsClassFinalized(fc)
                     && Runtime.ForwardReferencedAncestor(fc) is { } fwd)
                     throw new LispErrorException(new LispError(ReferenceEquals(fwd, fc)
@@ -794,6 +834,10 @@ public static class Mop
                         eslot.MetaClass = ec;
                         Runtime.InitializeSlotdExtraSlots(eslot, ec,
                             extraOptions.Count > 0 ? Runtime.List(extraOptions.ToArray()) : null);
+                        // AMOP: the effective slot definition is made with MAKE-INSTANCE, so the
+                        // class's INITIALIZE-INSTANCE methods run with the slot's initargs (cl-avro's
+                        // :AROUND method on its field class binds ALIASES there).
+                        Runtime.InitializeSlotDefinitionInstance(eslot, slotArgs);
                     }
                 }
                 return eslot;
@@ -961,8 +1005,14 @@ public static class Mop
             var anyCls = (LispClass)Runtime.FindClass(Startup.Sym("T"));
             RegisterMopGF("FIND-METHOD-COMBINATION", 3,
                 new LispClass[] { gfCls, anyCls, anyCls },
-                args => new MethodCombinationObject(
-                    args[1] as Symbol ?? Startup.Sym("STANDARD"), args[2]));
+                args =>
+                {
+                    // A name that no method combination has answers NIL, as in SBCL, not a made-up object.
+                    var mcName = args[1] as Symbol ?? Startup.Sym("STANDARD");
+                    if (mcName.Name != "STANDARD" && !Runtime.IsKnownMethodCombination(mcName))
+                        return Nil.Instance;
+                    return MethodCombinationObject.Intern(mcName, args[2]);
+                });
 
             // DEFGENERIC asks for the metaobject named by its :METHOD-COMBINATION
             // option. dotcl still decides the combination from the symbol; the call
@@ -1103,10 +1153,13 @@ public static class Mop
                     Emitter.CilAssembler.RegisterFunction(name, gf);
                 }
             }
-            var method = (LispMethod)Runtime.MakeMethod(Runtime.List(tCls), Nil.Instance,
-                new LispFunction(args => old.Invoke(args)));
+            var methodFn = new LispFunction(args => old.Invoke(args));
+            methodFn.SetDirectDelegate((Func<LispObject, LispObject>)(a => old.Invoke1(a)));
+            var method = (LispMethod)Runtime.MakeMethod(Runtime.List(tCls), Nil.Instance, methodFn);
             method.RequiredCount = 1;
+            method.IgnoresNextMethodState = true;
             Runtime.AddMethod(gf, method);
+            Runtime.RegisterProtocolFast(sym, gf, method, a => old.Invoke1(a));
         }
     }
 
@@ -1189,22 +1242,23 @@ public static class Mop
     {
         if (ClassSlotName(who, obj, location) is { } cname)
         {
-            var cls = (LispClass)obj;
-            return cls.ExtraSlots != null && cls.ExtraSlots.TryGetValue(cname, out var cstored)
-                ? cstored ?? Nil.Instance : Nil.Instance;
+            if (obj is LispClass kh)
+                return Runtime.GetMetaSlot(kh, cname) ?? UnboundSlotMarker.Instance;
+            var extra = ((SlotDefinition)obj).ExtraSlots;
+            return extra != null && extra.TryGetValue(cname, out var cstored) && cstored != null
+                ? cstored : UnboundSlotMarker.Instance;
         }
         if (FuncallableSlotName(who, obj, location) is { } name)
         {
             var funcallable = (GenericFunction)obj;
             if (funcallable.ExtraSlots != null
-                && funcallable.ExtraSlots.TryGetValue(name, out var stored))
-                return stored ?? Nil.Instance;
-            return Nil.Instance;
+                && funcallable.ExtraSlots.TryGetValue(name, out var stored) && stored != null)
+                return stored;
+            return UnboundSlotMarker.Instance;
         }
         var (instance, index) = InstanceSlotIndex(who, obj, location);
-        // AMOP returns an unbound marker for unbound slots; dotcl has none
-        // exposed, so NIL stands in (callers writing before reading are fine).
-        return instance.Slots[index] ?? Nil.Instance;
+        // AMOP: an unbound slot reads as the unbound marker (DOTCL-MOP:UNBOUND-SLOT-MARKER).
+        return instance.Slots[index] ?? UnboundSlotMarker.Instance;
     }
 
     private static LispObject InstanceSlotWrite(string who, LispObject obj, LispObject location,
@@ -1212,16 +1266,29 @@ public static class Mop
     {
         if (ClassSlotName(who, obj, location) is { } cname)
         {
-            ((LispClass)obj).EnsureExtraSlots()[cname] = newValue;
+            if (obj is LispClass kw)
+            {
+                if (newValue is UnboundSlotMarker) Runtime.RemoveMetaSlot(kw, cname);
+                else Runtime.SetMetaSlot(kw, cname, newValue);
+            }
+            else
+            {
+                var holder = ((SlotDefinition)obj).EnsureExtraSlots();
+                if (newValue is UnboundSlotMarker) holder.TryRemove(cname, out _);
+                else holder[cname] = newValue;
+            }
             return newValue;
         }
         if (FuncallableSlotName(who, obj, location) is { } name)
         {
-            (((GenericFunction)obj).EnsureExtraSlots())[name] = newValue;
+            var holder = ((GenericFunction)obj).EnsureExtraSlots();
+            if (newValue is UnboundSlotMarker) holder.TryRemove(name, out _);
+            else holder[name] = newValue;
             return newValue;
         }
         var (instance, index) = InstanceSlotIndex(who, obj, location);
-        instance.Slots[index] = newValue;
+        // Writing the unbound marker makes the slot unbound.
+        instance.Slots[index] = newValue is UnboundSlotMarker ? null! : newValue;
         return newValue;
     }
 
@@ -1236,7 +1303,11 @@ public static class Mop
     /// resolved through the metaclass's effective slots, the way AMOP addresses them.</summary>
     private static string? ClassSlotName(string who, LispObject obj, LispObject location)
     {
-        if (obj is not LispClass c || c.Metaclass is not { } meta) return null;
+        LispClass? meta;
+        if (obj is SlotDefinition sdo) meta = sdo.MetaClass;
+        else if (obj is LispClass c) meta = c.Metaclass;
+        else return null;
+        if (meta == null) return null;
         if (location is not Fixnum loc)
             throw new LispErrorException(new LispTypeError(
                 $"{who}: location must be an integer", location));
@@ -1279,6 +1350,15 @@ public static class Mop
     }
 
     // ARITY >= 0 is the exact argument count; -1 leaves checking to FN.
+    // A one-argument function over a runtime method: it also gets a direct entry, so a call that
+    // passes its argument builds no array.
+    private static LispFunction RegisterMop1(string name, Func<LispObject, LispObject> fn1)
+    {
+        var lispFn = RegisterMop(name, 1, args => fn1(args[0]));
+        lispFn.SetDirectDelegate(fn1);
+        return lispFn;
+    }
+
     private static LispFunction RegisterMop(string name, int arity, Func<LispObject[], LispObject> fn)
         => arity >= 0 ? RegisterMop(name, arity, arity, fn) : RegisterMop(name, -1, -1, fn);
 

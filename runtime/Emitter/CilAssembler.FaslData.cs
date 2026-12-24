@@ -336,6 +336,8 @@ public partial class CilAssembler
     }
 
     private LocalBuilder? _icFrame;
+    private Dictionary<string, System.Reflection.Emit.FieldBuilder>? _siteMemoFields;
+    private Dictionary<string, SiteMemo>? _siteMemoCells;
     private static MethodInfo? _lazy_s_gfCallIC1;
     private static MethodInfo s_gfCallIC1 => _lazy_s_gfCallIC1 ??= typeof(Runtime).GetMethod("GFCallIC1")!;
 
@@ -587,10 +589,45 @@ public partial class CilAssembler
     /// ModuleInit, and the init forms that become runnable.</summary>
     private string? EnsureCreatedTopLevelWith(LispObject li, LispObject creationForm, LispObject initForm)
     {
+        var map = _faslStructMap!;
+        map.EnsureDepth++;
+        try { return EnsureCreatedTopLevelCore(li, creationForm, initForm); }
+        finally
+        {
+            // Back at the outermost creation (an instance or a structure, whichever the entry was):
+            // init forms that were waiting on each other (an ancestor that was split too) run now,
+            // before the literal's use site.
+            if (--map.EnsureDepth == 0)
+                foreach (var (_, init) in map.FlushCreatedInitForms())
+                    EmitMlfTopLevelMethod(init, intern: false, key: null);
+        }
+    }
+
+    private string? EnsureCreatedTopLevelCore(LispObject li, LispObject creationForm, LispObject initForm)
+    {
+        // MAKE-LOAD-FORM-SAVING-SLOTS returns one creation form that also sets the
+        // slots. When a slot value holds another make-load-form instance, those
+        // forms can reference each other (a parent and its children), and a creation
+        // form that needs an instance whose creation form needs this one cannot be
+        // ordered. Split it the way CLHS does: allocate first, set the slots in the
+        // init form, which only needs the instances to exist.
+        if (initForm is Nil && MatchSlotSavingCreationForm(creationForm) is var (cls, sets) && cls != null
+            && sets!.Count > 0 && sets.Exists(sv => HoldsBackEdge(sv.Item2, li)))
+        {
+            var quote = Startup.Sym("QUOTE");
+            var setForms = new List<LispObject>();
+            foreach (var (slot, value) in sets)
+                setForms.Add(Runtime.List(Startup.Sym("SETF"),
+                    Runtime.List(Startup.Sym("SLOT-VALUE"), Runtime.List(quote, li), Runtime.List(quote, slot)),
+                    Runtime.List(quote, value)));
+            creationForm = Runtime.List(Startup.Sym("ALLOCATE-INSTANCE"),
+                Runtime.List(Startup.Sym("FIND-CLASS"), Runtime.List(quote, cls)));
+            initForm = new Cons(Startup.Sym("PROGN"), Runtime.List(setForms.ToArray()));
+        }
         var key = _faslStructMap!.RegisterInstance(li, initForm is Nil ? null : initForm);
 
         // Creation forms for instances referenced by THIS creation form must run first.
-        var deps = new List<LispInstance>();
+        var deps = new List<LispObject>();
         FaslStructInternMap.CollectInstanceRefs(creationForm, deps,
             new HashSet<LispObject>(ReferenceEqualityComparer.Instance));
         foreach (var dep in deps)
@@ -606,6 +643,20 @@ public partial class CilAssembler
         // and flush any init forms unblocked by it.
         EmitMlfTopLevelMethod(creationForm, intern: true, key: key);
         _faslStructMap.MarkCreated(li);
+        // The init form's instances have to exist when it runs (not be initialized).
+        if (initForm is not Nil)
+        {
+            var initDeps = new List<LispObject>();
+            FaslStructInternMap.CollectInstanceRefs(initForm, initDeps,
+                new HashSet<LispObject>(ReferenceEqualityComparer.Instance));
+            foreach (var dep in initDeps)
+            {
+                if (ReferenceEquals(dep, li) || _faslStructMap.IsCreated(dep)) continue;
+                if (_faslStructMap.TryGetInstanceKey(dep, out _)) continue;
+                var mlf = Startup.Sym("MAKE-LOAD-FORM");
+                if (mlf?.Function != null) EnsureInstanceCreatedTopLevel(dep, mlf.Function);
+            }
+        }
         foreach (var (_, init) in _faslStructMap.PopEagerInitForms())
             EmitMlfTopLevelMethod(init, intern: false, key: null);
         return key;
@@ -755,7 +806,7 @@ public partial class CilAssembler
         if (map?.UninternedTypeBuilder == null || val is not (Cons or LispVector or LispStruct)) return false;
         // A dry run first: no instance is created for a literal that then
         // goes the IL route anyway (that route creates them in its own order).
-        var local = CollectSharedLiteralNodes(val);
+        var local = CollectSharedLiteralNodes(val, KeyedInstance);
         var probe = NewFaslDataWriter();
         probe.InstanceKey = o => LispStruct.TryAs(o, out var ls) && StructBuiltFromSlots(ls) ? null : "";
         probe.StructKey = _ => "";
@@ -848,7 +899,7 @@ public partial class CilAssembler
         // The slot values are one literal: an object two of them contain stays one object.
         LispObject valueList = Nil.Instance;
         for (int i = sets.Count - 1; i >= 0; i--) valueList = new Cons(sets[i].Item2, valueList);
-        var sharedAmongSlots = CollectSharedLiteralNodes(valueList);
+        var sharedAmongSlots = CollectSharedLiteralNodes(valueList, o => w.InstanceKey?.Invoke(o) != null);
         if (sharedAmongSlots.Count > 0) w.LocalShared = sharedAmongSlots;
         bool ok = w.TryValue(className);
         if (ok)
@@ -897,7 +948,7 @@ public partial class CilAssembler
         {
             int mark = w.Mark;
             w.Str(key);
-            var sharedInForm = CollectSharedLiteralNodes(form);
+            var sharedInForm = CollectSharedLiteralNodes(form, o => w.InstanceKey?.Invoke(o) != null);
             if (sharedInForm.Count > 0) w.LocalShared = sharedInForm;
             bool written = w.TryValue(form);
             w.LocalShared = null;
@@ -982,6 +1033,24 @@ public partial class CilAssembler
         o is Cons q && IsClSymbol(q.Car, "QUOTE") && q.Cdr is Cons qa && qa.Cdr is Nil ? qa.Car : null;
 
     /// <summary>The class name and the (slot name, value) pairs of
+    /// <summary>Whether VALUE (through conses) holds LI itself or an instance whose
+    /// creation is still in progress: the creation forms of the instances being
+    /// created form a stack, so a reference to one of them from a later one is the edge
+    /// that closes a cycle. One test per held instance, no walk of the graph.</summary>
+    private bool HoldsBackEdge(LispObject value, LispObject li)
+    {
+        var held = new List<LispObject>();
+        FaslStructInternMap.CollectInstanceRefs(value, held,
+            new HashSet<LispObject>(ReferenceEqualityComparer.Instance));
+        foreach (var r in held)
+        {
+            if (ReferenceEquals(r, li)) return true;
+            if (_faslStructMap!.TryGetInstanceKey(r, out _) && !_faslStructMap.IsCreated(r)) return true;
+        }
+        return false;
+    }
+
+    /// <summary>The class name and the slot sets of the creation form MAKE-LOAD-FORM-SAVING-SLOTS returns,
     /// (LET ((v (ALLOCATE-INSTANCE (FIND-CLASS 'C)))) (SETF (SLOT-VALUE v 'S) 'X) ... v),
     /// else (null, null).</summary>
     private static (Symbol?, List<(LispObject, LispObject)>?) MatchSlotSavingCreationForm(LispObject form)
@@ -1577,12 +1646,7 @@ public partial class CilAssembler
             // direct intern path does not already do, and that path neither builds
             // the form as a literal nor evaluates it at load. Coalton spent 44
             // seconds in 70,019 of these evaluations; the forms were all this shape.
-            if (Runtime.FindClassOrNil(ls.TypeName) is LispClass cls2
-                && cls2.IsStructureClass && cls2.StructSlotNames != null
-                && cls2.StructSlotNames.Length == ls.SlotCount
-                && FormIsSlotSaving(ls, cls2, form)
-                && !StructInCycle(ls))
-                return false;
+            if (!StructEmitsViaRegistry(ls)) return false;
             // In a fasl the structure goes through the make-load-form registry,
             // as an instance does: the creation form runs when the fasl is
             // loaded, in ModuleInit (CLHS 3.2.4.4), not when the literal is first
@@ -1609,27 +1673,159 @@ public partial class CilAssembler
         }
     }
 
-    /// <summary>Whether LS can reach itself through struct slots, conses and
-    /// simple vectors. The direct intern path cannot rebuild such a cycle in
-    /// another process; the creation-form / init-form registry can.</summary>
-    private static bool StructInCycle(LispStruct root)
+    private static readonly Dictionary<LispStruct, bool> s_structUsesRegistry =
+        new(ReferenceEqualityComparer.Instance);
+
+    /// <summary>Forget what StructUsesRegistry found out. The answers depend on the structures'
+    /// slots and on MAKE-LOAD-FORM, which can change between one compile-file (or one top level
+    /// form) and the next.</summary>
+    internal static void ResetStructAnalysis() { s_structUsesRegistry.Clear(); s_structEmitsViaRegistry.Clear(); }
+
+    /// <summary>Whether a structure literal goes through the make-load-form registry (it is created
+    /// and looked up by key, as an instance is) rather than being rebuilt from its slots where it is
+    /// used. It does when its MAKE-LOAD-FORM is more than slot saving, when it sits on a cycle of
+    /// structures (through slots, conses and vectors), or when it holds, in the same way, a structure
+    /// that does: rebuilt in place it would hold a copy, or in the process that compiled the file the
+    /// compile-time object, and not the loaded one. One pass over the structures reachable from LS
+    /// answers for all of them (strongly connected components, so the work is linear in the size of
+    /// the graph and the depth of the recursion does not depend on it).</summary>
+    /// <summary>Whether TryEmitViaLoadForm makes LS through the registry where it is used: its
+    /// MAKE-LOAD-FORM is a form of its own, or it is the slot-saving form and LS sits on a cycle. A
+    /// slot-saving structure that is not on a cycle is rebuilt from its slots there, even when it
+    /// holds a structure the registry makes (StructUsesRegistry answers for that wider question,
+    /// which the other callers ask).</summary>
+    private static bool StructEmitsViaRegistry(LispStruct ls)
     {
-        var seen = new HashSet<LispObject>(ReferenceEqualityComparer.Instance);
-        var stack = new Stack<LispObject>();
-        foreach (var sl in root.SlotsSnapshot()) stack.Push(sl);
-        while (stack.Count > 0)
+        if (!s_structEmitsViaRegistry.TryGetValue(ls, out var r)) { AnalyzeStructs(ls); r = s_structEmitsViaRegistry[ls]; }
+        return r;
+    }
+
+    private static readonly Dictionary<LispStruct, bool> s_structEmitsViaRegistry =
+        new(ReferenceEqualityComparer.Instance);
+
+    internal static bool StructUsesRegistry(LispStruct ls)
+    {
+        if (s_structUsesRegistry.TryGetValue(ls, out var r)) return r;
+        AnalyzeStructs(ls);
+        return s_structUsesRegistry[ls];
+    }
+
+    /// <summary>What LS's MAKE-LOAD-FORM allows: 0, none usable (no method, an error, or NIL: the
+    /// structure is always rebuilt from its slots); 1, the slot-saving form MAKE-LOAD-FORM-SAVING-SLOTS
+    /// returns (rebuilt from its slots unless it sits on a cycle or holds a structure the registry
+    /// makes); 2, a form of its own (always the registry).</summary>
+    private static int StructMakeLoadFormKind(LispStruct ls)
+    {
+        var mlfSym = Startup.Sym("MAKE-LOAD-FORM");
+        if (mlfSym?.Function == null) return 0;
+        try
         {
-            var o = stack.Pop();
-            if (ReferenceEquals(o, root)) return true;
-            if (o is LispStruct or Cons or LispVector)
+            var raw = CallMakeLoadForm(mlfSym.Function, ls);
+            LispObject form = raw is MvReturn mv && mv.Count > 0 ? mv[0] : raw;
+            if (form is Nil) return 0;
+            return Runtime.FindClassOrNil(ls.TypeName) is LispClass cls
+                   && cls.IsStructureClass && cls.StructSlotNames != null
+                   && cls.StructSlotNames.Length == ls.SlotCount
+                   && FormIsSlotSaving(ls, cls, form) ? 1 : 2;
+        }
+        catch { return 0; }
+    }
+
+    private static void AnalyzeStructs(LispStruct root)
+    {
+        // The structures reachable from ROOT that are not answered yet, with their edges: S -> T when
+        // T is a structure in a slot of S, directly or through conses and vectors.
+        var index = new Dictionary<LispStruct, int>(ReferenceEqualityComparer.Instance);
+        var nodes = new List<LispStruct>();
+        var adj = new List<List<int>>();
+        var knownTrue = new List<bool>();
+        index[root] = 0; nodes.Add(root);
+        for (int q = 0; q < nodes.Count; q++)
+        {
+            var edges = new List<int>();
+            bool known = false;
+            var seen = new HashSet<LispObject>(ReferenceEqualityComparer.Instance);
+            var st = new Stack<LispObject>();
+            foreach (var sl in nodes[q].SlotsSnapshot()) if (sl != null) st.Push(sl);
+            while (st.Count > 0)
             {
-                if (!seen.Add(o)) continue;
-                if (o is LispStruct s2) foreach (var sl in s2.SlotsSnapshot()) stack.Push(sl);
-                else if (o is Cons c) { stack.Push(c.Car); stack.Push(c.Cdr); }
-                else if (o is LispVector v) for (int i = 0; i < v.Length; i++) stack.Push(v.ElementAt(i));
+                var o = st.Pop();
+                SharedLiteralVisits++;
+                switch (o)
+                {
+                    case LispStruct t:
+                        if (s_structUsesRegistry.TryGetValue(t, out var tr)) { known |= tr; break; }
+                        if (!index.TryGetValue(t, out int ti)) { ti = nodes.Count; index[t] = ti; nodes.Add(t); }
+                        edges.Add(ti);
+                        break;
+                    case Cons c:
+                        if (seen.Add(c)) { st.Push(c.Cdr); st.Push(c.Car); }
+                        break;
+                    case LispVector v:
+                        if (seen.Add(v)) for (int i = 0; i < v.Length; i++) st.Push(v.ElementAt(i));
+                        break;
+                }
+            }
+            adj.Add(edges);
+            knownTrue.Add(known);
+        }
+
+        // Tarjan's strongly connected components, without recursion. Components come out sinks first,
+        // so everything a component points to is answered before it is.
+        int n = nodes.Count, counter = 0;
+        var idx = new int[n]; var low = new int[n]; var onStack = new bool[n];
+        System.Array.Fill(idx, -1);
+        var stack = new Stack<int>();
+        var call = new Stack<(int v, int next)>();
+        var result = new bool[n]; var done = new bool[n]; var own = new bool[n];
+        for (int start = 0; start < n; start++)
+        {
+            if (idx[start] != -1) continue;
+            idx[start] = low[start] = counter++; stack.Push(start); onStack[start] = true;
+            call.Push((start, 0));
+            while (call.Count > 0)
+            {
+                var (v, next) = call.Pop();
+                if (next < adj[v].Count)
+                {
+                    call.Push((v, next + 1));
+                    int w = adj[v][next];
+                    if (idx[w] == -1)
+                    {
+                        idx[w] = low[w] = counter++; stack.Push(w); onStack[w] = true;
+                        call.Push((w, 0));
+                    }
+                    else if (onStack[w]) low[v] = System.Math.Min(low[v], idx[w]);
+                    continue;
+                }
+                if (low[v] == idx[v])
+                {
+                    var comp = new List<int>();
+                    int m;
+                    do { m = stack.Pop(); onStack[m] = false; comp.Add(m); } while (m != v);
+                    // A structure with no usable MAKE-LOAD-FORM (kind 0) is rebuilt from its slots
+                    // whatever surrounds it; the others go through the registry when their form is
+                    // their own (kind 2), when they sit on a cycle, or when they hold one that does.
+                    bool cycle = comp.Count > 1 || adj[comp[0]].Contains(comp[0]);
+                    foreach (int mem in comp)
+                    {
+                        int kind = StructMakeLoadFormKind(nodes[mem]);
+                        bool any = kind == 2 || (kind == 1 && (cycle || knownTrue[mem]));
+                        if (kind == 1 && !any)
+                            foreach (int w2 in adj[mem]) if (done[w2] && result[w2]) { any = true; break; }
+                        result[mem] = any;
+                        own[mem] = kind == 2 || (kind == 1 && cycle);
+                    }
+                    foreach (int mem in comp) done[mem] = true;
+                }
+                if (call.Count > 0)
+                {
+                    var (p, _) = call.Peek();
+                    low[p] = System.Math.Min(low[p], low[v]);
+                }
             }
         }
-        return false;
+        for (int i = 0; i < n; i++) { s_structUsesRegistry[nodes[i]] = result[i]; s_structEmitsViaRegistry[nodes[i]] = own[i]; }
     }
 
     /// <summary>Whether TryEmitViaLoadForm leaves LS to the direct intern
@@ -1637,19 +1833,7 @@ public partial class CilAssembler
     /// registry.</summary>
     private static bool StructBuiltFromSlots(LispStruct ls)
     {
-        var mlfSym = Startup.Sym("MAKE-LOAD-FORM");
-        if (mlfSym?.Function == null) return true;
-        try
-        {
-            var raw = CallMakeLoadForm(mlfSym.Function, ls);
-            LispObject form = raw is MvReturn mv && mv.Count > 0 ? mv[0] : raw;
-            if (form is Nil) return true;
-            return Runtime.FindClassOrNil(ls.TypeName) is LispClass cls
-                && cls.IsStructureClass && cls.StructSlotNames != null
-                && cls.StructSlotNames.Length == ls.SlotCount
-                && FormIsSlotSaving(ls, cls, form);
-        }
-        catch { return true; }
+        return !StructUsesRegistry(ls);
     }
 
     private static string ComputeStructInternKey(LispStruct ls)

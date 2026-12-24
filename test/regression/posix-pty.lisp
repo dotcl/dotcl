@@ -166,3 +166,32 @@ process is killed when one is closed)."
                         (error () :refused)))
         (handler-case (dotcl-posix::check-pid "kill" 12345) (error () :refused)))
   (t (:refused :refused :refused :refused :refused :refused :refused :refused) 12345))
+
+;;; Many children, each with a long argument vector and a large environment: every spawn succeeds, every child
+;;; sees its arguments and environment whole, and every exit status is read. The native argv / envp arrays the
+;;; contrib builds (Marshal.WriteInt64 of each string pointer) are exercised hundreds of times; a wrong store
+;;; would show as a failed spawn (errno 14), a corrupted heap, or a child that sees a damaged string.
+(defun %pty-long-string (tag i n)
+  (let ((s (make-string n :initial-element #\x)))
+    (replace s (format nil "~A~D-" tag i))
+    s))
+
+(deftest posix-pty.repeated-spawn-with-large-argv-and-environment
+  (let ((anomalies 0)
+        (env (append (loop for i below 120 collect (format nil "PTYREP~D=~A" i (%pty-long-string "v" i 200)))
+                     (list "PATH=/usr/bin:/bin")))
+        (args (loop for i below 40 collect (%pty-long-string "a" i 150))))
+    (dotimes (round 300)
+      (handler-case
+          (dotcl-posix:with-pty-process
+              (p (append (list "/bin/sh" "-c" "test \"$1\" = \"$EXPECT3\" && test \"$PTYREP7\" = \"$EXPECT7\" && exit 0; exit 9" "sh"
+                               (third args))
+                         (cddr args))
+                 :environment (append (list (format nil "EXPECT3=~A" (third args))
+                                            (format nil "EXPECT7=~A" (%pty-long-string "v" 7 200)))
+                                      env))
+            (multiple-value-bind (exited code sig) (dotcl-posix:pty-wait p)
+              (unless (and exited (eql code 0) (null sig)) (incf anomalies))))
+        (error () (incf anomalies))))
+    anomalies)
+  0)

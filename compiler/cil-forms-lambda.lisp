@@ -48,6 +48,9 @@
                     typep type-of
                     get
                     aref vector-push-extend
+                    ;; Character and byte stream operations: one object each (READ-CHAR, PEEK-CHAR,
+                    ;; READ-BYTE answer the element or the EOF value; the writers answer their argument).
+                    read-char peek-char read-byte write-char write-byte unread-char
                     ;; Element readers: each answers the one object stored at
                     ;; the index (CLHS gives each a single ELEMENT value), and
                     ;; every store into an element is a single-value position.
@@ -115,6 +118,7 @@
    declaration. NIL otherwise."
   (labels ((mentions-p (x)
              (cond ((eq x var) t)
+                   ((and (consp x) (eq (car x) (quote quote))) nil)
                    ((consp x) (or (mentions-p (car x)) (mentions-p (cdr x)))))))
     (when (and (consp form) (consp (cdr form)))
       (case (car form)
@@ -286,13 +290,14 @@
                   (:stloc ,tmp)
                   ,@(if (and *emit-source-lines* (not (labels-cell-var-p var)))
                         `((:ldloc ,key) (:ldloc ,tmp) (:stfld "LispBox.Value"))
-                        `((:ldloc ,key) (:ldc-i4 0) (:ldloc ,tmp) (:stelem-ref)))
+                        `((:ldloc ,key) (:ldloc ,tmp) (:call "Runtime.BoxStore")))
                   (:ldloc ,tmp)))
               ;; Simple local: store and return value
               `(,@val-instrs
                 (:dup)
                 (:stloc ,key)
-                ,@(%frame-set-instrs key var)))
+                ,@(%frame-set-instrs key var)
+                ,@(struct-backing-refresh-instrs var)))
           ;; No lexical binding: use special/dynamic assignment.
           ;; SetChecked, not Set: assigning a constant variable is an error
           ;; (CLHS 3.1.2.1.1.3), and DEFCONSTANT is the only thing that may write
@@ -312,7 +317,7 @@
 ;;; lambda / closure
 ;;; ============================================================
 
-(defun find-free-vars-with-defaults (params body)
+(defun/pass find-free-vars-with-defaults "analysis:free-vars" (params body)
   "The free variables of BODY and of the &optional/&key default forms, as the
    SYMBOLS that were referenced; not their names. FREE-HT is keyed by VAR-NAME
    (so same-named references collapse to one capture) but holds the symbol, and
@@ -380,7 +385,7 @@
       (let ((checked (insert-simple-decl-checks
                       body (append required (mapcar #'second key)))))
         (%build-key-direct-specs required key checked "" nil nil allow-other-keys-p
-                                 (every (lambda (k) (null (fifth k))) key)
+                                 (every (lambda (k) (or (null (fifth k)) (equal (fifth k) "KEYWORD"))) key)
                                  checked)))))
 
 (defun %lambda-positional-direct-specs (params body)
@@ -428,19 +433,31 @@
                   (simple-required-only-p params)
                   free-vars (null (cdr free-vars))
                   (string= (var-name (first free-vars))
-                           (concatenate 'string "__LABELFN_" (car spec))))))
+                           (concatenate 'string "__LABELFN_" (car spec)))))
+           (typed-req *local-typed-entry-request*)
+           (typed-local
+             (and typed-req
+                  (string= fn-name (first typed-req))
+                  (simple-required-only-p params)
+                  (if (eq (fifth typed-req) :labels)
+                      speculate-direct
+                      (null free-vars)))))
       (if (or (null free-vars) speculate-direct)
           ;; No captures (or speculating self-TCO): :make-function or :make-function-direct
           (if (simple-required-only-p params)
-              `((:make-function-direct
-                 :param-count ,(length required)
-                 ;; Development information (DOTCL:FUNCTION-LAMBDA-LIST), as
-                 ;; for a DEFUN's :defmethod.
-                 :lambda-list ,(sil-portable-lambda-list params)
-                 ,@(when (string/= fn-label "") `(:name ,fn-label))
-                 ,@(when (debug-frames-off-p body) '(:no-frame t))
-                 :body ,(compile-function-body-direct
-                         params (%direct-body-with-aux params body) fn-name)))
+              (or (and typed-local
+                       (compile-local-typed-function
+                        fn-name (second typed-req) (third typed-req)
+                        (fourth typed-req) params body))
+                  `((:make-function-direct
+                     :param-count ,(length required)
+                     ;; Development information (DOTCL:FUNCTION-LAMBDA-LIST), as
+                     ;; for a DEFUN's :defmethod.
+                     :lambda-list ,(sil-portable-lambda-list params)
+                     ,@(when (string/= fn-label "") `(:name ,fn-label))
+                     ,@(when (debug-frames-off-p body) '(:no-frame t))
+                     :body ,(compile-function-body-direct
+                             params (%direct-body-with-aux params body) fn-name))))
               (let* ((label (if (string/= fn-label "") fn-label fn-name))
                      (direct-specs (and (string= label "")
                                         (%lambda-direct-specs params body))))
@@ -477,15 +494,25 @@
 (defvar *closure-inline-only-keys* nil
   "A list cell whose car collects the keys given to *CLOSURE-INLINE-ONLY*.")
 
+(defun %innermost-local-functions (entries)
+  "ENTRIES (local-function entries, innermost first) without the ones a function of the same name hides."
+  (remove-duplicates entries :key #'first :test #'string= :from-end t))
+
 (defun %inline-only-captures (free-vars)
   "The FREE-VARS that hold a local function whose inline plan holds here."
-  (loop for e in (cstate-local-functions)
-        for name = (first e)
-        for fv = (find (concatenate 'string "__LABELFN_" name) free-vars
-                       :key #'var-name :test #'string=)
-        when (and fv (nth 5 e) (not (fourth e))
-                  (%local-inline-env-matches-p (nth 5 (nth 5 e))))
-          collect fv))
+  (let ((seen '()) (result '()))
+    (dolist (e (cstate-local-functions) (nreverse result))
+      (let* ((name (first e))
+             ;; Only the innermost function of a name is the one a call reaches: an outer FLET function that a
+             ;; LABELS function of the same name hides must not make the LABELS function look inline-only.
+             (hidden (member name seen :test #'string=))
+             (fv (and (not hidden)
+                      (find (concatenate 'string "__LABELFN_" name) free-vars
+                            :key #'var-name :test #'string=))))
+        (push name seen)
+        (when (and fv (nth 5 e) (not (fourth e))
+                   (%local-inline-env-matches-p (nth 5 (nth 5 e))))
+          (push fv result))))))
 
 (defun %with-inline-only-fn-locals (cstate)
   "CSTATE with a local for each local function left out of this closure's
@@ -630,7 +657,9 @@
                                            ;; Labels function cell: always LispObject[1].
                                            (list name i "boxed")
                                            (list name i "value"))))))
-       :body ,inner-body)))))
+       :body ,inner-body)
+      ,@(let ((code (%rest-forwarder-code params body free-vars)))
+          (when code `((:ldc-i4 ,code) (:call "Runtime.InstallRestForwarder"))))))))
 
 (defun compile-env-capture (fv idx)
   "Generate instructions to capture free variable FV (the referenced symbol)
@@ -643,8 +672,14 @@
             ,@(if is-boxed
                   ;; Capture the box (LispObject[]) itself
                   `((:ldloc ,key))
-                  ;; Capture the value
-                  `((:ldloc ,key)))
+                  ;; Capture the value. A native slot (raw long, float, character
+                  ;; ...) holds no object: read it through the boxing reference. A
+                  ;; free-variable list that is wider than what the analysis found
+                  ;; (an &environment macro whose expansion it could not see) can
+                  ;; name such a slot.
+                  (if (eq (lookup-local (car entry)) key)
+                      (compile-var-ref (car entry))
+                      `((:ldloc ,key))))
             (:stelem-ref)))
         ;; Not in *locals*: check *local-functions* for boxed labels functions
         (let ((lf-entry (local-function-entry (var-name fv))))
@@ -722,7 +757,7 @@
    to the same snapshot as the tables above."
   (%make-compile-env (cstate-local-functions) (cstate-block-tags) (cstate-go-tags)
                      boxed-fvs lispbox-fvs
-                     (loop for e in (cstate-local-functions)
+                     (loop for e in (%innermost-local-functions (cstate-local-functions))
                            when (and (nth 5 e)
                                      (%local-inline-env-matches-p (nth 5 (nth 5 e))))
                              collect e)
@@ -887,6 +922,30 @@
   (when (and *mv-mode-elision* direct-p (null special-param-syms))
     (gen-local "MVMODE")))
 
+(defun %rebind-mutated-integer-params (required body)
+  "BODY with each required parameter of REQUIRED that is declared a fixnum-range integer and assigned
+   in BODY (a loop counter, an INCF'd offset) bound again by a LET of the same name and type around
+   the rest of the body. The parameter itself stays an object slot (a closure's arguments arrive
+   boxed); the LET variable takes the raw Int64 slot a LET variable of that type gets, so each
+   assignment no longer boxes. The declarations stay in front, where the argument is checked."
+  (let ((names (mapcar #'var-name required)))
+    (multiple-value-bind (decls rest) (%split-leading-declares body)
+      (let* ((mutated (and rest (third (multiple-value-list (params-needs-boxing rest required)))))
+             (picked (loop for p in required
+                           for ty = (%declared-param-type p body)
+                           when (and ty (symbolp p) p
+                                     (member (var-name p) mutated :test #'string=)
+                                     (member (var-name p) names :test #'string=)
+                                     (let ((spec (%typed-kind-spec ty))) (and spec (eq (car spec) :long)))
+                                     (not (global-special-p p)))
+                             collect (cons p ty))))
+        (if picked
+            `(,@decls
+              (let ,(mapcar (lambda (pt) (list (car pt) (car pt))) picked)
+                (declare ,@(mapcar (lambda (pt) `(type ,(cdr pt) ,(car pt))) picked))
+                ,@rest))
+            body)))))
+
 (defun compile-closure-body (params body free-vars outer-env &optional (fn-name "")
                                                                       direct-p
                                                                       self-tco-name)
@@ -912,7 +971,8 @@
     (let ((body (wrap-aux-body
                  aux
                  (insert-simple-decl-checks
-                  body (append required (mapcar #'car optional) (mapcar #'second key)
+                  (%rebind-mutated-integer-params required body)
+                  (append required (mapcar #'car optional) (mapcar #'second key)
                                (if rest-param (list rest-param) nil))))))
     (let* ((all-params (append required
                                (mapcar #'car optional)
@@ -945,7 +1005,7 @@
            (all-var-names (append (mapcar #'var-name all-params)
                                   (mapcar #'var-name free-vars)))
            (mc (multiple-value-list
-                (find-mutated-and-captured-vars body all-var-names)))
+                (%body-mutated-and-captured body (%default-forms optional key) all-var-names)))
            (mutated (first mc))
            (captured-inner (second mc))
            ;; A captured free variable has a cell only when the enclosing scope made one: it came
@@ -958,7 +1018,8 @@
                             (and fv
                                  (not (find n all-params :key #'var-name :test #'string=))
                                  (not (member fv (compile-env-boxed-fvs outer-env) :test #'eq)))))
-                        (%strings-in-both mutated captured-inner)))
+                        (%strings-minus (%strings-in-both mutated captured-inner)
+                                       (special-param-name-set body all-params))))
            ;; Env slot locals
            (env-instrs '())
            (env-locals '()))
@@ -1051,13 +1112,12 @@
                          needs-boxing)
                  (or (compile-env-boxed-fvs outer-env) '()))
                 +cs-local-functions+
-                (loop for outer-fn in (compile-env-local-functions outer-env)
+                (loop for outer-fn in (%innermost-local-functions (compile-env-local-functions outer-env))
                       for fn-name = (first outer-fn)
                       for fn-key = (second outer-fn)
                       for fn-boxed-p = (third outer-fn)
                       for mangled = (concatenate 'string "__LABELFN_" fn-name)
-                      for captured = (or (find mangled free-vars :key #'var-name :test #'string=)
-                                         (find fn-name free-vars :key #'var-name :test #'string=))
+                      for captured = (find mangled free-vars :key #'var-name :test #'string=)
                       for inline-only = (and (not captured)
                                              (find mangled *closure-inline-only*
                                                    :key #'var-name :test #'string=))
@@ -1250,6 +1310,20 @@
                (%lambda-call-as-let lam (cdr args)))
       (return-from compile-funcall (compile-expr (%lambda-call-as-let lam (cdr args))))))
   (let ((fn-expr (car args)))
+    ;; (funcall #'f args...) and (funcall #'(setf f) v args...): a compiler
+    ;; macro of F applies to the call (CLHS 3.2.2.1.3). The SETF of an
+    ;; accessor with no setf expander expands to the second form.
+    (when (and (consp fn-expr)
+               (eq (car fn-expr) 'function)
+               (consp (cdr fn-expr)) (null (cddr fn-expr))
+               (or (and (symbolp (cadr fn-expr)) (cadr fn-expr))
+                   (%setf-function-name-p (cadr fn-expr))))
+      (let* ((form (cons 'funcall args))
+             (cm (maybe-expand-compiler-macro (cadr fn-expr) form)))
+        (when cm
+          (return-from compile-funcall
+            (let ((*at-toplevel* nil))
+              (compile-expr cm))))))
     ;; (funcall #'(setf f) v args...) for a (SETF F) function proclaimed
     ;; INLINE: the form a SETF of (F args...) expands to when F has no setf
     ;; expander. Substitute the definition like any other inline call. The
@@ -1308,6 +1382,9 @@
             (aref-plan (compile-funcall-aref fn-expr aref-plan (%call-site-mv-mode args)))
             ((%funcall-long-arg-p args)
              (compile-funcall-long-arg fn-expr (cadr args) (%call-site-mv-mode args)))
+            ((%funcall-typed-entry-sig args)
+             (compile-funcall-typed-entry fn-expr call-args (%funcall-typed-entry-sig args)
+                                        (%call-site-mv-mode args)))
             ((<= n-call-args 8)
               (let* ((fn-tmp (gen-local "FNTMP"))
                      (da (compile-direct-call-args call-args))
@@ -1328,6 +1405,68 @@
                 (:call "Runtime.CoerceToFunction")
                 ,@(compile-args-array call-args)
                 (:callvirt "LispFunction.Invoke"))))))))
+
+(defun %funcall-typed-entry-sig (args)
+  "For ARGS = (FN ARG...) of a FUNCALL whose value is a single value used here, up to six arguments,
+   at least one known to be a fixnum or a double: the typed-entry signature of the call, \"OOL>O\"
+   (L a fixnum, D a double, O any other argument, an object result). The function FN names is
+   called through its typed entry when it has one of that signature, and through its ordinary entry
+   otherwise (CALLTYPEDN falls back to InvokeN with the arguments boxed)."
+  (let ((call-args (cdr args)))
+    (and call-args (<= (length call-args) 6)
+         (not (eq *in-tail-position* t))
+         (not *in-mv-context*)
+         (let ((mode (%call-site-mv-mode args)))
+           (or (null mode) (equal mode `((:ldc-i4 ,+mv-mode-primary+)))))
+         (not (local-function-entry 'funcall))
+         (not (member 'funcall *notinline-functions* :test #'equal))
+         (let ((kinds (mapcar (lambda (a) (cond ((fixnum-typed-p a) #\L)
+                                                ((double-float-typed-p a) #\D)
+                                                (t #\O)))
+                              call-args)))
+           (and (some (lambda (k) (char/= k #\O)) kinds)
+                (concatenate 'string (coerce kinds 'string) ">O"))))))
+
+(defun compile-funcall-typed-entry (fn-expr call-args sig mode-instrs)
+  "(FUNCALL FN-EXPR CALL-ARG...) through the typed entry of signature SIG when the function has
+   one (see %FUNCALL-TYPED-ENTRY-SIG): the function is evaluated and coerced first, then the
+   arguments left to right, each into a temporary of its kind. A function with no typed entry of
+   that signature (a closure, an ordinary function, one of another signature) is called as a FUNCALL
+   was before the typed call existed: the arguments boxed, the ordinary entry, after one test."
+  (let ((fn-tmp (gen-local "FTF"))
+        (slow-label (gen-label "FTSLOW"))
+        (done-label (gen-label "FTDONE"))
+        (temps (loop for nil in call-args collect (gen-local "FTA"))))
+    `((:declare-local ,fn-tmp "LispFunction")
+      ,@(let ((*in-mv-context* nil) (*in-tail-position* nil))
+          (compile-expr fn-expr))
+      (:call "Runtime.CoerceToFunction")
+      (:stloc ,fn-tmp)
+      ,@(loop for a in call-args
+              for tmp in temps
+              for k across sig
+              for spec = (case k (#\L (list :long nil nil)) (#\D (list :double)) (t (list :object)))
+              append `((:declare-local ,tmp ,(%typed-slot-type spec))
+                       ,@(compile-typed-value a spec nil)
+                       (:stloc ,tmp)))
+      (:ldloc ,fn-tmp)
+      (:typed-entry-p ,sig)
+      (:brfalse ,slow-label)
+      (:call "MultipleValues.Reset")
+      (:ldloc ,fn-tmp)
+      ,@(loop for tmp in temps collect `(:ldloc ,tmp))
+      (:call-typed-entry ,sig)
+      (:br ,done-label)
+      (:label ,slow-label)
+      (:ldloc ,fn-tmp)
+      ,@(loop for tmp in temps
+              for k across sig
+              append (case k
+                       (#\L `((:ldloc ,tmp) (:call "Fixnum.Make")))
+                       (#\D `((:ldloc ,tmp) (:newobj "DoubleFloat")))
+                       (t `((:ldloc ,tmp)))))
+      ,@(%invoke-instrs (length temps) mode-instrs)
+      (:label ,done-label))))
 
 (defun %funcall-aref-plan (args)
   "For ARGS = (FN (AREF A S...)) of a FUNCALL whose value is a single value
@@ -1525,3 +1664,56 @@
                (:castclass "Symbol")
                (:call "CilAssembler.GetFunctionBySymbol"))))))
     (t (error "FUNCTION: unsupported argument ~s" thing))))
+
+;;; Closures that only forward their &rest arguments.
+;;;
+;;; (lambda (&rest r) (apply f r)), (apply f x r), (funcall f (apply g r)) and
+;;; (multiple-value-call f (values-list l) (values-list r)) (and the same with R first) over captured variables that
+;;; nothing assigns are what alexandria's COMPOSE, CURRY and RCURRY return. The closure is marked with the kind and the
+;;; environment slots it reads (Runtime.InstallRestForwarder); a call with up to four arguments is then passed on
+;;; without the argument array of the &rest entry (RestForward).
+
+(defun %rest-forwarder-code (params body free-vars)
+  "The int that Runtime.InstallRestForwarder packs for the closure of (LAMBDA PARAMS . BODY) over FREE-VARS (kind in the top
+   byte, then up to three environment slots), or NIL when the lambda is not a pure forwarder of its &REST list."
+  (when (and (not *cross-compiling*)
+             (consp params) (eq (car params) '&rest) (consp (cdr params)) (null (cddr params))
+             (symbolp (cadr params)) (cadr params)
+             (<= (length free-vars) 255))
+    (let* ((rest-var (cadr params))
+           (forms (loop for f in body unless (and (consp f) (eq (car f) 'declare)) collect f))
+           (form (and forms (null (cdr forms)) (car forms))))
+      (labels ((rest-p (x) (and (symbolp x) x (string= (var-name x) (var-name rest-var))))
+               (slot (x)
+                 ;; the environment slot of a captured variable that is only read, else NIL
+                 (and (symbolp x) x
+                      (let ((pos (position (var-name x) free-vars :key #'var-name :test #'string=)))
+                        (and pos
+                             (let ((entry (local-entry (nth pos free-vars))))
+                               (and entry (not (boxed-var-p (car entry))) pos))))))
+               (op-p (x name) (and (consp x) (eq (car x) name) (not (local-function-entry name))
+                                   (not (macrolet-shadowed-p name))))
+               (pack (kind &optional (i1 0) (i2 0) (i3 0)) (logior (ash kind 24) (ash i1 16) (ash i2 8) i3)))
+        (cond
+          ((null form) nil)
+          ;; (apply f [x] r)
+          ((and (op-p form 'apply) (<= 3 (length form) 4) (rest-p (car (last form)))
+                (notany #'rest-p (butlast (cdr form))))
+           (let ((slots (mapcar #'slot (butlast (cdr form)))))
+             (and (every #'identity slots)
+                  (pack (length slots) (first slots) (or (second slots) 0) (or (third slots) 0)))))
+          ;; (funcall f (apply g r))
+          ((and (op-p form 'funcall) (= (length form) 3) (op-p (third form) 'apply) (= (length (third form)) 3)
+                (rest-p (third (third form))))
+           (let ((f (slot (second form))) (g (slot (second (third form)))))
+             (and f g (pack 4 f g))))
+          ;; (multiple-value-call f (values-list l) (values-list r)) and the swapped order
+          ((and (op-p form 'multiple-value-call) (= (length form) 4)
+                (op-p (third form) 'values-list) (= (length (third form)) 2)
+                (op-p (fourth form) 'values-list) (= (length (fourth form)) 2))
+           (let ((f (slot (second form))))
+             (cond ((and f (slot (second (third form))) (rest-p (second (fourth form))))
+                    (pack 5 f (slot (second (third form)))))
+                   ((and f (rest-p (second (third form))) (slot (second (fourth form))))
+                    (pack 6 f (slot (second (fourth form))))))))
+          (t nil))))))

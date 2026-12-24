@@ -148,6 +148,32 @@
       ((atom p) nil)
     (when (eq (car p) key) (return p))))
 
+(defun %db-key-ok (tail allowed aok)
+  "True when the keyword argument list TAIL is well formed and holds no key outside ALLOWED (unless other
+   keys are allowed): what Runtime.DbKeyOk answers in compiled code."
+  (let ((aok (or aok (%db-allow-other-keys tail))))
+    (and (do ((a tail (cddr a)))
+             ((null a) t)
+           (unless (and (consp a) (consp (cdr a)) (or aok (symbolp (car a))))
+             (return nil)))
+         (or aok
+             (do ((p tail (cddr p)))
+                 ((atom p) t)
+               (unless (or (eq (car p) :allow-other-keys) (member (car p) allowed))
+                 (return nil)))))))
+
+(defun %db-key-slow (tail allowed aok)
+  "The checks of a destructuring &KEY that signal: the shape of the keyword argument list, then a key
+   outside ALLOWED."
+  (%check-key-list tail (or aok (%db-allow-other-keys tail)))
+  (%check-key-arguments tail allowed aok)
+  nil)
+
+(defun %db-key-check (tail allowed aok)
+  "Signal the PROGRAM-ERROR for a malformed keyword argument list or an unknown key, unless other keys
+   are allowed. Compiled code asks Runtime.DbKeyOk first and calls %DB-KEY-SLOW only when that says no."
+  (%db-key-slow tail allowed aok))
+
 (defun %check-key-list (tail &optional allow-non-symbol)
   "Signal PROGRAM-ERROR unless TAIL is a well-formed keyword argument list.
    The part of an argument list that a destructuring lambda list's &KEY consumes
@@ -329,21 +355,6 @@
           (if (consp l)
               (when (cdr rest) (setq tail (last l)))
               (setq atom-seen l)))))))
-;;; The CDR chain is walked by the loop; only the CAR recurses.
-(defun %copy-tree-rest (rest)
-  (let* ((head (cons (copy-tree (car rest)) nil))
-         (tail head))
-    (setq rest (cdr rest))
-    (loop
-      (if (consp rest)
-          (let ((cell (cons (copy-tree (car rest)) nil)))
-            (rplacd tail cell)
-            (setq tail cell)
-            (setq rest (cdr rest)))
-          (progn
-            (rplacd tail (copy-tree rest))
-            (return head))))))
-
 ;;; The old recursive walks are faster on a small tree; a tree of more than
 ;;; 4000 conses goes to the loop forms, which do not nest one frame per element.
 (defun %tree-small-p (tree)
@@ -358,14 +369,6 @@
           (when (< n 0) (return n))
           (setq tree (cdr tree)))
         (return n))))
-
-(defun copy-tree (tree)
-  (if (consp tree)
-      (cons (copy-tree (car tree))
-            (if (consp (cdr tree))
-                (%copy-tree-rest (cdr tree))
-                (copy-tree (cdr tree))))
-      tree))
 
 (defun string (x) (string x))
 (defun gethash (key ht &optional default) (gethash key ht default))
@@ -533,19 +536,23 @@
       (let ((head nil) (tail nil))
         (dolist (x list head)
           (let ((piece (funcall function x)))
-            (cond ((null piece))
-                  ((null head)
-                   (setq head piece)
-                   (setq tail (and (consp piece) (last piece))))
-                  ((null tail)
-                   (error 'type-error :datum head :expected-type 'list))
-                  (t
-                   ;; The new tail is found before PIECE is linked in: a piece
-                   ;; that is the list already collected would otherwise make
-                   ;; the result circular under LAST.
-                   (let ((new-tail (and (consp piece) (last piece))))
-                     (setf (cdr tail) piece)
-                     (setq tail new-tail)))))))
+            (if piece
+                (if head
+                    (if tail
+                        (let ((new-tail (if (consp piece)
+                                            (if (cdr piece) (last piece) piece)
+                                            nil)))
+                          ;; The new tail is found before PIECE is linked in: a piece
+                          ;; that is the list already collected would otherwise make
+                          ;; the result circular under LAST.
+                          (setf (cdr tail) piece)
+                          (setq tail new-tail))
+                        (error 'type-error :datum head :expected-type 'list))
+                    (progn
+                      (setq head piece)
+                      (setq tail (if (consp piece)
+                                     (if (cdr piece) (last piece) piece)
+                                     nil))))))))
       (let ((tails (cons list more-lists))
             (result nil))
         (do ((args (%map-multi tails) (%map-multi tails)))
@@ -643,13 +650,6 @@
     (when (eq tail object) (return (nreverse result)))
     (push (car tail) result)))
 
-(defun copy-alist (alist)
-  (let ((result nil))
-    (dolist (pair alist (nreverse result))
-      (if (consp pair)
-          (push (cons (car pair) (cdr pair)) result)
-          (push pair result)))))
-
 (defun revappend (list tail)
   (do ((rest list (cdr rest))
        (result tail))
@@ -683,6 +683,14 @@
   ;; Returns: indicator, value, tail (or NIL NIL NIL if not found)
   (do ((tail plist (cddr tail)))
       ((null tail) (values nil nil nil))
+    ;; An element with no value after it is a malformed plist (CLHS 14.1.2.2): a type-error when
+    ;; the walk gets to it.
+    ;; The datum is the part that is not a cons (a dotted tail, or the NIL where a value should
+    ;; be), not the whole plist, which is a list.
+    (unless (consp tail)
+      (error 'type-error :datum tail :expected-type 'list))
+    (unless (consp (cdr tail))
+      (error 'type-error :datum (cdr tail) :expected-type 'cons))
     (let ((indicator (car tail)))
       (when (%member-proper indicator indicator-list)
         (return (values indicator (cadr tail) tail))))))
@@ -774,12 +782,12 @@
                       ((or (eq test #'equal) (eq test 'equal)) 'equal)
                       ((or (eq test #'equalp) (eq test 'equalp)) 'equalp))))
       (when kind
-        (let ((table (make-hash-table :test kind)))
+        (let ((table (%set-index-new kind (length list2))))
           (dolist (y list2 table)
-            (setf (gethash (funcall key y) table) t)))))))
+            (%set-index-add table (funcall key y))))))))
 
 (defun %set-has (index item)
-  (values (gethash item index)))
+  (%set-index-has index item))
 
 (defun %check-set-list (list2)
   "The second list of a set operation is a list even when the first is empty and the
@@ -1256,6 +1264,32 @@
       (when (and required-length (/= (length result) required-length))
         (error 'type-error :datum result :expected-type result-type)))))
 
+(defun %check-string-result-length (result-type result)
+  "Check RESULT's length against a fixed-length string or character-vector result type."
+  (let* ((base (if (consp result-type) (car result-type) result-type))
+         (name (and (symbolp base) (symbol-name base)))
+         (len (cond
+                ((null name) nil)
+                ((member name '("STRING" "SIMPLE-STRING" "BASE-STRING" "SIMPLE-BASE-STRING")
+                         :test #'string=)
+                 (and (consp result-type) (consp (cdr result-type))
+                      (integerp (cadr result-type))
+                      (cadr result-type)))
+                ((string= name "VECTOR")
+                 (let ((et (and (consp result-type) (consp (cdr result-type))
+                                (cadr result-type)))
+                       (l (and (consp result-type) (consp (cdr result-type))
+                               (consp (cddr result-type)) (caddr result-type))))
+                   (when (and (symbolp et)
+                              (member (symbol-name et)
+                                      '("CHARACTER" "BASE-CHAR" "STANDARD-CHAR")
+                                      :test #'string=)
+                              (integerp l))
+                     l)))
+                (t nil))))
+    (when (and len (/= (length result) len))
+      (error 'type-error :datum result :expected-type result-type))))
+
 (defun %map-cursor-ended (cur)
   (cond ((consp cur) nil)
         ((null cur) t)
@@ -1312,7 +1346,9 @@
     (cond
       ((eq cat :nil) nil)
       ((eq cat :null) (if result (error 'type-error :datum result :expected-type 'null) nil))
-      ((eq cat :string) (coerce result (if (%base-string-type-p result-type) 'base-string 'string)))
+      ((eq cat :string)
+       (%check-string-result-length result-type result)
+       (coerce result (if (%base-string-type-p result-type) 'base-string 'string)))
       ((eq cat :bit-vector)
        (when (and (consp result-type) (consp (cdr result-type)) (integerp (cadr result-type))
                   (/= (length result) (cadr result-type)))
@@ -1327,7 +1363,8 @@
        ;; rank 1, any length.
        (%check-vector-result-length result-type result)
        (%coerce-to-rt-vector result result-type))
-      ((eq cat :list) result)
+      ((eq cat :list)
+       result)
       (t
        ;; Unknown/compound type (e.g. (or (vector t 5) (vector t 10)))
        ;; Use subtypep fallback like merge does.
@@ -1460,30 +1497,35 @@
           (push (elt seq i) result)))))
 
 (defun merge (result-type seq1 seq2 predicate &key (key #'identity))
-  (let* ((key (or key #'identity))
-         (l1 (%seq-to-list seq1))
-         (l2 (%seq-to-list seq2))
-         (result nil))
-    (loop
-      (cond
-        ((null l1)
-         (setq result (nreconc result l2))
-         (return))
-        ((null l2)
-         (setq result (nreconc result l1))
-         (return))
-        ((funcall predicate (funcall key (car l2)) (funcall key (car l1)))
-         (push (car l2) result)
-         (setq l2 (cdr l2)))
-        (t
-         (push (car l1) result)
-         (setq l1 (cdr l1)))))
-    (let ((cat (%map-rt-category result-type)))
+  (if (and (eq result-type 'list) (listp seq1) (listp seq2))
+      (%merge-list-fast seq1 seq2 predicate (or key #'identity))
+      (let* ((key (or key #'identity))
+             (l1 (%seq-to-list seq1))
+             (l2 (%seq-to-list seq2))
+             (result nil))
+        (loop
+          (cond
+            ((null l1)
+             (setq result (nreconc result l2))
+             (return))
+            ((null l2)
+             (setq result (nreconc result l1))
+             (return))
+            ((funcall predicate (funcall key (car l2)) (funcall key (car l1)))
+             (push (car l2) result)
+             (setq l2 (cdr l2)))
+            (t
+             (push (car l1) result)
+             (setq l1 (cdr l1)))))
+        (let ((cat (%map-rt-category result-type)))
       (cond
         ((eq cat :nil) nil)
         ((eq cat :null) (if result (error 'type-error :datum result :expected-type 'null) nil))
-        ((eq cat :list) result)
-        ((eq cat :string) (coerce result (if (%base-string-type-p result-type) 'base-string 'string)))
+        ((eq cat :list)
+         result)
+        ((eq cat :string)
+         (%check-string-result-length result-type result)
+         (coerce result (if (%base-string-type-p result-type) 'base-string 'string)))
         ((eq cat :bit-vector)
          ;; Check compound size constraint: (bit-vector n)
          (when (and (consp result-type) (consp (cdr result-type)) (integerp (cadr result-type))
@@ -1506,7 +1548,7 @@
                                       :expected-type 'sequence)))))
                  (unless (typep res result-type)
                    (error 'type-error :datum res :expected-type result-type))
-                 res)))))))))
+                 res))))))))))
 
 ;;; ============================================================
 ;;; MISMATCH
@@ -1640,9 +1682,18 @@ Also expands element types within compound type specifiers like (VECTOR etype si
        ;; Unknown type: check if it's some known class; otherwise TYPE-ERROR
        (cond
          ((subtypep type 'list)
-          (make-list length :initial-element initial-element))
+          (let ((result (make-list length :initial-element initial-element)))
+            (unless (typep result type)
+              (error 'type-error :datum result :expected-type type))
+            result))
          ((subtypep type 'string)
-          (make-string length :initial-element (or initial-element #\Space)))
+          (let ((result (make-string length :initial-element (or initial-element #\Space)
+                                              :element-type (if (subtypep type 'base-string)
+                                                                'base-char
+                                                                'character))))
+            (unless (typep result type)
+              (error 'type-error :datum result :expected-type type))
+            result))
          ((subtypep type 'vector)
           ;; OR compound vector types are ambiguous for construction
           (when (and (consp type)
@@ -1715,6 +1766,14 @@ Also expands element types within compound type specifiers like (VECTOR etype si
         (pos  (byte-position bytespec)))
     (logand (ash integer (- pos))
             (1- (ash 1 size)))))
+
+(defun %ldb-field (integer size pos)
+  "What the compiler's (%LDB-FIELD X SIZE POS) computes, for the interpreter: the field of INTEGER."
+  (logand (ash integer (- pos)) (1- (ash 1 size))))
+
+(defun %ldb-sized (size pos integer)
+  "What the compiler's (%LDB-SIZED SIZE POS X) computes, for the interpreter: (LDB (BYTE SIZE POS) INTEGER)."
+  (logand (ash integer (- pos)) (1- (ash 1 size))))
 
 (defun ldb-test (bytespec integer)
   "Return T if LDB of BYTESPEC in INTEGER is nonzero."
@@ -1820,6 +1879,46 @@ Also expands element types within compound type specifiers like (VECTOR etype si
                  do (setq form (list (if (char= (char name i) #\A) 'car 'cdr) form)))
            (values (if (char= (char name 1) #\A) :car :cdr) form)))))))
 
+(defun %cas-struct-field (place)
+  "When PLACE is a call of a DEFSTRUCT slot accessor the compiler knows, return the form of the
+   structure, the slot index and the structure name the accessor checks. Else NIL. The compiler's
+   tables are looked up by name: this file is compiled as user code, outside the compiler's package."
+  (let* ((pkg (find-package "DOTCL.CIL-COMPILER"))
+         (ref-fn (and pkg (find-symbol "STRUCT-SLOT-REF" pkg)))
+         (owner-fn (and pkg (find-symbol "STRUCT-SLOT-REF-OWNER" pkg))))
+    (when (and ref-fn (fboundp ref-fn) owner-fn (fboundp owner-fn)
+               (consp place) (symbolp (car place)) (not (eq (car place) '%struct-ref)))
+      (let* ((ref (funcall ref-fn place))
+             (owner-form (and ref (funcall owner-fn place)))
+             (owner (and owner-form (symbolp owner-form) owner-form)))
+        (when (and ref owner (integerp (cdr ref)))
+          (values (car ref) (cdr ref) owner))))))
+
+(defun %cas-lock-free-form (place old new)
+  "A lock-free form for COMPARE-AND-SWAP of PLACE when it is a structure slot accessor or an SVREF, else NIL."
+  (cond
+    ((and (consp place) (eq (car place) 'svref) (consp (cdr place)) (consp (cddr place)) (null (cdddr place)))
+     (let ((v (gensym "V")) (i (gensym "I")) (o (gensym "OLD")) (n (gensym "NEW")))
+       `(let* ((,v ,(cadr place)) (,i ,(caddr place)) (,o ,old) (,n ,new)) (%cas-svref ,v ,i ,o ,n))))
+    (t (multiple-value-bind (obj idx owner) (%cas-struct-field place)
+         (when obj
+           (let ((s (gensym "S")) (o (gensym "OLD")) (n (gensym "NEW")))
+             `(let* ((,s ,obj) (,o ,old) (,n ,new))
+                (unless (%struct-typep ,s ',owner) (error 'type-error :datum ,s :expected-type ',owner))
+                (%cas-struct-slot ,s ,idx ,o ,n))))))))
+
+(defun %atomic-delta-lock-free-form (place delta op)
+  (cond
+    ((and (consp place) (eq (car place) 'svref) (consp (cdr place)) (consp (cddr place)) (null (cdddr place)))
+     (let ((v (gensym "V")) (i (gensym "I")) (d (gensym "D")))
+       `(let* ((,v ,(cadr place)) (,i ,(caddr place)) (,d ,delta)) (%atomic-delta-svref ,v ,i ,d ,(eq op '-)))))
+    (t (multiple-value-bind (obj idx owner) (%cas-struct-field place)
+         (when obj
+           (let ((s (gensym "S")) (d (gensym "D")))
+             `(let* ((,s ,obj) (,d ,delta))
+                (unless (%struct-typep ,s ',owner) (error 'type-error :datum ,s :expected-type ',owner))
+                (%atomic-delta-struct-slot ,s ,idx ,d ,(eq op '-)))))))))
+
 (defun %cas-expand (place old new)
   ;; Returns the PRIOR value of PLACE (sb-ext / CCL / Interlocked.CompareExchange
   ;; convention), not a T/NIL success flag: success is (eql old ret), and a failed CAS
@@ -1845,6 +1944,8 @@ Also expands element types within compound type specifiers like (VECTOR etype si
     (case field
       (:car (return-from %cas-expand `(%cas-car ,cell ,old ,new)))
       (:cdr (return-from %cas-expand `(%cas-cdr ,cell ,old ,new)))))
+  (let ((lock-free (%cas-lock-free-form place old new)))
+    (when lock-free (return-from %cas-expand lock-free)))
   (multiple-value-bind (temps vals stores setter getter) (get-setf-expansion place)
     (let ((s (car stores)) (o (gensym "OLD")) (n (gensym "NEW")) (cur (gensym "CUR")))
       `(let* (,@(mapcar #'list temps vals) (,o ,old) (,n ,new))
@@ -1868,6 +1969,8 @@ Also expands element types within compound type specifiers like (VECTOR etype si
               `(%atomic-delta-car ,cell ,delta ,(eq op '-))))
       (:cdr (return-from %atomic-delta-expand
               `(%atomic-delta-cdr ,cell ,delta ,(eq op '-))))))
+  (let ((lock-free (%atomic-delta-lock-free-form place delta op)))
+    (when lock-free (return-from %atomic-delta-expand lock-free)))
   (multiple-value-bind (temps vals stores setter getter) (get-setf-expansion place)
     (let ((s (car stores)) (d (gensym "D")) (r (gensym "NEW")))
       `(let* (,@(mapcar #'list temps vals) (,d ,delta))
@@ -1976,6 +2079,17 @@ Also expands element types within compound type specifiers like (VECTOR etype si
                  (t (+ fl (/ (simplest (/ (- hi fl)) (/ (- lo fl))))))))))
     (simplest lo hi)))
 
+(defun %simplest-between-int (ln ld hn hd)
+  "The smallest-denominator rational N/D with LN/LD <= N/D <= HN/HD, given 0 < LN/LD <= HN/HD, as the values N and D.
+   The same descent as %SIMPLEST-RATIONAL-BETWEEN, on integer numerators and denominators: no ratio is built or
+   reduced on the way, and the result is in lowest terms by construction."
+  (multiple-value-bind (fl rem) (floor ln ld)
+    (cond
+      ((zerop rem) (values fl 1))
+      ((< fl (floor hn hd)) (values (1+ fl) 1))
+      (t (multiple-value-bind (n d) (%simplest-between-int hd (- hn (* fl hd)) ld (- ln (* fl ld)))
+           (values (+ (* fl n) d) n))))))
+
 (defun rationalize (x)
   "Return the SIMPLEST rational that rounds to X (CLHS): the smallest-denominator
    rational within X's rounding interval; not RATIONAL's exact fraction. E.g.
@@ -1991,24 +2105,17 @@ Also expands element types within compound type specifiers like (VECTOR etype si
            (if (minusp s) (- (ash m e)) (ash m e))
            ;; X's magnitude is M*2^E; the rounding interval is a half-ulp (2^(E-1))
            ;; on each side. Find the simplest rational in it, then re-apply the sign.
-           (let* ((ulp (if (minusp e) (/ 1 (ash 1 (- e))) (ash 1 e)))
-                  (val (* m ulp))
-                  (half (/ ulp 2))
-                  ;; The float just below X has half the ulp when X sits on a
-                  ;; power-of-2 mantissa boundary (M minimal), so the lower rounding
-                  ;; boundary is half as far.
-                  ;; Below the smallest normal number the spacing no longer shrinks, so a
-                  ;; subnormal (or the smallest normal) has a neighbour as far below as above.
-                  (min-e (nth-value 1 (integer-decode-float
-                                       (if (typep x 'double-float)
-                                           least-positive-double-float
-                                           least-positive-single-float))))
-                  (lower (if (and (= m (ash 1 (1- (float-digits x)))) (> e min-e))
-                             (/ half 2)
-                             half))
-                  (lo (- val lower))
-                  (hi (+ val half))
-                  (cand (%simplest-rational-between lo hi))
+           ;; Everything below is exact integer arithmetic over the common denominator 2^(2-E): the
+           ;; value is M/2^-E, the upper rounding boundary is half an ulp above it, the lower one half an ulp
+           ;; below it (a quarter ulp when X sits on a power-of-2 mantissa boundary, since the float just
+           ;; below has half the spacing; below the smallest normal number the spacing no longer shrinks, so a
+           ;; subnormal (or the smallest normal) has a neighbour as far below as above).
+           (let* ((min-e (if (typep x 'double-float) -1074 -149))
+                  (den (ash 1 (- 2 e)))
+                  (lo-n (- (* 4 m) (if (and (= m (ash 1 (1- (float-digits x)))) (> e min-e)) 1 2)))
+                  (hi-n (+ (* 4 m) 2))
+                  (cand (multiple-value-bind (n d) (%simplest-between-int lo-n den hi-n den)
+                          (/ n d)))
                   (r (if (minusp s) (- cand) cand)))
              ;; The result must round back to X (CLHS). The interval is closed here, but
              ;; a boundary that rounds to even lands on the neighbour instead: look again
@@ -2016,7 +2123,9 @@ Also expands element types within compound type specifiers like (VECTOR etype si
              ;; always rounds to X) is the answer.
              (if (= (float r x) x)
                  r
-                 (let* ((d (/ (- hi lo) (ash 1 100)))
+                 (let* ((lo (/ lo-n den))
+                        (hi (/ hi-n den))
+                        (d (/ (- hi lo) (ash 1 100)))
                         (cand2 (%simplest-rational-between (+ lo d) (- hi d)))
                         (r2 (if (minusp s) (- cand2) cand2)))
                    (if (= (float r2 x) x) r2 (rational x)))))))))
@@ -2521,6 +2630,15 @@ short when it is long or deep."
         (format stream "~&~ALambda-list: ~A~%" indent
                 (%describe-value-string lambda-list))))))
 
+(defun %describe-source-file (stream fn-or-name indent)
+  "The file a function was defined in, when dotcl recorded one."
+  (let ((location (ignore-errors
+                   (if (functionp fn-or-name)
+                       (%describe-call "DEFINITION-SOURCE" "DOTCL" fn-or-name)
+                       (%describe-call "FUNCTION-SOURCE-LOCATION" "DOTCL" fn-or-name)))))
+    (when (and (consp location) (getf location :file))
+      (format stream "~&~ASource file: ~A~%" indent (getf location :file)))))
+
 (defun %describe-specializer (specializer)
   (cond ((typep specializer 'class) (class-name specializer))
         ((%describe-call "EQL-SPECIALIZER-OBJECT" "DOTCL-MOP" specializer)
@@ -2543,6 +2661,7 @@ short when it is long or deep."
 (defun %describe-function-body (stream fn indent)
   "Lambda list, documentation and, for a generic function, its methods."
   (%describe-section (%describe-lambda-list stream fn indent))
+  (%describe-section (%describe-source-file stream fn indent))
   (%describe-section (%describe-doc stream (documentation fn t) indent))
   (when (typep fn 'generic-function)
     (%describe-section (%describe-methods stream fn indent))))
@@ -2607,6 +2726,7 @@ short when it is long or deep."
                       ((typep fn 'generic-function) "a generic function")
                       (t "a compiled function")))
         (%describe-section (%describe-lambda-list stream sym "  "))
+        (%describe-section (%describe-source-file stream sym "  "))
         (%describe-section
           (%describe-doc stream (documentation sym 'function) "  "))
         (when (typep fn 'generic-function)
@@ -2792,6 +2912,8 @@ against existing methods and invalidates the dispatch cache (CLHS 7.6.4)."
         (doc nil)
         (mc-p nil)
         (mc nil)
+        (decl-p nil)
+        (decl nil)
         (method-class nil)
         (gf-class nil))
     ;; Manual keyword parsing
@@ -2806,6 +2928,8 @@ against existing methods and invalidates the dispatch cache (CLHS 7.6.4)."
          (setf doc (cadr rest) doc-p t))
         ((and (eq (car rest) :method-combination) (not mc-p))
          (setf mc (cadr rest) mc-p t))
+        ((and (eq (car rest) :declarations) (not decl-p))
+         (setf decl (cadr rest) decl-p t))
         ((and (eq (car rest) :method-class) (null method-class))
          (setf method-class (cadr rest)))
         ((and (eq (car rest) :generic-function-class) (null gf-class))
@@ -2856,6 +2980,9 @@ against existing methods and invalidates the dispatch cache (CLHS 7.6.4)."
         (%ensure-gf-apply-method-combination gf mc))
       (when method-class
         (%set-gf-method-class gf (if (symbolp method-class) (find-class method-class) method-class)))
+      ;; :DECLARATIONS are the generic function's declarations, as DEFGENERIC's (declare ...) option.
+      (when decl-p
+        (%set-gf-declarations gf decl))
       (when doc-p
         (setf (documentation name 'function) doc))
       gf)))
@@ -3449,6 +3576,12 @@ and symbol-macro scope is used as the starting point."
   "Queued registrations beyond this are indexed at once, so a program that
    compiles in a loop does not grow the queue without bound.")
 
+(defconstant +xref-pending-load-limit+ 65536
+  "The limit for registrations that loading queues (a packed string, not a name).
+   Reading them back costs about as much as loading the code that queued them,
+   and most programs never ask, so loading does not index them at the lower limit;
+   a program that loads files in a loop still stays bounded.")
+
 (defun %xref-note (caller &optional callees uses)
   "Replace CALLER's recorded callee set with CALLEES, and its other uses (a
    plist of :REFERENCES, :SETS, :BINDS and :MACROEXPANDS to lists of names)
@@ -3458,10 +3591,19 @@ and symbol-macro scope is used as the starting point."
   (%acquire-lock *xref-lock* t)
   (unwind-protect
        (progn (push (list caller callees uses) *xref-pending*)
-              (when (> (incf *xref-pending-count*) +xref-pending-limit+)
+              (when (> (incf *xref-pending-count*)
+                     (if (stringp caller) +xref-pending-load-limit+ +xref-pending-limit+))
                 (%xref-flush))
               caller)
     (%release-lock *xref-lock*)))
+
+(defvar *xref-batch-syntax* nil
+  "True while %XREF-FLUSH has standard IO syntax bound once for the whole batch.")
+
+(defmacro %xref-with-standard-io-syntax (&body body)
+  `(if *xref-batch-syntax*
+       (progn ,@body)
+       (with-standard-io-syntax ,@body)))
 
 (defun %xref-unpack (packed)
   "(CALLER CALLEES . USES) from a string the compiler's %XREF-PACK made, or NIL
@@ -3478,7 +3620,7 @@ and symbol-macro scope is used as the starting point."
                (lambda (name)
                  (let ((pkg (find-package name)))
                    (when pkg
-                     (with-standard-io-syntax
+                     (%xref-with-standard-io-syntax
                        (let ((*package* pkg) (*read-eval* nil))
                          (values (read-from-string packed t nil :start pos)))))))))
         (let ((r (if (and unit-call (fboundp unit-call))
@@ -3525,8 +3667,12 @@ and symbol-macro scope is used as the starting point."
   (when *xref-pending*
     (let ((pending (nreverse *xref-pending*)))
       (setf *xref-pending* '() *xref-pending-count* 0)
-      (dolist (p pending)
-        (%xref-index-1 (first p) (second p) (third p))))))
+      ;; One readtable copy and one set of IO variable bindings for the batch,
+      ;; not one per registration.
+      (with-standard-io-syntax
+        (let ((*xref-batch-syntax* t))
+          (dolist (p pending)
+            (%xref-index-1 (first p) (second p) (third p))))))))
 
 (defun %xref-scope (name value)
   "What (%XREF-SCOPE 'NAME FORM) evaluates to when it is not compiled: VALUE."
@@ -3653,6 +3799,19 @@ and symbol-macro scope is used as the starting point."
 ;;; PACKAGE-ERROR-PACKAGE still answers, while the inherited report finds the
 ;;; format control. SBCL has the same class for the same reason
 ;;; (SB-INT:SIMPLE-PACKAGE-ERROR).
+(defun %check-condition-parents (name parents)
+  "DEFINE-CONDITION's load-time check: every parent names a defined class that is a condition type."
+  (dolist (parent parents)
+    (let ((class (find-class parent nil)))
+      (unless class
+        (error 'program-error
+               :format-control "DEFINE-CONDITION ~S: parent ~S is not defined"
+               :format-arguments (list name parent)))
+      (unless (subtypep parent 'condition)
+        (error 'type-error
+               :datum parent
+               :expected-type 'condition)))))
+
 (define-condition simple-package-error (simple-condition package-error) ())
 
 ;;; What NO-APPLICABLE-METHOD's default method signals. CLHS only requires an
@@ -3839,6 +3998,102 @@ needs a newer DotCL.Runtime than this one, which cannot load it at all.")
       (setf (documentation load-as-is 'function)
             "Invoke the LOAD-AS-IS restart: load a fasl another dotcl compiled as it is.")
       (export (list name pathname-reader built-by-reader load-as-is) pkg))))
+
+;;; WITH-TIMEOUT: run a body for at most SECONDS, signalling TIMEOUT-ERROR in the
+;;; calling thread when it takes longer. A guard thread waits on a semaphore for the
+;;; time and then INTERRUPT-THREADs the caller, so the error is signalled where the
+;;; caller is at its next wait or safepoint (a sleep, a lock, a loop) and the forms
+;;; the body unwinds through run their cleanups. The body leaving first releases the
+;;; semaphore, which ends the guard; an interrupt that was already queued by then
+;;; finds the state changed and does nothing, so a timeout never fires after its
+;;; body is over. The DOTCL functions are looked up when called: this file is read
+;;; by a host that has no DOTCL package.
+(defun %dotcl-function (name) (symbol-function (find-symbol name "DOTCL")))
+
+(defun %call-with-timeout (seconds function)
+  (unless (or (null seconds) (and (realp seconds) (>= seconds 0)))
+    (error 'type-error :datum seconds :expected-type '(or null (real 0))))
+  (if (null seconds)
+      (funcall function)
+      (let* ((condition-name (find-symbol "TIMEOUT-ERROR" "DOTCL"))
+             (main (funcall (%dotcl-function "CURRENT-THREAD")))
+             (lock (funcall (%dotcl-function "MAKE-LOCK")))
+             (acquire (%dotcl-function "ACQUIRE-LOCK"))
+             (release (%dotcl-function "RELEASE-LOCK"))
+             (interrupt (%dotcl-function "INTERRUPT-THREAD"))
+             (semaphore (funcall (%dotcl-function "MAKE-SEMAPHORE")))
+             (state :armed))               ; :armed, then :firing and :fired, or :done
+        (funcall (%dotcl-function "MAKE-THREAD")
+                 (lambda ()
+                   (unless (funcall (%dotcl-function "WAIT-ON-SEMAPHORE") semaphore :timeout seconds)
+                     (let ((fire nil))
+                       (funcall acquire lock)
+                       (when (eq state :armed) (setq state :firing fire t))
+                       (funcall release lock)
+                       (when fire
+                         (funcall interrupt main
+                                  (lambda ()
+                                    (let ((signal nil))
+                                      (funcall acquire lock)
+                                      (when (eq state :firing) (setq state :fired signal t))
+                                      (funcall release lock)
+                                      (when signal (error condition-name :seconds seconds)))))))))
+                 :name "with-timeout")
+        (unwind-protect (funcall function)
+          (funcall acquire lock)
+          (setq state :done)
+          (funcall release lock)
+          (funcall (%dotcl-function "SIGNAL-SEMAPHORE") semaphore)))))
+
+(let ((pkg (find-package "DOTCL")))
+  (when pkg
+    (let ((name (intern "TIMEOUT-ERROR" pkg))
+          (seconds-reader (intern "TIMEOUT-ERROR-SECONDS" pkg))
+          (call (intern "CALL-WITH-TIMEOUT" pkg))
+          (macro (intern "WITH-TIMEOUT" pkg)))
+      (%register-class
+       (%make-class name
+                    (list (%find-or-forward-class 'error))
+                    (list (%slot-def-attrs (%make-slot-def '%timeout-seconds (list :seconds) nil)
+                                           nil nil nil nil))))
+      (setf (symbol-function seconds-reader)
+            (lambda (condition) (slot-value condition '%timeout-seconds)))
+      (setf (symbol-function call) #'%call-with-timeout)
+      (%register-macro-function-rt macro
+        (lambda (form env) (declare (ignore env))
+          (destructuring-bind ((seconds) &body body) (cdr form)
+            (list call seconds (list* 'lambda nil body)))))
+      (setf (documentation name 'type)
+            "Signalled (by ERROR) in the thread that called WITH-TIMEOUT when its body ran longer than
+the time allowed. TIMEOUT-ERROR-SECONDS is that time.")
+      (setf (documentation call 'function)
+            "(CALL-WITH-TIMEOUT SECONDS FUNCTION): call FUNCTION; when it has not returned after SECONDS
+(a non-negative real) signal TIMEOUT-ERROR in this thread. SECONDS NIL means no limit.
+The error comes at the thread's next wait or safepoint, and the forms FUNCTION unwinds
+through run their cleanups. See WITH-TIMEOUT.")
+      (setf (documentation macro 'function)
+            "(WITH-TIMEOUT (SECONDS) BODY...): run BODY for at most SECONDS, then signal TIMEOUT-ERROR in
+this thread. SECONDS NIL means no limit. Calls nest: the error of the one that expires first
+is the one signalled. See CALL-WITH-TIMEOUT.")
+      (export (list name seconds-reader call macro) pkg))))
+
+;;; WITH-FLOAT-TRAPS-MASKED: floating-point arithmetic in dotcl never traps (an overflow is an
+;;; infinity, 0/0.0 a NaN, as in .NET), so there is nothing to mask and the body just runs.
+;;; It exists for the libraries that write the form around arithmetic that traps elsewhere.
+(let ((pkg (find-package "DOTCL")))
+  (when pkg
+    (let ((macro (intern "WITH-FLOAT-TRAPS-MASKED" pkg)))
+      (%register-macro-function-rt macro
+        (lambda (form env) (declare (ignore env))
+          (destructuring-bind ((&rest traps) &body body) (cdr form)
+            (declare (ignore traps))
+            (cons 'locally body))))
+      (setf (documentation macro 'function)
+            "(WITH-FLOAT-TRAPS-MASKED (TRAP...) BODY...): run BODY. The traps named (:OVERFLOW,
+:INVALID, :DIVIDE-BY-ZERO, :INEXACT, ...) are not evaluated and nothing is done with them:
+floating-point arithmetic in dotcl does not trap (an overflow is an infinity, 0.0/0.0 a NaN),
+so there is nothing to mask. DECLARE forms at the start of BODY are allowed.")
+      (export macro pkg))))
 
 ;;; Warned by LOAD for a fasl whose #+ / #- chose by a host feature that has another
 ;;; truth on this host than where it was compiled.
@@ -4058,3 +4313,99 @@ The fasl is loaded anyway. Bind DOTCL:*WARN-HOST-DEPENDENT-FASL* to NIL to silen
 
 (defun (setf logical-pathname-translations) (new-value host)
   (setf (logical-pathname-translations host) new-value))
+
+;;; --- INSPECT -------------------------------------------------------------
+;;; An interactive inspector in the style of SBCL's: it prints what the object is and its
+;;; numbered components, then reads commands from *QUERY-IO*: a number descends into that
+;;; component, U goes back up, E / :E evaluates a form (or the next line), Q / :Q leaves.
+
+(defun %inspect-components (object)
+  "(values description components) for OBJECT: COMPONENTS is a list of (label . value)."
+  (typecase object
+    (null (values "The object is NIL." nil))
+    (cons
+     (if (and (listp (cdr object)) (ignore-errors (list-length object)))
+         (values (format nil "The object is a proper list of length ~D." (length object))
+                 (loop for x in object for i from 0 collect (cons nil x)))
+         (values "The object is a CONS."
+                 (list (cons "CAR" (car object)) (cons "CDR" (cdr object))))))
+    (symbol
+     (values (format nil "The object is a SYMBOL.")
+             (list (cons "Name" (symbol-name object))
+                   (cons "Package" (symbol-package object))
+                   (cons "Value" (if (boundp object) (symbol-value object) '%unbound))
+                   (cons "Function" (if (fboundp object) (fdefinition object) '%unbound))
+                   (cons "Plist" (symbol-plist object)))))
+    (string
+     (values (format nil "The object is a STRING of length ~D." (length object)) nil))
+    (vector
+     (values (format nil "The object is a VECTOR of length ~D." (length object))
+             (loop for x across object for i from 0 below 200 collect (cons nil x))))
+    (hash-table
+     (values (format nil "The object is a HASH-TABLE (~A, ~D entries)."
+                     (hash-table-test object) (hash-table-count object))
+             (let ((parts nil) (n 0))
+               (maphash (lambda (k v)
+                          (when (< n 100)
+                            (push (cons (format nil "~S" k) v) parts) (incf n)))
+                        object)
+               (nreverse parts))))
+    (function
+     (values (format nil "The object is a FUNCTION.")
+             (list (cons "Lambda-list" (%describe-call "FUNCTION-LAMBDA-LIST" "DOTCL" object)))))
+    (t
+     (let ((slots (and (or (typep object 'structure-object) (typep object 'standard-object))
+                       (%describe-call "CLASS-SLOTS" "DOTCL-MOP" (class-of object)))))
+       (if slots
+           (values (format nil "The object is ~A of type ~S."
+                           (if (typep object 'structure-object) "a STRUCTURE-OBJECT" "an INSTANCE")
+                           (class-name (class-of object)))
+                   (loop for s in slots
+                         for name = (%describe-call "SLOT-DEFINITION-NAME" "DOTCL-MOP" s)
+                         collect (cons (string name)
+                                       (if (slot-boundp object name) (slot-value object name) '%unbound))))
+           (values (format nil "The object is a ~A: ~S" (%describe-type-name object) object) nil))))))
+
+(defun %inspect-show (object stream)
+  (multiple-value-bind (description components) (%inspect-components object)
+    (format stream "~%~A~%" description)
+    (loop for (label . value) in components
+          for i from 0
+          do (let ((text (if (eq value '%unbound) "unbound" (%describe-value-string value))))
+               (if label
+                   (format stream "~D. ~A: ~A~%" i label text)
+                   (format stream "~D. ~A~%" i text))))
+    components))
+
+(defun %inspect (object)
+  (let* ((in *query-io*) (out *standard-output*) (stack nil) (current object)
+         (components (%inspect-show current out)))
+    (loop
+      (format out "> ") (finish-output out)
+      (let ((line (read-line in nil nil)))
+        (when (null line) (terpri out) (return))
+        (let* ((text (string-trim " 	" line))
+               (command (if (and (plusp (length text)) (char= (char text 0) #\:)) (subseq text 1) text))
+               (word (string-downcase (subseq command 0 (or (position #\Space command) (length command)))))
+               (rest (string-trim " " (subseq command (length word)))))
+          (cond ((zerop (length text)))
+                ((member word '("q" "quit") :test #'string=) (return))
+                ((member word '("u" "up") :test #'string=)
+                 (if stack
+                     (progn (setq current (pop stack)) (setq components (%inspect-show current out)))
+                     (format out "Already at the top.~%")))
+                ((member word '("e" "eval") :test #'string=)
+                 (let ((form (if (plusp (length rest)) (read-from-string rest) (read in))))
+                   (handler-case (format out "~{~S~^~%~}~%" (multiple-value-list (eval form)))
+                     (error (e) (format out "Error: ~A~%" e)))))
+                ((every #'digit-char-p text)
+                 (let ((n (parse-integer text)))
+                   (if (< n (length components))
+                       (let ((value (cdr (nth n components))))
+                         (unless (eq value '%unbound)
+                           (push current stack)
+                           (setq current value)
+                           (setq components (%inspect-show current out))))
+                       (format out "No component ~D.~%" n))))
+                (t (format out "Unknown command: ~A (a number, U, E form, Q)~%" text))))))
+    object))

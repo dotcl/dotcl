@@ -342,6 +342,15 @@ public static class LibraryAbi
 
     public static void PopHandlers() => HandlerClusterStack.PopCluster();
 
+    /// <summary>Install one handler-bind binding in CLUSTER, an array of Binding: its slot's object is kept on
+    /// re-entry and rewritten only when the handler or the type differs.</summary>
+    public static void SetHandlerBinding(Binding[] cluster, int index, LispObject typeSpec, LispFunction handler)
+    {
+        var b = cluster[index];
+        if (b == null) cluster[index] = new Binding(typeSpec, handler);
+        else if (!ReferenceEquals(b.Handler, handler) || !ReferenceEquals(b.TypeSpec, typeSpec)) b.Set(typeSpec, handler);
+    }
+
     /// <summary>Exception filter of HANDLER-CASE: the index of the clause of
     /// CLUSTER that handles EX, or -1.</summary>
     public static int HandlerCaseClause(object ex, Binding[] cluster) => ControlFlowFilters.HandlerCaseClause(ex, cluster);
@@ -443,6 +452,10 @@ public static class LibraryAbi
     /// <summary>Exception filter of RESTART-CASE: the index of the tag of TAGS that
     /// EX invokes, or -1.</summary>
     public static int RestartMatches(object ex, object[] tags) => ControlFlowFilters.RestartCaseTag(ex, tags);
+
+    /// <summary>Exception filter of RESTART-CASE with no tag objects: the index of the restart of CLUSTER that
+    /// EX invokes, or -1.</summary>
+    public static int RestartMatchesCluster(object ex, Restart[] cluster) => ControlFlowFilters.RestartCaseCluster(ex, cluster);
 
     public static LispObject[] RestartArguments(object ex) => ((RestartInvocationException)ex).Arguments;
 

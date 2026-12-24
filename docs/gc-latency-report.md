@@ -8,8 +8,7 @@ allocation-heavy Lisp program, and recommends whether dotcl should add a scoped
 form such as `(with-gc-latency (:batch) ...)`.
 
 Measured on Linux x64 (6 logical CPUs, 5.8 GiB RAM) with .NET 10.0.402 and the
-dotcl tree built by `make cross-compile`. The complete benchmark is
-[`bench/gc-latency/gc-latency.lisp`](../bench/gc-latency/gc-latency.lisp).
+dotcl tree built by `make cross-compile`. The benchmark script is not part of this tree.
 
 ## Settings
 
@@ -61,16 +60,8 @@ before the timed section and restored in `unwind-protect`. For the whole-process
 case, `DOTNET_gcConcurrent=0` was set in the child environment, so the mode was in
 effect from process start. The default case used `DOTNET_gcConcurrent=1`.
 
-Command, from the project root:
-
-```sh
-make cross-compile
-dotnet run -c Release --project runtime/runtime.csproj -- \
-  --asm compiler/cil-out.sil bench/gc-latency/gc-latency.lisp < /dev/null
-```
-
 The benchmark takes several minutes: it starts 20 dotcl processes and loads the
-core in each one. Compare only rows from the same run of this command.
+core in each one. Compare only rows from the same run.
 
 | Mode | Min (s) | Median (s) | Median / default | Mean allocated (MiB) | Mean GC pause (s) |
 | --- | ---: | ---: | ---: | ---: | ---: |

@@ -453,8 +453,10 @@ public partial class CilAssembler
 
     // Name-keyed resolve caches (SymSite / SymFnSite) hold no per-site state,
     // so one pool slot per (name, package) serves every site.
-    private static readonly Dictionary<(string, string?), int> _symSiteIndex = new();
-    private static readonly Dictionary<(string, string?), int> _symFnSiteIndex = new();
+    private static Dictionary<(string, string?), int>? _lz__symSiteIndex;
+    private static Dictionary<(string, string?), int> _symSiteIndex => System.Threading.Volatile.Read(ref _lz__symSiteIndex) ?? System.Threading.Interlocked.CompareExchange(ref _lz__symSiteIndex, new(), null) ?? _lz__symSiteIndex!;
+    private static Dictionary<(string, string?), int>? _lz__symFnSiteIndex;
+    private static Dictionary<(string, string?), int> _symFnSiteIndex => System.Threading.Volatile.Read(ref _lz__symFnSiteIndex) ?? System.Threading.Interlocked.CompareExchange(ref _lz__symFnSiteIndex, new(), null) ?? _lz__symFnSiteIndex!;
 
     internal static int AddSiteConstant(Dictionary<(string, string?), int> index,
                                         string name, string? pkg, Func<object> make)
@@ -639,6 +641,11 @@ public partial class CilAssembler
         return System.Threading.Volatile.Read(ref _constants)[index];
 #endif
     }
+
+    /// <summary>How many nodes CollectSharedLiteralNodes has looked at, over the process.
+    /// A diagnostic (DOTCL::LITERAL-WALK-COUNT) for a test that the walk stays linear in
+    /// the size of what is saved, which a time limit cannot tell on a slow machine.</summary>
+    internal static long SharedLiteralVisits;
 
     /// <summary>Diagnostic snapshot of the global constant pool. Returns
     /// the live entry count, how many are retained DynamicMethods: each roots a

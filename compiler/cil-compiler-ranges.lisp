@@ -571,6 +571,7 @@
    carries. Above (safety 0) the fetch is BackingCharsChecked, which signals for
    the one case that is certainly a false declaration, a non-simple array, and
    still answers null for the rest."
+  (setf type (%expand-array-type type))
   (labels ((char-elt-p (e)
              (and (symbolp e)
                   (member (symbol-name e) '("CHARACTER" "BASE-CHAR" "STANDARD-CHAR")
@@ -728,25 +729,33 @@
                       `(%check-arg-decl ,v (quote ,spec) t)
                       `(%check-arg-decl ,v (quote ,spec))))))
 
-(defun insert-simple-decl-checks (body names)
+(defun insert-simple-decl-checks (body names &key (tco-label t))
   "BODY with its SIMPLE-* declaration checks inserted right after its leading
    DECLARE forms, for the variables among NAMES (symbols or VAR-NAME strings)
-   the form being compiled binds. BODY itself, EQ, when there is none."
+   the form being compiled binds. BODY itself, EQ, when there is none.
+   TCO-LABEL: a function entry, which a self tail call may loop back to after the
+   checks. NIL for a LET standing in for an entry (an immediate lambda, an inlined
+   call): its checks are not an entry, and a label there would be the target of the
+   function's own self tail calls from inside it."
   (setf body (%check-type-retype-body body names))
   (let* ((names (mapcar (lambda (n) (if (stringp n) n (var-name n))) names))
-         (first-form (find-if-not (lambda (f) (and (consp f) (eq (car f) 'declare))) body))
+         (first-form (find-if-not (lambda (f) (or (and (consp f) (eq (car f) 'declare)) (stringp f))) body))
          (checks (and names
                       (not (and (consp first-form)
                                 (member (car first-form) '(%check-simple-decl %check-arg-decl))))
                       (let ((simple (simple-decl-check-forms body names))
                             (args (arg-decl-check-forms body names)))
-                        (if (and args (null simple))
+                        (if (and args (null simple) tco-label)
                             (append args (list '(%tco-checks-done)))
                             (append simple args))))))
     (if (null checks)
         body
+        ;; The header is the DECLARE forms and a docstring (a string with forms after it), in
+        ;; either order; the checks are statements and go after all of it.
         (let ((decls '()) (rest body))
-          (loop while (and rest (consp (car rest)) (eq (caar rest) 'declare))
+          (loop while (and rest
+                           (or (and (consp (car rest)) (eq (caar rest) 'declare))
+                               (and (stringp (car rest)) (cdr rest))))
                 do (push (pop rest) decls))
           (append (nreverse decls) checks rest)))))
 
@@ -816,6 +825,7 @@
        (let ((e (assoc (var-name var) (cstate-array-backing-locals)
                        :test #'string=)))
          (and e
+              (not (eq (fourth e) :bit))
               (eq (lookup-local var) (second e))
               (not (boxed-var-p var))
               t))))
@@ -850,7 +860,7 @@
        (let ((e (assoc (var-name (cadr expr)) (cstate-array-backing-locals)
                        :test #'string=)))
          (and e
-              (not (eq (fourth e) :char))
+              (not (member (fourth e) (quote (:char :bit))))
               (= (length (cddr expr)) (max 1 (length (backing-entry-dims e))))
               (eq (lookup-local (cadr expr)) (second e))
               (not (boxed-var-p (cadr expr)))
@@ -880,6 +890,11 @@
 (defun struct-backing-slot (entry)
   "The Int64[] slot holding ENTRY's hoisted raw slot array."
   (third entry))
+
+(defun struct-backing-assigned (entry)
+  "True when the variable ENTRY is for is assigned in its body: its raw slot array is fetched again at
+   each assignment, so it is not the same one for the whole of a loop."
+  (get (struct-backing-slot entry) 'struct-backing-assigned))
 
 (defun struct-backing-inline-count (entry)
   "The raw slot count when ENTRY's structure keeps its raw slots in fields
@@ -931,7 +946,7 @@
                                (cdr (cddddr e)))))
                 (and cell (>= (car cell) 0) (cons e cell)))))))
 
-(defun %array-type-numeric-info (type)
+(defun %array-type-numeric-info (type &optional any-rank-ok)
   "For an array type specifier (simple-array ELT DIMS) / (array ELT DIMS) /
    (vector ELT ...) whose ELT gets an unboxed backing and whose rank is
    statically known to be 1-3, return the *numeric-array-locals* info tail:
@@ -955,6 +970,8 @@
               (cond
                 ((member head '(simple-array array))
                  (let ((dims (and (cddr type) (caddr type))))
+                   (when (and any-rank-ok (or (null (cddr type)) (eq (caddr type) '*)))
+                     (return-from %array-type-numeric-info (cons :any info)))
                    (and (consp dims)
                         (every (lambda (d) (or (eq d '*) (integerp d))) dims)
                         (<= 1 (length dims) 3)
@@ -1088,7 +1105,7 @@
        (let ((ty (gethash init *proclaimed-variable-types*)))
          (and ty (%array-type-numeric-info ty)))))
 
-(defun infer-numeric-array-bindings (binding-info mutated outer &optional sequential-p)
+(defun/pass infer-numeric-array-bindings "infer:numeric-array" (binding-info mutated outer &optional sequential-p)
   "Numeric-array environment for a let/let* body: start from OUTER, drop
    every name this let binds (shadowing), then add (NAME KEY RANK LO . HI)
    (or (NAME KEY RANK . :single/:double) for float backing) for each plain
@@ -1238,9 +1255,179 @@
                      (and info (= (length idxs) (car info)) info))))
              (let ((info (or (struct-accessor-array-info v)
                              (the-array-numeric-info v))))
+               ;; (THE (ARRAY ET *) V) leaves the rank open: the subscripts give it, and the helper
+               ;; falls back to the generic access for an array of another rank.
+               (when (and info (eq (car info) :any))
+                 (setf info (and (eq (car expr) 'aref) (<= 1 (length idxs) 3)
+                                 (cons (length idxs) (cdr info)))))
                (and info
                     (= (length idxs) (car info))
                     info))))))
+
+(defun %declared-special-type (var)
+  "The type (DECLAIM (TYPE ty VAR)) proclaimed for VAR when VAR is a special variable whose
+   binding or assignment is to be checked, else NIL: not at SAFETY 0, not while the compiler
+   compiles itself, not for T."
+  (and (symbolp var) var (not (keywordp var))
+       (not *cross-compiling*)
+       (not (compiling-at-safety-0-p))
+       (boundp '*proclaimed-variable-types*)
+       (special-var-p var)
+       (not (and (lookup-local var) (not (member var *specials*))))
+       (let ((ty (gethash var *proclaimed-variable-types*)))
+         (and ty (not (member ty '(t *))) ty))))
+
+(defun %make-array-of-declared-type-p (val ty)
+  "True when VAL is a MAKE-ARRAY form of one dimension (a fixnum) with an element type and options
+   that make it satisfy TY: SIMPLE-VECTOR, (SIMPLE-ARRAY et (*)), (ARRAY et (*)) or (VECTOR et)."
+  (and (consp val) (eq (car val) (quote make-array)) (consp (cdr val))
+       (let ((dim (cadr val)) (keys (cddr val)) (et t))
+         (and (or (and (integerp dim) (>= dim 0)) (fixnum-typed-p dim))
+              (evenp (length keys))
+              (loop for (k v) on keys by (function cddr)
+                    always (cond ((eq k :element-type)
+                                  (and (consp v) (eq (car v) (quote quote)) (symbolp (cadr v))
+                                       (setq et (cadr v)) t))
+                                 ((member k (quote (:initial-element :initial-contents))) t)
+                                 (t nil)))
+              (flet ((same (a b) (and (symbolp a) (symbolp b) (string= (symbol-name a) (symbol-name b)))))
+                (cond ((symbolp ty) (and (same ty (quote simple-vector)) (same et t)))
+                      ((and (consp ty) (consp (cdr ty)))
+                       (let ((head (car ty)) (ety (cadr ty)))
+                         (cond ((and (same head (quote simple-array)) (consp (cddr ty)) (equal (caddr ty) (quote (*))))
+                                (same ety et))
+                               ((and (same head (quote array)) (consp (cddr ty)) (equal (caddr ty) (quote (*))))
+                                (same ety et))
+                               ((same head (quote vector)) (null (cddr ty)) (same ety et))
+                               (t nil))))
+                      (t nil)))))))
+
+(defun %declared-special-value (var val)
+  "VAL as the form that assigns VAR: wrapped in a type check when VAR is a special variable
+   with a proclaimed type and VAL is not provably of it."
+  (let ((ty (%declared-special-type var)))
+    (cond ((or (null ty) (%init-provably-of-type-p val ty)) val)
+          ;; Rebinding or storing the variable to itself: its value already satisfies the proclamation.
+          ((eq val var) val)
+          ((%make-array-of-declared-type-p val ty) val)
+          ;; Fixnum arithmetic (INCF, DECF, +): THE lowers it to a checked native add, no box.
+          ((and (member ty '(fixnum cl:fixnum)) (checked-long-arith-p val)) `(the ,ty ,val))
+          ;; A CONS (PUSH, LIST*) is a list and a cons.
+          ((and (consp val) (eq (car val) 'cons) (member ty '(list cons cl:list cl:cons))) val)
+          ((and (consp val) (eq (car val) 'list) (consp (cdr val)) (member ty '(list cons cl:list cl:cons))) val)
+          ;; A type the compiler tests natively (typep of a literal type): the test is open
+          ;; coded, with no call and no interpretation of the type specifier at run time.
+          ((%declared-special-inline-type-p ty)
+           (let ((v (gensym "DSV")))
+             ;; SIMPLE-VECTOR and (SIMPLE-ARRAY et (*)) have a value-position test (one call
+             ;; comparing the element type name); the branch form of TYPEP has none.
+             (if (or (eq ty 'simple-vector)
+                     (and (consp ty) (eq (car ty) 'simple-array)))
+                 (let ((ok (gensym "DSOK")))
+                   `(let* ((,v ,val) (,ok (typep ,v ',ty)))
+                      (if ,ok
+                          ,v
+                          (error 'type-error :datum ,v :expected-type ',ty))))
+                 `(let ((,v ,val))
+                    (if (typep ,v ',ty)
+                        ,v
+                        (error 'type-error :datum ,v :expected-type ',ty))))))
+          (t `(%check-declared-type ',ty ,val)))))
+
+(defun %declared-special-inline-type-p (ty)
+  "True when the type specifier TY is one whose TYPEP the compiler open codes and whose names all
+   exist now: a known type name, or an OR / AND / NOT / MEMBER / EQL / INTEGER / MOD / array
+   type over them. Anything else (SATISFIES, a type not defined yet) keeps the call that
+   tolerates a type TYPEP cannot decide."
+  (cond ((symbolp ty) (and ty (not (member ty '(t *)))
+                           *known-type-name-p-fn*
+                           (funcall *known-type-name-p-fn* ty) t))
+        ((consp ty)
+         (case (car ty)
+           ((or and not) (every #'%declared-special-inline-type-p (cdr ty)))
+           ((member eql integer mod unsigned-byte signed-byte float single-float double-float
+             real rational) t)
+           ((simple-array array vector simple-vector) t)
+           (t nil)))
+        (t nil)))
+
+(defun %declared-special-bindings (bindings)
+  "BINDINGS of a LET / LET* with the initial value of each special variable that has a
+   proclaimed type checked against it (a binding made without a value is left alone)."
+  (if (not (listp bindings))
+      bindings
+      (mapcar (lambda (b)
+                (if (and (consp b) (consp (cdr b)))
+                    (let ((v (%declared-special-value (car b) (cadr b))))
+                      (if (eq v (cadr b)) b (list (car b) v)))
+                    b))
+              bindings)))
+
+(defun %locally-free-type-checks (body)
+  "At SAFETY 3, forms that check each lexical variable named by a free type declaration
+   among the leading declarations of a LOCALLY body: the declaration is an assertion
+   about the variable's value there (CLHS 3.3.4), and it is checked on entry."
+  (let ((checks '()))
+    (dolist (form body)
+      (unless (or (stringp form) (and (consp form) (eq (car form) 'declare)))
+        (return))
+      (when (consp form)
+        (dolist (d (cdr form))
+          (when (and (consp d) (symbolp (car d)))
+            (multiple-value-bind (type vars)
+                (cond ((eq (car d) 'type) (values (cadr d) (cddr d)))
+                      ((member (car d) '(fixnum integer float single-float double-float
+                                         string simple-string list cons symbol character
+                                         number real rational bit))
+                       (values (car d) (cdr d)))
+                      (t (values nil nil)))
+              (when type
+                (dolist (v vars)
+                  (when (and (symbolp v) v (not (member v *specials*))
+                             (not (special-var-p v))
+                             (lookup-local v)
+                             (not (member type '(t *))))
+                    (push `(unless (typep ,v ',type)
+                             (error 'type-error :datum ,v :expected-type ',type))
+                          checks)))))))))
+    (nreverse checks)))
+
+(defun %the-check-type (type)
+  "TYPE as a THE check tests it. A (FUNCTION ...) compound says nothing a run-time test
+   can see beyond FUNCTION, so it is tested as FUNCTION (what SBCL checks too), through
+   OR / AND; a NOT over such a type is not testable and is replaced by T."
+  (cond ((and (consp type) (eq (car type) (quote function))) (quote function))
+        ((and (consp type) (member (car type) (quote (or and))) (listp (cdr type)))
+         (cons (car type) (mapcar (function %the-check-type) (cdr type))))
+        ((and (consp type) (eq (car type) (quote not)) (consp (cdr type))
+              (not (equal (%the-check-type (cadr type)) (cadr type))))
+         t)
+        (t type)))
+
+(defun %the-values-checks (vals specs)
+  "Forms that check the list VALS against the type specifiers of a (VALUES ...) type: each
+   required type against its value (a missing one is NIL), each &OPTIONAL type against a value
+   that is present, the &REST type against the remaining values. Values beyond the types
+   are not checked."
+  (let ((mode :req) (checks '()) (i 0))
+    (dolist (spec specs)
+      (cond ((eq spec '&optional) (setf mode :opt))
+            ((eq spec '&rest) (setf mode :rest))
+            ((member spec '(t *)) (incf i))
+            ((eq mode :rest)
+             (push `(dolist (v (nthcdr ,i ,vals))
+                      (unless (typep v ',(%the-check-type spec))
+                        (error 'type-error :datum v :expected-type ',spec)))
+                   checks))
+            (t (let ((v (gensym "V")))
+                 (push `(let ((,v (nth ,i ,vals)))
+                          (unless ,(if (eq mode :opt)
+                                       `(or (<= (length ,vals) ,i) (typep ,v ',(%the-check-type spec)))
+                                       `(typep ,v ',(%the-check-type spec)))
+                            (error 'type-error :datum ,v :expected-type ',spec)))
+                       checks)
+                 (incf i)))))
+    (nreverse checks)))
 
 (defun %the-checked-array-type-p (type)
   "True when TYPE names an array type that THE checks above SAFETY 0."
@@ -1296,12 +1483,13 @@
   "For (THE TYPE FORM) with TYPE an integer array type, the info tail
    STRUCT-ACCESSOR-ARRAY-INFO would answer for a slot of that type. A hint like
    the slot's type: an array of another kind still reads through the helper's
-   fallback. Not for the float kinds, whose helper converts what it finds."
+   fallback. The float kinds too, as for a slot: above SAFETY 0 the THE itself
+   checks the array, and a false THE is undefined."
   (and (consp expr)
        (eq (car expr) 'the)
        (consp (cdr expr)) (consp (cddr expr)) (null (cdddr expr))
-       (let ((info (%array-type-numeric-info (cadr expr))))
-         (and info (not (member (cdr info) '(:single :double))) info))))
+       (let ((info (%array-type-numeric-info (cadr expr) t)))
+         info)))
 
 (defun constant-array-numeric-info (sym)
   "For SYM a constant variable whose value is a simple array with an unboxed
@@ -1321,6 +1509,40 @@
    gating on a cons cdr excludes float arrays (which must not read raw longs)."
   (let ((info (numeric-array-aref-entry expr)))
     (and info (consp (cdr info)) info)))
+
+(defun row-major-double-aref-p (expr)
+  "True when EXPR is (ROW-MAJOR-AREF V I) with V a local declared a double-float array of rank 2
+   or more. (Rank 1 is NUMERIC-ARRAY-AREF-ENTRY's: there the row-major index is the subscript.) The
+   flat index reads the element straight from the array's storage, so the read can be a raw double
+   (Runtime.RowMajorArefD), where the generic call boxed a DoubleFloat for every element."
+  (and (consp expr)
+       (eq (car expr) (quote row-major-aref))
+       (not (local-function-entry (quote row-major-aref)))
+       (consp (cdr expr)) (consp (cddr expr)) (null (cdddr expr))
+       (symbolp (cadr expr)) (cadr expr)
+       (boundp (quote *cstate*))
+       (let ((entry (assoc (var-name (cadr expr)) (cstate-numeric-array-locals) :test (function string=))))
+         (and entry
+              (eq (lookup-local (cadr expr)) (second entry))
+              (not (boxed-var-p (cadr expr)))
+              (integerp (third entry)) (>= (third entry) 2)
+              (eq (cdddr entry) :double)))))
+
+(defun aref-2d-double-p (expr)
+  "True when EXPR is (AREF V I J) with V a local declared a double-float array of rank 2: the
+   element is read as a raw double (Runtime.Aref2DD), where the generic call boxed a DoubleFloat."
+  (and (consp expr)
+       (eq (car expr) (quote aref))
+       (not (local-function-entry (quote aref)))
+       (consp (cdr expr)) (consp (cddr expr)) (consp (cdddr expr)) (null (cddddr expr))
+       (symbolp (cadr expr)) (cadr expr)
+       (boundp (quote *cstate*))
+       (let ((entry (assoc (var-name (cadr expr)) (cstate-numeric-array-locals) :test (function string=))))
+         (and entry
+              (eq (lookup-local (cadr expr)) (second entry))
+              (not (boxed-var-p (cadr expr)))
+              (eql (third entry) 2)
+              (eq (cdddr entry) :double)))))
 
 (defun numeric-array-aref-float-kind (expr)
   "Float-backed aref only: :single / :double storage kind, else NIL."
@@ -1600,12 +1822,13 @@
      (cons +int64-min+ +int64-max+))
     ;; (the (integer lo hi) E) / (the (signed-byte N) E) etc. with constant
     ;; bounds -> declared bounds (only when they fit int64); otherwise
-    ;; (the fixnum E) / (the (integer lo *) E) -> full fixnum range.
+    ;; (the fixnum E) -> full fixnum range. A wider integer type, (integer 0 *)
+    ;; or (integer 0 #.(expt 10 30)), allows a bignum, so it proves nothing.
     ((and (consp expr) (eq (car expr) 'the))
      (let ((ty (%the-value-type (cadr expr))))
        (cond
          ((let ((r (declared-integer-range ty))) (and r (range-fits-int64-p r) r)))
-         ((or (eq ty 'fixnum) (and (consp ty) (eq (car ty) 'integer)))
+         ((eq ty 'fixnum)
           (cons +int64-min+ +int64-max+))
          (t nil))))
     ;; %dotimes-1+ asserts (from loop structure: counter < limit <= int64-max
@@ -1626,6 +1849,8 @@
     ((and (consp expr) (= (length expr) 2) (eq (car expr) '%loop-by))
      (let ((r (expr-int-range (cadr expr))))
        (and r (>= (cdr r) 1) (cons (max 1 (car r)) (cdr r)))))
+    ;; (%MASKED-LONG X M): [0, M] (see %MASKED-LONG-FORM-P).
+    ((%masked-long-form-p expr) (cons 0 (caddr expr)))
     ;; (logand X M) with M non-negative: [0, max M], and exact even when X is
     ;; only right modulo 2^64 (see FIXNUM-TYPED-P).
     ((and (consp expr) (= (length expr) 3) (eq (car expr) 'logand)
@@ -1937,6 +2162,72 @@
               (let ((e (handler-case (cached-macroexpand expr expander) (error () nil))))
                 (and (consp e) (eq (car e) '%aref-set) e))))))
 
+(defvar *identity-let-folds* 0
+  "How many LETs of one declared variable that is their own value were folded to the value (tests read it).")
+(defvar *wrapper-folds* 0
+  "How many LOCALLY / unused-MACROLET wrappers FOLD-TYPED-OPERAND looked through (tests read it).")
+
+(defun %transparent-wrapper-operand (expr)
+  "The body of (LOCALLY FORM) with no declarations, or of (MACROLET (DEFS) FORM) none of whose macros FORM names: the
+   wrapper only scopes nothing the typed paths need to see, and a library's generated code carries one (babel's decoders
+   wrap their value in a MACROLET of an error handler they use only on some encodings). NIL otherwise."
+  (cond ((and (consp expr) (eq (car expr) 'locally) (consp (cdr expr)) (null (cddr expr))
+              (not (and (consp (cadr expr)) (eq (car (cadr expr)) 'declare)))
+              (not (local-function-entry 'locally)))
+         (cadr expr))
+        ((and (consp expr) (eq (car expr) 'macrolet) (consp (cdr expr)) (listp (cadr expr))
+              (consp (cddr expr)) (null (cdddr expr))
+              (not (and (consp (caddr expr)) (eq (car (caddr expr)) 'declare)))
+              (not (local-function-entry 'macrolet))
+              (every (lambda (def) (and (consp def) (symbolp (car def))
+                                        (eql (%count-symbol (car def) (caddr expr) 20000) 0)))
+                     (cadr expr)))
+         (caddr expr))))
+
+(defun %identity-let-operand (expr)
+  "INIT when EXPR is (LET ((V INIT)) (DECLARE (TYPE T V) ...) V) and INIT's proven range lies inside every integer type
+   declared for V: the binding is then the value itself, checked or not. NIL otherwise."
+  (when (and (consp expr) (eq (car expr) 'let) (consp (cdr expr)) (consp (cadr expr)) (null (cdr (cadr expr)))
+             (not (local-function-entry 'let)))
+    (let* ((b (car (cadr expr)))
+           (v (and (consp b) (symbolp (car b)) (car b)))
+           (init (and v (consp (cdr b)) (null (cddr b)) (cadr b)))
+           (body (cddr expr))
+           (decls (loop for f in body while (and (consp f) (eq (car f) 'declare)) collect f))
+           (forms (nthcdr (length decls) body)))
+      (when (and v init (not (eq v t)) (not (keywordp v)) (not (special-var-p v))
+                 (not (nth-value 1 (lookup-symbol-macro v)))
+                 (consp forms) (null (cdr forms))
+                 (or (eq (car forms) v) (eq (%plain-block-body (car forms)) v)))
+        (let* ((init (fold-typed-operand init)) (r (expr-int-range init)) (types '()) (ok t))
+          (dolist (d decls)
+            (dolist (spec (cdr d))
+              (cond ((and (consp spec) (member (car spec) '(ignore ignorable))
+                          (every (lambda (n) (eq n v)) (cdr spec))))
+                    ((and (consp spec) (eq (car spec) 'type) (consp (cdr spec))
+                          (cddr spec) (every (lambda (n) (eq n v)) (cddr spec)))
+                     (push (cadr spec) types))
+                    (t (setf ok nil)))))
+          (when (and r ok types
+                     (every (lambda (ty)
+                              (let ((tr (declared-integer-range ty)))
+                                (and tr (<= (car tr) (car r)) (<= (cdr r) (cdr tr)))))
+                            types))
+            (incf *identity-let-folds*)
+            init))))))
+
+(defun %ash-literal-count-form (expr)
+  "(ASH X N) for (ASH X (THE FIXNUM N)) with N an integer literal: the shape a fixnum-typed shift macro
+   leaves, whose count the typed paths only recognise when it is the literal itself. NIL otherwise."
+  (and (consp expr) (eq (car expr) (quote ash)) (= (length expr) 3)
+       (let ((c (caddr expr)))
+         (and (consp c) (eq (car c) (quote the)) (consp (cdr c)) (consp (cddr c)) (null (cdddr c))
+              (member (cadr c) (quote (fixnum integer t)))
+              (typep (caddr c) (quote fixnum))
+              (not (local-function-entry (quote ash)))
+              (not (macrolet-shadowed-p (quote ash)))
+              (list (quote ash) (cadr expr) (caddr c))))))
+
 (defun fold-typed-operand (expr)
   "FOLD-CONSTANT-SYMBOL, and (LDB (BYTE SIZE POS) X) with literal SIZE and POS
    rewritten to the LOGAND / ASH form the LDB compiler entry open-codes (and
@@ -1949,14 +2240,28 @@
       (when c (setf expr c)))
     (let ((a (%typed-vector-struct-read expr)))
       (when a (setf expr a)))
+    (let ((a (%elt-as-aref expr)))
+      (when a (setf expr a)))
+    (let ((a (%aref-of-the-string expr)))
+      (when a (setf expr a)))
     (cond ((%setf-aref-operand expr))
           ((%literal-ldb-form-p expr) (%literal-ldb-as-logand expr))
+          ((%variable-ldb-form-p expr) (%variable-ldb-as-logand expr))
           ((%literal-dpb-form-p expr) (%literal-dpb-as-logior expr))
           ((%literal-byte-field-form-p expr) (%literal-byte-field-as-logand expr))
           ((%logical-complement-form expr))
+          ((%ash-literal-count-form expr))
           ((%cond-as-if expr))
+          ((let ((r (%transparent-wrapper-operand expr))) (and r (progn (incf *wrapper-folds*) (fold-typed-operand r)))))
+          ((let ((r (%identity-let-operand expr))) (and r (fold-typed-operand r))))
           ((and (consp expr) (member (car expr) '(let let*)) (consp (cdr expr))
                 (listp (cadr expr)) (%let-const-form expr)))
+          ((and (consp expr) (member (car expr) '(let let*)) (consp (cdr expr))
+                (listp (cadr expr))
+                (or (eq (car expr) 'let) (and (consp (cadr expr)) (null (cdr (cadr expr)))))
+                (let ((r (or (let-substitute-single-reads (cadr expr) (cddr expr))
+                           (let-substitute-pure-multi-reads (cadr expr) (cddr expr)))))
+                  (and r (let ((f (fold-typed-operand r))) (and (fixnum-exact-p f) f))))))
           ((let ((r (%trivial-integer-op-operand expr))) (and r (fold-typed-operand r))))
           ((let ((r (%logand-noop-mask-operand expr))) (and r (fold-typed-operand r))))
           (t (fold-constant-symbol expr)))))
@@ -2035,6 +2340,9 @@
                    (%statically-integer-p (first args)) (first args)))
            ((logior logxor logand)
             (and (= (length args) 1) (fixnum-exact-p (first args)) (first args)))
+           ;; (VALUES X) of an exact fixnum: the one value X (what a LET substitution leaves
+           ;; when the variable was the last form of its body).
+           (values (and (= (length args) 1) (fixnum-exact-p (first args)) (first args)))
            (t nil)))
        ))
 
@@ -2065,6 +2373,41 @@
               (local-function-entry (cadr fn))
               (not (macrolet-shadowed-p (cadr fn)))
               (cons (cadr fn) (cddr expr))))))
+
+(defun %aref-of-the-string (expr)
+  "For EXPR (AREF (THE S X) I) with S a simple-string type (SIMPLE-STRING, SIMPLE-BASE-STRING or
+   a rank-1 SIMPLE-ARRAY of a character type), the (SCHAR (THE S X) I) it reads the same way, which
+   has the string read; else NIL. Not when AREF is a local function."
+  (and (consp expr) (eq (car expr) (quote aref))
+       (consp (cdr expr)) (consp (cddr expr)) (null (cdddr expr))
+       (not (local-function-entry (quote aref)))
+       (not (macrolet-shadowed-p (quote aref)))
+       (not (local-function-entry (quote schar)))
+       (not (macrolet-shadowed-p (quote schar)))
+       (let ((a (cadr expr)))
+         (and (consp a) (eq (car a) (quote the)) (consp (cdr a)) (consp (cddr a)) (null (cdddr a))
+              (not (local-function-entry (quote the)))
+              (%simple-string-backing-kind (cadr a))
+              `(schar ,a ,(caddr expr))))))
+
+(defun %elt-as-aref (expr)
+  "For EXPR = (ELT V I) with V a local that holds a numeric-backed vector (a declared
+   (simple-array (signed-byte 32) (*)) parameter, say), the (AREF V I) that reads the same
+   element: AREF then rides the unboxed element path, where ELT is a generic call that boxes
+   the subscript and the element. Not when ELT or AREF is a local function, and not for a
+   (VECTOR ...) or (ARRAY ...) declaration (see below)."
+  (and (consp expr) (eq (car expr) 'elt)
+       (consp (cdr expr)) (consp (cddr expr)) (null (cdddr expr))
+       (not (local-function-entry 'elt)) (not (macrolet-shadowed-p 'elt))
+       (not (local-function-entry 'aref)) (not (macrolet-shadowed-p 'aref))
+       (symbolp (cadr expr)) (cadr expr)
+       ;; Only a variable declared a SIMPLE-ARRAY of rank 1: it cannot have a fill pointer, so ELT and
+       ;; AREF read the same elements and refuse the same subscripts. A (VECTOR ...) or (ARRAY ...)
+       ;; declaration may hold a vector with a fill pointer, where ELT stops at it; that stays ELT.
+       (let ((spec (array-spec-local (cadr expr))))
+         (and spec (consp (third spec)) (= (length (third spec)) 1)))
+       (numeric-array-aref-entry (list 'aref (cadr expr) (caddr expr)))
+       (list 'aref (cadr expr) (caddr expr))))
 
 (defun %typed-vector-struct-read (expr)
   "For EXPR a call (ACC X) to the reader of a (:TYPE VECTOR) structure
@@ -2158,6 +2501,77 @@
     (if (zerop pos)
         `(logand ,x ,mask)
         `(logand (ash ,x ,(- pos)) ,mask))))
+
+(defparameter +operand-order-free-ops+
+  '(+ - * 1+ 1- min max abs mod rem logand logior logxor logeqv lognot lognand lognor logandc1 logandc2
+    logorc1 logorc2 ash ldb mask-field dpb deposit-field byte logcount integer-length logtest logbitp
+    = /= < > <= >= zerop plusp minusp evenp oddp eq eql not null if and or
+    aref svref row-major-aref bit sbit char schar elt nth car cdr char-code length)
+  "Operators of COMMON-LISP that assign nothing, evaluating every argument as a form.")
+
+(defun %assigns-nothing-p (form calls &optional (depth 0))
+  "True when evaluating FORM changes no variable and no object: variables, constants
+   and +OPERAND-ORDER-FREE-OPS+ on such forms. With CALLS true, a call of a global function is
+   accepted too: it may change an object or a special variable, but no lexical variable
+   that is held in a plain slot."
+  (let ((form (if (consp form) (%expand-local-macro-operand form) form)))
+    (cond ((atom form)
+           (or (not (symbolp form)) (not (nth-value 1 (lookup-symbol-macro form)))))
+          ((or (> depth 12) (not (symbolp (car form))) (cdr (last form))) nil)
+          ((or (local-function-entry (car form)) (macrolet-shadowed-p (car form))) nil)
+          ((eq (car form) 'quote) t)
+          ((eq (car form) 'the)
+           (and (= (length form) 3) (%assigns-nothing-p (caddr form) calls (1+ depth))))
+          ((or (member (car form) +operand-order-free-ops+)
+               (and calls
+                    (not (eq (symbol-package (car form)) (find-package "COMMON-LISP")))
+                    (not (find-macro-expander (car form)))))
+           (every (lambda (a) (%assigns-nothing-p a calls (1+ depth))) (cdr form)))
+          (t nil))))
+
+(defun %plain-slot-arith-p (form)
+  "True when FORM is integer arithmetic on literals and lexical variables held in plain
+   slots, which no function called between can change."
+  (cond ((integerp form) t)
+        ((symbolp form)
+         (and form (not (nth-value 1 (lookup-symbol-macro form)))
+              (lookup-local form) (not (special-var-p form)) (not (boxed-var-p form))))
+        (t (and (consp form) (member (car form) '(+ - 1+ 1- * min max logand logior logxor ash the))
+                (not (local-function-entry (car form))) (not (macrolet-shadowed-p (car form)))
+                (null (cdr (last form)))
+                (every #'%plain-slot-arith-p (if (eq (car form) 'the) (cddr form) (cdr form)))))))
+
+(defun %byte-field-order-free-p (size pos x)
+  "True when (LDB (BYTE SIZE POS) X) has the same value whatever order SIZE, POS and X are
+   evaluated in: none assigns anything, or X calls functions but SIZE and POS read only
+   what those cannot change."
+  (and (%assigns-nothing-p size nil) (%assigns-nothing-p pos nil)
+       (or (%assigns-nothing-p x nil)
+           (and (%plain-slot-arith-p size) (%plain-slot-arith-p pos)
+                (%assigns-nothing-p x t)))))
+
+(defun %variable-ldb-form-p (expr)
+  "True when EXPR is (LDB (BYTE SIZE POS) X) whose SIZE is not a literal but is proven by the integer range analysis to lie
+   in [0, 62], and whose POS is a literal in [0, 62] or is proven to lie there: the mask is then a fixnum, and the form
+   means (LOGAND (ASH X (- POS)) (1- (ASH 1 SIZE))) for every integer X. That form evaluates SIZE last, so an
+   operand that may assign what another reads is left to the LDB entry (%LDB-SIZED-PLAN), which binds them in order."
+  (and (consp expr) (eq (car expr) 'ldb)
+       (consp (cdr expr)) (consp (cddr expr)) (null (cdddr expr))
+       (not (local-function-entry 'ldb)) (not (local-function-entry 'byte))
+       (not (macrolet-shadowed-p 'ldb)) (not (macrolet-shadowed-p 'byte))
+       (let ((spec (cadr expr)))
+         (and (consp spec) (eq (car spec) 'byte)
+              (consp (cdr spec)) (consp (cddr spec)) (null (cdddr spec))
+              (not (%literal-byte-spec spec))
+              (flet ((within (e)
+                       (let ((r (expr-int-range e)))
+                         (and r (<= 0 (car r)) (<= (cdr r) 62)))))
+                (and (within (cadr spec)) (within (caddr spec))
+                     (%byte-field-order-free-p (cadr spec) (caddr spec) (caddr expr))))))))
+
+(defun %variable-ldb-as-logand (expr)
+  (let* ((spec (cadr expr)) (size (cadr spec)) (pos (caddr spec)) (x (caddr expr)))
+    `(logand ,(if (eql pos 0) x `(ash ,x (- ,pos))) (1- (ash 1 ,size)))))
 
 ;; (MASK-FIELD (BYTE SIZE POS) X) and (DEPOSIT-FIELD V (BYTE SIZE POS) X) with
 ;; literal SIZE and POS: the masks they mean, as LDB and DPB above.
@@ -2299,6 +2713,17 @@
      (let ((ra (expr-int-range (cadr expr))))
        (and ra (>= (car ra) 0)
             (cons (isqrt (car ra)) (isqrt (cdr ra))))))
+    ;; (gcd X Y) of two fixnums: between 0 and the larger magnitude of the operands.
+    ((%long-gcd-form-p expr)
+     (let ((ra (expr-int-range (cadr expr))) (rb (expr-int-range (caddr expr))))
+       (cons 0 (max (abs (car ra)) (abs (cdr ra)) (abs (car rb)) (abs (cdr rb))))))
+    ;; (logcount X) and (integer-length X) of a fixnum: 0..64 (63 is the most a non-negative one has).
+    ((and (consp expr) (= (length expr) 2) (member (car expr) '(logcount integer-length))
+          (not (local-function-entry (car expr)))
+          (or (fixnum-exact-p (cadr expr)) (%u64-bits-operand-p (cadr expr))))
+     (cons 0 64))
+    ((nth-value 0 (%integer-length-of-bounded-p expr))
+     (cons 0 (nth-value 1 (%integer-length-of-bounded-p expr))))
     ;; (min a b ...) / (max a b ...): the bounds of the bounds.
     ((and (consp expr) (member (car expr) '(min max)) (consp (cdr expr))
           (not (local-function-entry (car expr))))
@@ -2369,7 +2794,7 @@
             ;; A divisor of -1 is negation: FLOOR of the most negative int64
             ;; by -1 is not computed here, so this does not depend on the host
             ;; getting that one quotient right.
-            (let* ((fn (if (eq (car expr) 'floor) #'floor #'truncate))
+            (let* ((fn (ecase (car expr) (floor #'floor) (truncate #'truncate) (ceiling #'ceiling) (round #'round)))
                    (q1 (if (eql d -1) (- (car ra)) (funcall fn (car ra) d)))
                    (q2 (if (eql d -1) (- (cdr ra)) (funcall fn (cdr ra) d)))
                    (r (cons (min q1 q2) (max q1 q2))))
@@ -2382,7 +2807,7 @@
    constant and X an exact fixnum expression (FIXNUM-EXACT-P): the quotient of
    the true X, not of a wrapped one."
   (and (consp expr) (= (length expr) 3)
-       (member (car expr) '(floor truncate))
+       (member (car expr) '(floor truncate ceiling round))
        (not (local-function-entry (car expr)))
        (integerp (caddr expr))
        (not (zerop (caddr expr)))
@@ -2531,6 +2956,8 @@
 
 (defun %mentions-name-p (form names)
   (cond ((symbolp form) (and form (member (var-name form) names :test #'string=)))
+        ((%quote-form-p form)
+         (%quoted-data-find (lambda (a) (and a (symbolp a) (member (var-name a) names :test #'string=))) (cdr form)))
         ((consp form) (or (%mentions-name-p (car form) names)
                           (%mentions-name-p (cdr form) names)))
         (t nil)))
@@ -2589,7 +3016,7 @@
       (push (var-name (first b)) seen))
     result))
 
-(defun infer-float-range-bindings (binding-info needs-boxing mutated)
+(defun/pass infer-float-range-bindings "infer:float-range" (binding-info needs-boxing mutated)
   "The entries of *LET-FLOAT-RANGE-INITS* for BINDING-INFO's lexical bindings
    that the body neither assigns nor captures by reference."
   (loop for b in binding-info
@@ -2627,8 +3054,21 @@
                         (and (symbolp a)
                              (boundp '*cstate*)
                              (or (native-slot-p a (cstate-long-locals))
-                                 (small-int-local-range a)))))
+                                 (small-int-local-range a)))
+                        ;; A read of a structure slot declared to hold an int64 integer: a raw leaf, as the
+                        ;; sum or product is the only arithmetic here (StructRefLK, no Fixnum built).
+                        (%struct-int-slot-read-p a)))
                   args))))
+
+(defun %struct-int-slot-read-p (expr)
+  "True when EXPR is a call of the accessor of a structure slot declared to hold an integer that
+   fits an int64: a one-operand read whose raw value COMPILE-AS-LONG pushes directly."
+  (and (consp expr) (= (length expr) 2) (symbolp (car expr))
+       (not (local-function-entry (car expr)))
+       (boundp '*struct-accessor-types*)
+       (let ((ty (gethash (car expr) *struct-accessor-types*)))
+         (and ty (fixnum-typed-p expr)))
+       t))
 
 (defun fixnum-arith-unboxed-safe-p (expr)
   "True when the BOXED fixnum fast path may compute EXPR with raw int64 ops and box
@@ -2640,6 +3080,26 @@
   (let ((r (expr-int-range expr)))
     (and r (range-fits-int64-p r) t)))
 
+(defun %string-type-spec-p (ty)
+  "True when TY names only string types: a string type, a one-dimensional character array
+   type, or an OR of those (the shape a portable ETYPECASE-unrolling macro declares)."
+  (or (member ty (quote (string simple-string base-string simple-base-string)))
+      (and (consp ty) (eq (car ty) (quote or)) (cdr ty)
+           (every (function %string-type-spec-p) (cdr ty)))
+      (and (consp ty) (consp (cdr ty))
+           (or (member (cadr ty) (quote (character base-char)))
+               (%character-alias-p (cadr ty)))
+           (or (eq (car ty) (quote vector))
+               (and (member (car ty) (quote (simple-array array)))
+                    (equal (cddr ty) (quote ((*)))))))))
+
+(defun %declared-string-var-p (var)
+  "True when VAR is a lexical variable whose declared type is a string type: AREF of it with
+   one subscript reads the same character CHAR does."
+  (and (symbolp var) var (boundp (quote *cstate*)) (lookup-local var)
+       (%string-type-spec-p (%lexical-declared-type var))
+       t))
+
 (defun string-char-code-ref (expr)
   "(STRING . INDEX) when EXPR is (char-code (schar S I)) or (char-code (char S I)),
    NIL otherwise. That composition is how a string scan is written, and it has a
@@ -2650,7 +3110,14 @@
   (and (consp expr) (eq (car expr) 'char-code) (= (length expr) 2)
        (not (local-function-entry 'char-code))
        (let ((inner (cadr expr)))
-         (and (consp inner) (member (car inner) '(schar char))
-              (= (length inner) 3)
-              (not (local-function-entry (car inner)))
+         (and (consp inner)
+              (or (and (member (car inner) '(schar char))
+                        (= (length inner) 3)
+                        (not (local-function-entry (car inner))))
+                   (and (eq (car inner) 'aref)
+                        (= (length inner) 3)
+                        (not (local-function-entry 'aref))
+                        (%declared-string-var-p (cadr inner)))
+                   (and (eq (car inner) 'aref)
+                        (%aref-of-the-string inner)))
               (cons (cadr inner) (caddr inner))))))

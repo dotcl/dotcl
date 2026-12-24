@@ -23,6 +23,12 @@ public sealed class TokenCharList
         get { if ((uint)i >= (uint)_count) throw new ArgumentOutOfRangeException(nameof(i)); return _items[i]; }
         set { if ((uint)i >= (uint)_count) throw new ArgumentOutOfRangeException(nameof(i)); _items[i] = value; }
     }
+    /// <summary>Empty the list for the next token; a buffer grown past 256 characters is let go.</summary>
+    public void Clear()
+    {
+        _count = 0;
+        if (_items.Length > 256) _items = s_empty;
+    }
     public void Add(TokenChar c)
     {
         if (_count == _items.Length)
@@ -52,6 +58,13 @@ public class Token
     public bool HasEscaped { get; set; }
 
     public int Length => Chars.Count;
+
+    /// <summary>Make the token empty again, for the Reader's one spare token.</summary>
+    internal void Reset()
+    {
+        Chars.Clear();
+        HasEscaped = false;
+    }
 
     // A scratch buffer per thread: turning a token into its string ran through a
     // StringBuilder (object + first chunk + the result) for every symbol and
@@ -103,7 +116,23 @@ public class Token
 
 public class Reader
 {
-    private readonly TextReader _input;
+    // The token a finished read leaves behind: the next one starts from it instead of allocating a Token, its
+    // list and the list's growing arrays for every symbol and number.
+    private Token? _spareToken;
+    private char[]? _stringBuf;
+
+    private Token RentToken()
+    {
+        var t = _spareToken;
+        if (t == null) return new Token();
+        _spareToken = null;
+        t.Reset();
+        return t;
+    }
+
+    private void ReleaseToken(Token t) => _spareToken = t;
+
+    private TextReader _input;
     private int _pushedBack;
     private bool _hasPushback;
     // Multi-char pushback for ReadCharacterLiteral longest-match (must be checked before _pushedBack)
@@ -162,6 +191,10 @@ public class Reader
     /// every newline a Lisp reader macro consumed through the stream (a
     /// docstring read by a readtable's own string reader, for one).</summary>
     public string? LineSource { get; set; }
+
+    /// <summary>The file this reader reads (LOAD and COMPILE-FILE of a source file): named in the
+    /// message of an END-OF-FILE it signals, so a failure inside a chain of systems says which file.</summary>
+    public string? SourceName { get; set; }
     private int _lineScanPos;
     private int _lineScanLine = 1;
 
@@ -182,6 +215,16 @@ public class Reader
     /// <summary>Lisp stream reference for stream-error-stream in error conditions.</summary>
     public LispObject? LispStreamRef { get; set; }
 
+    /// <summary>The numeric argument of the dispatch macro character being read when it
+    /// does not fit an int (the exact integer); null otherwise.</summary>
+    internal LispObject? DispatchArgExact { get; set; }
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int> s_bigLabelKeys = new();
+
+    /// <summary>The key of a #n= / #n# label too large for an int: one negative int per value.</summary>
+    private static int BigLabelKey(LispObject exact)
+        => s_bigLabelKeys.GetOrAdd(exact.ToString()!, _ => -2 - s_bigLabelKeys.Count);
+
     /// <summary>For a caller that reads to find out whether the input is complete
     /// (the REPL): running out of input mid-form is an answer to it, not an
     /// error, so END-OF-FILE is thrown without being signalled.</summary>
@@ -193,6 +236,17 @@ public class Reader
     public Reader(TextReader input)
     {
         _input = input;
+    }
+
+    /// <summary>Continue reading from INPUT after the stream this Reader runs on
+    /// was repositioned (FILE-POSITION on a string input stream swaps in a new text
+    /// reader). Anything held in lookahead belonged to the old position.</summary>
+    internal void Retarget(TextReader input)
+    {
+        _input = input;
+        _hasPushback = false;
+        _inputPrefix = "";
+        _inputPrefixPos = 0;
     }
 
     /// <summary>
@@ -290,6 +344,7 @@ public class Reader
 
     private LispErrorException MakeEndOfFileError(string message)
     {
+        if (SourceName != null) message += " in " + SourceName;
         var err = new LispError(message);
         err.ConditionTypeName = "END-OF-FILE";
         if (LispStreamRef != null) err.StreamErrorStreamRef = LispStreamRef;
@@ -638,7 +693,7 @@ public class Reader
                     ReadChar();
                     if (_readSuppress)
                     {
-                        var token = new Token();
+                        var token = RentToken();
                         token.Chars.Add(new TokenChar((char)ch, false));
                         return AccumulateAndInterpret(rt, token);
                     }
@@ -662,7 +717,7 @@ public class Reader
                         return null; // no value produced; return to caller
                     }
                     // No function registered: treat as constituent (shouldn't happen for standard chars)
-                    var token = new Token();
+                    var token = RentToken();
                     token.Chars.Add(new TokenChar(rt.ApplyCase((char)ch), false));
                     return AccumulateAndInterpret(rt, token);
                 }
@@ -673,7 +728,7 @@ public class Reader
                     ReadChar(); // consume '\'
                     int next = ReadChar();
                     if (next == -1) throw MakeEndOfFileError("EOF after single escape");
-                    var token = new Token();
+                    var token = RentToken();
                     token.HasEscaped = true;
                     token.Chars.Add(new TokenChar((char)next, true));
                     return AccumulateAndInterpret(rt, token);
@@ -685,7 +740,7 @@ public class Reader
                     // After step 9, continue with step 8 (even multiple escapes)
                     // so that |pkg|::sym is read as a single token.
                     ReadChar(); // consume '|'
-                    var token = new Token();
+                    var token = RentToken();
                     token.HasEscaped = true;
                     AccumulateStep9(rt, token);
                     return AccumulateAndInterpret(rt, token);
@@ -698,7 +753,7 @@ public class Reader
                     // CLHS 2.1.4.2: characters with invalid constituent trait signal reader-error
                     if (!_readSuppress && HasInvalidConstituentTrait((char)ch))
                         throw MakeReaderError($"Character {(char)ch} (code {ch}) has invalid constituent trait");
-                    var token = new Token();
+                    var token = RentToken();
                     token.Chars.Add(new TokenChar(rt.ApplyCase((char)ch), false));
                     return AccumulateAndInterpret(rt, token);
                 }
@@ -717,7 +772,9 @@ public class Reader
     {
         AccumulateStep8(rt, token);
         if (rt.Case == ReadtableCase.Invert) ApplyInvertCase(token);
-        return InterpretToken(token);
+        var interpreted = InterpretToken(token);
+        ReleaseToken(token);
+        return interpreted;
     }
 
     /// <summary>
@@ -922,7 +979,8 @@ public class Reader
         // Column of the opening paren (already consumed, so it sits at Position-1).
         int startCol = Position - _lineStartPos;
         int openLine = _line;
-        var items = new List<LispObject>();
+        // The elements are chained as they come: no List<T> and its growing arrays per list.
+        Cons? head = null, tail = null;
         LispObject? dotCdr = null;
 
         while (true)
@@ -947,7 +1005,7 @@ public class Reader
                 if (IsTerminating(next))
                 {
                     // Consing dot
-                    if (items.Count == 0 && !_readSuppress) throw MakeReaderError("Dot at start of list");
+                    if (head == null && !_readSuppress) throw MakeReaderError("Dot at start of list");
                     dotCdr = Read();
                     // Skip any no-value reader macros (e.g., #-feature skipped-form)
                     // before expecting ')'. CLHS allows reader macros to produce no token.
@@ -974,13 +1032,21 @@ public class Reader
             // Read next element: ReadStep1 may return null for skipped forms (#+ etc.)
             var item = ReadStep1();
             if (item != null)
-                items.Add(item);
+            {
+                var cell = new Cons(item, Nil.Instance);
+                if (tail == null) head = cell; else tail.Cdr = cell;
+                tail = cell;
+            }
             // If null, loop back to check for ')' again
         }
 
-        LispObject result = dotCdr ?? Nil.Instance;
-        for (int i = items.Count - 1; i >= 0; i--)
-            result = new Cons(items[i], result);
+        LispObject result;
+        if (head == null) result = dotCdr ?? Nil.Instance;
+        else
+        {
+            if (dotCdr != null) tail!.Cdr = dotCdr;
+            result = head;
+        }
 
         // Source-map the outer cons to the form's span, opening paren through the
         // char past the closing paren (no-op unless a debug build has tracking on).
@@ -1264,26 +1330,37 @@ public class Reader
         if (s_backquoteLevel == 0 && !_readSuppress)
             throw MakeReaderError("Comma is not inside a backquote");
         var ch = Peek();
-        if (ch == '@')
+        // What follows a comma is read one backquote level out (CLHS 2.4.6): a comma in it with no
+        // backquote left outside is an error, as in `,,a.
+        s_backquoteLevel--;
+        try
         {
-            ReadChar();
-            var form = Read();
-            return MakeList(Startup.UNQUOTE_SPLICING, form);
+            if (ch == '@')
+            {
+                ReadChar();
+                var form = Read();
+                return MakeList(Startup.UNQUOTE_SPLICING, form);
+            }
+            if (ch == '.')
+            {
+                ReadChar();
+                var form = Read();
+                return MakeList(Startup.UNQUOTE_NSPLICING, form);
+            }
+            var expr = Read();
+            return MakeList(Startup.Sym("UNQUOTE"), expr);
         }
-        if (ch == '.')
-        {
-            ReadChar();
-            var form = Read();
-            return MakeList(Startup.UNQUOTE_NSPLICING, form);
-        }
-        var expr = Read();
-        return MakeList(Startup.Sym("UNQUOTE"), expr);
+        finally { s_backquoteLevel++; }
     }
 
     /// <summary>Reader macro function for " (CLHS 2.4.5).</summary>
     internal LispObject ReadString(char _triggerChar)
     {
-        var sb = new StringBuilder();
+        // The characters go to a buffer the Reader keeps (taken while this string is read, so a nested read on
+        // this Reader would use its own): no StringBuilder and its chunks for every string.
+        var buf = _stringBuf ?? new char[64];
+        _stringBuf = null;
+        int n = 0;
         var rt = GetCurrentReadtable();
         int openLine = _line, openCol = Position - _lineStartPos;
 
@@ -1299,15 +1376,14 @@ public class Reader
                 // to be included literally, regardless of what it is.
                 ch = ReadChar();
                 if (ch == -1) throw MakeEndOfFileError("Unterminated string escape");
-                sb.Append((char)ch);
             }
-            else
-            {
-                sb.Append((char)ch);
-            }
+            if (n == buf.Length) System.Array.Resize(ref buf, n * 2);
+            buf[n++] = (char)ch;
         }
 
-        return new LispString(sb.ToString());
+        var text = new string(buf, 0, n);
+        if (buf.Length <= 4096) _stringBuf = buf;
+        return new LispString(text);
     }
 
     // ReadHash is no longer needed: '#' is handled via DispatchMacro + dispatch table.
@@ -2037,31 +2113,6 @@ public class Reader
         }
     }
 
-    /// <summary>#m1.50 or #m"1.50": read a first-class CLR decimal, scale preserved.
-    /// The token form is base-independent (unlike a `1.50m` suffix, whose `m` would be a
-    /// digit at *read-base* >= 23); the string form is handy for programmatic scales.</summary>
-    internal LispObject ReadDecimal()
-    {
-        string tok;
-        if (Peek() == '"')
-        {
-            var s = Read();
-            if (_readSuppress) return Nil.Instance;
-            if (s is not LispString ls)
-                throw MakeReaderError("#m: expected a decimal string");
-            tok = ls.Value;
-        }
-        else
-        {
-            tok = ReadTokenString();
-            if (_readSuppress) return Nil.Instance;
-        }
-        if (!decimal.TryParse(tok, System.Globalization.NumberStyles.Float,
-                System.Globalization.CultureInfo.InvariantCulture, out var d))
-            throw MakeReaderError($"#m: invalid decimal literal: {tok}");
-        return new LispDecimal(d);
-    }
-
     private static BigInteger ParseIntegerRadix(string token, int radix)
     {
         bool negative = false;
@@ -2125,10 +2176,15 @@ public class Reader
         // Skip number parsing when token has escaped chars;
         // in CL, |123| is a symbol named "123", not the number 123.
         if (!token.HasEscaped && TryParseNumber(tokenStr, out var number))
+        {
+            ReleaseToken(token);
             return number;
+        }
 
         // It's a symbol
-        return ParseSymbol(token, tokenStr);
+        var symbol = ParseSymbol(token, tokenStr);
+        ReleaseToken(token);
+        return symbol;
     }
 
     /// <summary>
@@ -2137,7 +2193,7 @@ public class Reader
     /// </summary>
     private Token ReadToken()
     {
-        var token = new Token();
+        var token = RentToken();
         bool inEscape = false; // inside |...| (odd multiple escapes = step 9)
 
         while (true)
@@ -2214,6 +2270,13 @@ public class Reader
         if (token.Length == 0) return false;
 
         int readBase = GetReadBase();
+        // In base 10 a number starts with a digit, a sign or a dot; any other first character is a symbol, and
+        // none of the shapes below (ratio, float, decimal) can match it.
+        if (readBase == 10)
+        {
+            char c0 = token[0];
+            if (!((c0 >= '0' && c0 <= '9') || c0 == '+' || c0 == '-' || c0 == '.')) return false;
+        }
         // The commonest token: an optional sign and up to 18 decimal digits, in base 10.
         if (readBase == 10 && token.Length <= 19)
         {
@@ -2289,6 +2352,12 @@ public class Reader
             catch { }
         }
 
+        // Decimal: [sign] digit* . digit* m [sign] digit+ . The point is required, so no *READ-BASE*
+        // can make the token an integer (M is a digit from base 23), and the digits are always
+        // base 10. A token of this shape that is not a decimal that fits is a reader error.
+        if (upper.IndexOf('M') > 0 && upper.IndexOf('.') >= 0 && TryParseDecimalLiteral(upper, token, out result))
+            return true;
+
         // Float with exponent markers: d, f, s, l, e
         // Floats are always base 10 per CLHS
         if (HasExponentMarker(upper))
@@ -2301,6 +2370,17 @@ public class Reader
         // Floats are always base 10 per CLHS
         if (upper.Contains('.') && !upper.EndsWith('.'))
         {
+            // A single-float is parsed straight to a float, as TryParseFloat does for a token with an
+            // exponent marker: through a double a decimal just above a halfway point rounds twice.
+            if (!IsDefaultFloatDouble()
+                && float.TryParse(token, System.Globalization.NumberStyles.Float,
+                    System.Globalization.CultureInfo.InvariantCulture, out var sv))
+            {
+                if (float.IsInfinity(sv))
+                    throw MakeReaderError($"Float overflow in token: {token}");
+                result = new SingleFloat(sv);
+                return true;
+            }
             if (double.TryParse(token, System.Globalization.NumberStyles.Float,
                     System.Globalization.CultureInfo.InvariantCulture, out var dv))
             {
@@ -2311,6 +2391,53 @@ public class Reader
         }
 
         return false;
+    }
+
+    /// <summary>The decimal literal [sign] digit* . digit* M [sign] digit+ (TOKEN upper-cased).
+    /// The value is the mantissa times 10 to the exponent; the scale is the number of fraction
+    /// digits less the exponent, never below 0, so 1.50M0 keeps its trailing zero (scale 2) and
+    /// 1.50M1 is 15.0 (scale 1). A value that does not fit a System.Decimal, or a scale over 28
+    /// (digits would be lost), is a reader error.</summary>
+    private bool TryParseDecimalLiteral(string upper, string token, out Number result)
+    {
+        result = null!;
+        int i = 0, n = upper.Length;
+        bool neg = false;
+        if (upper[i] == '+' || upper[i] == '-') { neg = upper[i] == '-'; i++; }
+        int intStart = i;
+        while (i < n && upper[i] >= '0' && upper[i] <= '9') i++;
+        int intDigits = i - intStart;
+        if (i >= n || upper[i] != '.') return false;
+        i++;
+        int fracStart = i;
+        while (i < n && upper[i] >= '0' && upper[i] <= '9') i++;
+        int fracDigits = i - fracStart;
+        if (intDigits + fracDigits == 0) return false;
+        if (i >= n || upper[i] != 'M') return false;
+        i++;
+        bool expNeg = false;
+        if (i < n && (upper[i] == '+' || upper[i] == '-')) { expNeg = upper[i] == '-'; i++; }
+        int expStart = i;
+        while (i < n && upper[i] >= '0' && upper[i] <= '9') i++;
+        if (i != n || i == expStart) return false;
+        string mantDigits = upper.Substring(intStart, intDigits) + upper.Substring(fracStart, fracDigits);
+        BigInteger mant = BigInteger.Parse(mantDigits, System.Globalization.CultureInfo.InvariantCulture);
+        if (!BigInteger.TryParse(upper.Substring(expStart), System.Globalization.NumberStyles.None,
+                System.Globalization.CultureInfo.InvariantCulture, out var expAbs) || expAbs > 1000)
+            throw MakeReaderError($"Decimal exponent out of range: {token}");
+        int exp = (int)expAbs * (expNeg ? -1 : 1);
+        int scale = fracDigits - exp;
+        if (scale < 0) { mant *= BigInteger.Pow(10, -scale); scale = 0; }
+        if (scale > 28)
+            throw MakeReaderError($"Decimal literal would lose digits (scale over 28): {token}");
+        if (mant > (BigInteger.One << 96) - 1)
+            throw MakeReaderError($"Decimal literal out of range: {token}");
+        var words = new uint[3];
+        var bytes = mant.ToByteArray();
+        for (int b = 0; b < bytes.Length && b < 12; b++)
+            words[b / 4] |= (uint)bytes[b] << (8 * (b % 4));
+        result = new LispDecimal(new decimal((int)words[0], (int)words[1], (int)words[2], neg && !mant.IsZero, (byte)scale));
+        return true;
     }
 
     private static bool IsAllDigits(string s)
@@ -2666,22 +2793,46 @@ public class Reader
 
         // Read optional numeric argument
         int numArg = -1;
+        DispatchArgExact = null;
+        bool argOverflow = false;
         if (char.IsDigit((char)ch))
         {
-            numArg = ch - '0';
+            // The digits are an exact integer; a value past int.MaxValue is kept in
+            // DispatchArgExact for a user function, and numArg saturates.
+            var exact = new System.Numerics.BigInteger(ch - '0');
             ch = ReadChar();
             while (ch != -1 && char.IsDigit((char)ch))
             {
-                unchecked { numArg = numArg * 10 + (ch - '0'); }
+                exact = exact * 10 + (ch - '0');
                 ch = ReadChar();
             }
             if (ch == -1) throw MakeEndOfFileError($"EOF in {dispChar} dispatch");
+            if (exact > int.MaxValue)
+            {
+                argOverflow = true;
+                numArg = int.MaxValue;
+                DispatchArgExact = Bignum.MakeInteger(exact);
+            }
+            else numArg = (int)exact;
         }
 
         var subChar = CharCase.SimpleUpper((char)ch);
         var fn = rt.GetDispatchMacroCharacter(dispChar, subChar);
         if (fn != null)
+        {
+            if (argOverflow && rt.GetLispDispatchMacroFunction(dispChar, subChar) == null && dispChar == '#')
+            {
+                // A label of the built-in #= and ## is an exact integer of any size: it is
+                // given a key of its own (a negative int, which no label in range has).
+                if (subChar == '=' || subChar == '#')
+                    numArg = BigLabelKey(DispatchArgExact!);
+                // The other built-in readers that take the numeric argument (a vector or
+                // array length, a radix) cannot use one this large.
+                else if (!_readSuppress && "(*ARU".IndexOf(subChar) >= 0)
+                    throw MakeReaderError($"The numeric argument of {dispChar}{subChar} is too large");
+            }
             return fn(this, (char)ch, numArg);
+        }
 
         // CLHS 2.4.8: whitespace and non-constituent sub-characters are always invalid,
         // even in suppress mode (CLHS 2.4.8.20)
@@ -2753,8 +2904,6 @@ public class Reader
         rt.SetDispatchMacroCharacter('#', 'P', (r, c, n) => r.ReadPathnameShorthand());
         rt.SetDispatchMacroCharacter('#', 'R', (r, c, n) => r.ReadRadixNumber(n));
         rt.SetDispatchMacroCharacter('#', 'S', (r, c, n) => r.ReadStructureLiteral());
-        // #m<token> / #m"<string>": a first-class CLR decimal, scale preserved (dotcl).
-        rt.SetDispatchMacroCharacter('#', 'M', (r, c, n) => r.ReadDecimal());
         rt.SetDispatchMacroCharacter('#', 'X', (r, c, n) => r.ReadRadixNumber(16));
         // CLHS: #) and #< signal error
         rt.SetDispatchMacroCharacter('#', ')', (r, c, n) =>

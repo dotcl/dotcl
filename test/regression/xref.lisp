@@ -256,3 +256,17 @@
         (count "%XREF-T-CALLEE-B" (mapcar #'symbol-name (dotcl:who-is-called-by '%xref-t-twice))
                :test #'string=))
   (1 1))
+
+;;; Packed registrations are read back in one batch: the callers and callees come
+;;; out as the symbols they were packed from, in the package they were packed in.
+(deftest-compiled-only xref-packed-batch-reads-back
+  (let ((pack (find-symbol "%XREF-PACK" "DOTCL.CIL-COMPILER"))
+        (callee 'cl-user::%xref-t-batch-callee))
+    (dotimes (i 3)
+      (funcall (find-symbol "%XREF-NOTE" "DOTCL") (funcall pack (intern (format nil "%XREF-T-BATCH-CALLER-~D" i) "CL-USER")
+                                 (list callee)
+                                 nil)))
+    (list (sort (mapcar #'symbol-name (dotcl:who-calls callee)) #'string<)
+          (mapcar #'symbol-name (dotcl:who-is-called-by 'cl-user::%xref-t-batch-caller-1))))
+  (("%XREF-T-BATCH-CALLER-0" "%XREF-T-BATCH-CALLER-1" "%XREF-T-BATCH-CALLER-2")
+   ("%XREF-T-BATCH-CALLEE")))

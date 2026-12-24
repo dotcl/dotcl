@@ -224,8 +224,9 @@
         (%sse-has "ROW-MAJOR-AREF" #'%sse-rma-local))
   (t nil t nil nil nil t nil))
 
-;; Rank 2 and an undeclared slot stay on the full call.
+;; Rank 2 and an undeclared slot do not take the element path: they call the direct row-major entry
+;; (Runtime.RowMajorAref, with a raw subscript RowMajorArefL), no longer the registered function.
 (deftest-emitting-only struct-slot-element-entries.sil-row-major-aref-generic
-  (list (%sse-has "ROW-MAJOR-AREF" #'%sse-rma-m2)
-        (%sse-has "ROW-MAJOR-AREF" #'%sse-rma-any))
+  (list (%sse-has "RowMajorAref" (function %sse-rma-m2))
+        (%sse-has "RowMajorAref" (function %sse-rma-any)))
   (t t))

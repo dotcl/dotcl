@@ -119,6 +119,15 @@ public static partial class Runtime
         throw new LispErrorException(new LispTypeError($"{fname}: not a bit-array", obj));
     }
 
+    /// <summary>The type a second bit array or a result array must have next to A: (ARRAY BIT (d1 d2 ...)).</summary>
+    private static LispObject BitArrayTypeLike(LispVector a)
+    {
+        var dims = new LispObject[a.Rank];
+        var d = a.Dimensions;
+        for (int i = 0; i < dims.Length; i++) dims[i] = Fixnum.Make(d[i]);
+        return List(Startup.Sym("ARRAY"), Startup.Sym("BIT"), List(dims));
+    }
+
     private static bool SameBitDimensions(LispVector x, LispVector y)
     {
         if (x.Rank != y.Rank) return false;
@@ -136,13 +145,13 @@ public static partial class Runtime
         var a2 = GetBitArray(args[1], fname);
         int size = a1.Capacity;
         if (a2.Capacity != size || !SameBitDimensions(a1, a2))
-            throw new LispErrorException(new LispTypeError($"{fname}: arrays must have the same dimensions", args[1]));
+            throw new LispErrorException(new LispTypeError($"{fname}: arrays must have the same dimensions", args[1], BitArrayTypeLike(a1)));
         LispVector result;
         if (args.Length >= 3 && args[2] is LispVector rv && rv.IsBitVector)
         {
             // The result array has the dimensions of the arguments (CLHS bit-and).
             if (rv.Capacity != size || !SameBitDimensions(rv, a1))
-                throw new LispErrorException(new LispTypeError($"{fname}: the result array has other dimensions than the arguments", rv));
+                throw new LispErrorException(new LispTypeError($"{fname}: the result array has other dimensions than the arguments", rv, BitArrayTypeLike(a1)));
             result = rv;
         }
         else if (args.Length >= 3 && args[2] is T)
@@ -216,7 +225,7 @@ public static partial class Runtime
         if (args.Length >= 2 && args[1] is LispVector rv && rv.IsBitVector)
         {
             if (rv.Capacity != size || !SameBitDimensions(rv, a1))
-                throw new LispErrorException(new LispTypeError($"{fname}: the result array has other dimensions than the argument", rv));
+                throw new LispErrorException(new LispTypeError($"{fname}: the result array has other dimensions than the argument", rv, BitArrayTypeLike(a1)));
             result = rv;
         }
         else if (args.Length >= 2 && args[1] is T)
@@ -449,6 +458,11 @@ public static partial class Runtime
         throw new LispErrorException(new LispTypeError("(SETF CHAR): not a string", str, Startup.Sym("STRING")));
     }
 
+    /// <summary>The code of the character VALUE, or -1 when it is no character: what a store into a
+    /// hoisted char[] buffer tests before it stores (a code above 65535 or -1 takes the helper).</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    public static long CharCodeOrMinus1(LispObject value) => value is LispChar c ? c.Value : -1;
+
     /// <summary>(SETF CHAR) with the subscript already an int64. A simple string
     /// within bounds and a character value is written directly; every other
     /// case, errors included, is CharSet's, so the answers and the conditions
@@ -516,6 +530,23 @@ public static partial class Runtime
         return true;
     }
 
+    /// <summary>(SETF (CHAR STR INDEX) (CODE-CHAR CODE)) with CODE any object: the same fast store
+    /// for a fixnum code below 65536, otherwise CHAR-SET of what CODE-CHAR answers (its error included).</summary>
+    public static LispObject CharSetCodeObjL(LispObject str, long index, LispObject code)
+    {
+        if (code is Fixnum f && (ulong)f.Value <= char.MaxValue && str is LispString s && CharStoreFast(s, index, (char)f.Value))
+            return LispChar.Make((char)f.Value);
+        return CharSetL(str, index, CodeChar(code));
+    }
+
+    /// <summary>CharSetCodeObjL for a caller that drops the value.</summary>
+    public static void CharSetCodeObjVoidL(LispObject str, long index, LispObject code)
+    {
+        if (code is Fixnum f && (ulong)f.Value <= char.MaxValue && str is LispString s && CharStoreFast(s, index, (char)f.Value))
+            return;
+        CharSetL(str, index, CodeChar(code));
+    }
+
     /// <summary>CODE-CHAR of an int64: the character for a code in range, NIL
     /// from char-code-limit up, and CodeChar's error for a negative code.</summary>
     [System.Runtime.CompilerServices.MethodImpl(
@@ -576,12 +607,18 @@ public static partial class Runtime
     }
 
     /// <summary>VECTOR-POP: the fill pointer goes down by one and the element there is the value.</summary>
+    /// <summary>The type a vector must have for VECTOR-POP, VECTOR-PUSH, FILL-POINTER and friends:
+    /// the EXPECTED-TYPE of the TYPE-ERROR they signal for a vector without a fill pointer.</summary>
+    internal static LispObject FillPointerVectorType() =>
+        List(Startup.Sym("AND"), Startup.Sym("VECTOR"),
+             List(Startup.Sym("SATISFIES"), Startup.Sym("ARRAY-HAS-FILL-POINTER-P")));
+
     public static LispObject VectorPop1(LispObject array)
     {
         if (array is not LispVector vec)
-            throw new LispErrorException(new LispTypeError("VECTOR-POP: not a vector with fill pointer", array));
+            throw new LispErrorException(new LispTypeError("VECTOR-POP: not a vector with fill pointer", array, FillPointerVectorType()));
         if (!vec.HasFillPointer)
-            throw new LispErrorException(new LispTypeError("VECTOR-POP: vector has no fill pointer", array));
+            throw new LispErrorException(new LispTypeError("VECTOR-POP: vector has no fill pointer", array, FillPointerVectorType()));
         if (vec.Length == 0)
             throw new LispErrorException(new LispError("VECTOR-POP: vector is empty"));
         int newLen = vec.Length - 1;
@@ -603,7 +640,11 @@ public static partial class Runtime
             v.SetFillPointer((int)f.Value);
             return fp;
         }
-        throw new LispErrorException(new LispTypeError("(SETF FILL-POINTER): invalid arguments", vec));
+        // The new value is what is wrong when the vector has a fill pointer; otherwise the vector is.
+        if (vec is LispVector { HasFillPointer: true })
+            throw new LispErrorException(new LispTypeError("(SETF FILL-POINTER): the new fill pointer is not an integer", fp, Startup.Sym("UNSIGNED-BYTE")));
+        throw new LispErrorException(new LispTypeError("(SETF FILL-POINTER): invalid arguments", vec,
+            List(Startup.Sym("AND"), Startup.Sym("VECTOR"), List(Startup.Sym("SATISFIES"), Startup.Sym("ARRAY-HAS-FILL-POINTER-P")))));
     }
 
     // The first non-character among the two arguments, named with its value.
@@ -685,7 +726,10 @@ public static partial class Runtime
     // Bool-returning forms of the predicates above, which compile-if fuses into a branch
     // (no T / NIL object and no unwrap of a values bundle in between).
     // CHAR=, CHAR/= and (EQL x #\c) as bool calls for compile-if to fuse into a branch.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     public static bool IsTrueCharEq(LispObject a, LispObject b)
+        => a is LispChar ca && b is LispChar cb ? ca.Value == cb.Value : IsTrueCharEqSlow(a, b);
+    private static bool IsTrueCharEqSlow(LispObject a, LispObject b)
     {
         a = Primary(a); b = Primary(b);
         if (a is LispChar ca && b is LispChar cb) return ca.Value == cb.Value;
@@ -697,6 +741,14 @@ public static partial class Runtime
         if (a is LispChar ca && b is LispChar cb) return ca.Value != cb.Value;
         throw CharCmpError("CHAR/=", a, b);
     }
+    // The codes of a character comparison the compiler makes without building the characters: the case fold
+    // CHAR-EQUAL uses, and the CHAR-UPCASE / CHAR-DOWNCASE maps, on a raw code.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    public static long FoldCodeL(long code) => CharCase.Fold((char)code);
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    public static long UpcaseCodeL(long code) => CharCase.Upcase((char)code);
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    public static long DowncaseCodeL(long code) => CharCase.Downcase((char)code);
     // CHAR-EQUAL / CHAR-NOT-EQUAL (two arguments) as bool calls: the same fold as CharEqualCI.
     public static bool IsTrueCharEqualCI(LispObject a, LispObject b)
     {
@@ -722,6 +774,54 @@ public static partial class Runtime
     public static bool IsTrueCharGe(LispObject a, LispObject b)
     { a = Primary(a); b = Primary(b); if (a is LispChar x && b is LispChar y) return x.Value >= y.Value; throw CharCmpError("CHAR>=", a, b); }
 
+    // (CHAR<= lo x hi) with character literals at both ends: one test of the code against the range.
+    // LO and HI are the codes of the inclusive range (the caller has already turned CHAR< into it).
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    public static bool IsTrueCharBetweenCode(LispObject a, int lo, int hi)
+        => a is LispChar c ? (uint)(c.Value - lo) <= (uint)(hi - lo) : IsTrueCharBetweenSlow(a, lo, hi);
+    private static bool IsTrueCharBetweenSlow(LispObject a, int lo, int hi)
+    {
+        a = Primary(a);
+        if (a is LispChar c) return (uint)(c.Value - lo) <= (uint)(hi - lo);
+        throw CharChainError("CHAR<=", a);
+    }
+    // The same test for a code the compiler already has as an integer.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    public static bool CodeBetween(long code, int lo, int hi) => (ulong)(code - lo) <= (ulong)(long)(hi - lo);
+
+    // CHAR< CHAR> CHAR<= CHAR>= of an operand and a character literal (the literal as its code).
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    public static bool IsTrueCharLtCode(LispObject a, int code) => a is LispChar c ? c.Value < code : IsTrueCharCmpCodeSlow(a, code, 0);
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    public static bool IsTrueCharGtCode(LispObject a, int code) => a is LispChar c ? c.Value > code : IsTrueCharCmpCodeSlow(a, code, 1);
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    public static bool IsTrueCharLeCode(LispObject a, int code) => a is LispChar c ? c.Value <= code : IsTrueCharCmpCodeSlow(a, code, 2);
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    public static bool IsTrueCharGeCode(LispObject a, int code) => a is LispChar c ? c.Value >= code : IsTrueCharCmpCodeSlow(a, code, 3);
+    private static bool IsTrueCharCmpCodeSlow(LispObject a, int code, int kind)
+    {
+        a = Primary(a);
+        if (a is LispChar c)
+            return kind switch { 0 => c.Value < code, 1 => c.Value > code, 2 => c.Value <= code, _ => c.Value >= code };
+        throw CharCmpError(kind switch { 0 => "CHAR<", 1 => "CHAR>", 2 => "CHAR<=", _ => "CHAR>=" }, a, LispChar.Make((char)code));
+    }
+    // The literal first: (CHAR< lit x) and so on; an error names the operator as written and the operands in order.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    public static bool IsTrueCharCodeLt(LispObject a, int code) => a is LispChar c ? code < c.Value : IsTrueCharCodeCmpSlow(code, a, 0);
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    public static bool IsTrueCharCodeGt(LispObject a, int code) => a is LispChar c ? code > c.Value : IsTrueCharCodeCmpSlow(code, a, 1);
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    public static bool IsTrueCharCodeLe(LispObject a, int code) => a is LispChar c ? code <= c.Value : IsTrueCharCodeCmpSlow(code, a, 2);
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    public static bool IsTrueCharCodeGe(LispObject a, int code) => a is LispChar c ? code >= c.Value : IsTrueCharCodeCmpSlow(code, a, 3);
+    private static bool IsTrueCharCodeCmpSlow(int code, LispObject a, int kind)
+    {
+        a = Primary(a);
+        if (a is LispChar c)
+            return kind switch { 0 => code < c.Value, 1 => code > c.Value, 2 => code <= c.Value, _ => code >= c.Value };
+        throw CharCmpError(kind switch { 0 => "CHAR<", 1 => "CHAR>", 2 => "CHAR<=", _ => "CHAR>=" }, LispChar.Make((char)code), a);
+    }
+
     private static void CharChainCheck(string op, LispObject a, LispObject b, LispObject c)
     {
         if (a is not LispChar) throw CharChainError(op, a);
@@ -731,19 +831,24 @@ public static partial class Runtime
     private static LispErrorException CharChainError(string op, LispObject o)
         => new LispErrorException(new LispTypeError($"{op}: not a character", o, Startup.Sym("CHARACTER")));
     public static bool IsTrueCharEq3(LispObject a, LispObject b, LispObject c)
-    { a = Primary(a); b = Primary(b); c = Primary(c); CharChainCheck("CHAR=", a, b, c);
+    { if (a is LispChar fa && b is LispChar fb && c is LispChar fc) return fa.Value == fb.Value && fb.Value == fc.Value;
+      a = Primary(a); b = Primary(b); c = Primary(c); CharChainCheck("CHAR=", a, b, c);
       char x = ((LispChar)a).Value, y = ((LispChar)b).Value, z = ((LispChar)c).Value; return x == y && y == z; }
     public static bool IsTrueCharLt3(LispObject a, LispObject b, LispObject c)
-    { a = Primary(a); b = Primary(b); c = Primary(c); CharChainCheck("CHAR<", a, b, c);
+    { if (a is LispChar fa && b is LispChar fb && c is LispChar fc) return fa.Value < fb.Value && fb.Value < fc.Value;
+      a = Primary(a); b = Primary(b); c = Primary(c); CharChainCheck("CHAR<", a, b, c);
       char x = ((LispChar)a).Value, y = ((LispChar)b).Value, z = ((LispChar)c).Value; return x < y && y < z; }
     public static bool IsTrueCharGt3(LispObject a, LispObject b, LispObject c)
-    { a = Primary(a); b = Primary(b); c = Primary(c); CharChainCheck("CHAR>", a, b, c);
+    { if (a is LispChar fa && b is LispChar fb && c is LispChar fc) return fa.Value > fb.Value && fb.Value > fc.Value;
+      a = Primary(a); b = Primary(b); c = Primary(c); CharChainCheck("CHAR>", a, b, c);
       char x = ((LispChar)a).Value, y = ((LispChar)b).Value, z = ((LispChar)c).Value; return x > y && y > z; }
     public static bool IsTrueCharLe3(LispObject a, LispObject b, LispObject c)
-    { a = Primary(a); b = Primary(b); c = Primary(c); CharChainCheck("CHAR<=", a, b, c);
+    { if (a is LispChar fa && b is LispChar fb && c is LispChar fc) return fa.Value <= fb.Value && fb.Value <= fc.Value;
+      a = Primary(a); b = Primary(b); c = Primary(c); CharChainCheck("CHAR<=", a, b, c);
       char x = ((LispChar)a).Value, y = ((LispChar)b).Value, z = ((LispChar)c).Value; return x <= y && y <= z; }
     public static bool IsTrueCharGe3(LispObject a, LispObject b, LispObject c)
-    { a = Primary(a); b = Primary(b); c = Primary(c); CharChainCheck("CHAR>=", a, b, c);
+    { if (a is LispChar fa && b is LispChar fb && c is LispChar fc) return fa.Value >= fb.Value && fb.Value >= fc.Value;
+      a = Primary(a); b = Primary(b); c = Primary(c); CharChainCheck("CHAR>=", a, b, c);
       char x = ((LispChar)a).Value, y = ((LispChar)b).Value, z = ((LispChar)c).Value; return x >= y && y >= z; }
     // The three-operand chains where the answer is the object: T or NIL.
     public static LispObject CharEq3(LispObject a, LispObject b, LispObject c) => IsTrueCharEq3(a, b, c) ? T.Instance : Nil.Instance;
@@ -753,14 +858,27 @@ public static partial class Runtime
     public static LispObject CharGe3(LispObject a, LispObject b, LispObject c) => IsTrueCharGe3(a, b, c) ? T.Instance : Nil.Instance;
 
     // The same tests against a character literal, whose code is an immediate.
-    public static bool IsTrueEqlCode(LispObject a, int code) => Primary(a) is LispChar c && c.Value == code;
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    public static bool IsTrueEqlCode(LispObject a, int code)
+        => a is LispChar fc ? fc.Value == code : IsTrueEqlCodeSlow(a, code);
+    private static bool IsTrueEqlCodeSlow(LispObject a, int code) => Primary(a) is LispChar c && c.Value == code;
+    // EQL against a fixnum literal that fits an int: the literal is an immediate, no second object.
+    public static bool IsTrueEqlInt(LispObject a, int v) => Primary(a) is Fixnum f && f.Value == v;
+    // The character test is inline; a value that is not a character (a multiple-values return to unwrap, or
+    // an error) takes the out-of-line arm.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     public static bool IsTrueCharEqCode(LispObject a, int code)
+        => a is LispChar fc ? fc.Value == code : IsTrueCharEqCodeSlow(a, code);
+    private static bool IsTrueCharEqCodeSlow(LispObject a, int code)
     {
         a = Primary(a);
         if (a is LispChar c) return c.Value == code;
         throw CharCmpError("CHAR=", a, LispChar.Make((char)code));
     }
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     public static bool IsTrueCharNeCode(LispObject a, int code)
+        => a is LispChar fc ? fc.Value != code : IsTrueCharNeCodeSlow(a, code);
+    private static bool IsTrueCharNeCodeSlow(LispObject a, int code)
     {
         a = Primary(a);
         if (a is LispChar c) return c.Value != code;
@@ -825,6 +943,9 @@ public static partial class Runtime
     public static LispObject HashWalkNext(LispObject walk)
         => ((HashTableWalk)walk).MoveNext() ? T.Instance : Nil.Instance;
 
+    // The same step, as the bool a branch on it wants (no T / NIL to make and test).
+    public static bool IsTrueHashWalkNext(LispObject walk) => ((HashTableWalk)walk).MoveNext();
+
     public static LispObject HashWalkKey(LispObject walk) => ((HashTableWalk)walk).Key;
 
     public static LispObject HashWalkValue(LispObject walk) => ((HashTableWalk)walk).Value;
@@ -846,12 +967,69 @@ public static partial class Runtime
 
     internal const int BaseCharCodeLimit = 128;
 
+    /// <summary>Counts the (MAKE-STRING n :ELEMENT-TYPE 'CHARACTER / 'BASE-CHAR) calls taken by the three-argument
+    /// direct entry; a test reads it.</summary>
+    [ThreadStatic] public static long MakeStringElementTypeHits;
+
+    private sealed class MakeStringAliasEntry
+    {
+        internal readonly Symbol Alias; internal readonly int Epoch; internal readonly int Kind;
+        internal MakeStringAliasEntry(Symbol alias, int epoch, int kind) { Alias = alias; Epoch = epoch; Kind = kind; }
+    }
+    private static readonly MakeStringAliasEntry?[] s_makeStringAlias = new MakeStringAliasEntry?[32];
+
+    /// <summary>For a symbol outside COMMON-LISP used as MAKE-STRING's :ELEMENT-TYPE: 1 when it names a type that is
+    /// CHARACTER, 2 when it is BASE-CHAR, 0 for anything else (the general path then checks it and signals). Kept per
+    /// symbol and DEFTYPE epoch, so a redefined alias is looked at again.</summary>
+    internal static int MakeStringAliasKind(Symbol alias)
+    {
+        int epoch = System.Threading.Volatile.Read(ref TypeExpanderEpoch);
+        int slot = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(alias) & 31;
+        var e = System.Threading.Volatile.Read(ref s_makeStringAlias[slot]);
+        if (e != null && ReferenceEquals(e.Alias, alias) && e.Epoch == epoch) return e.Kind;
+        int kind = 0;
+        try
+        {
+            if (SubtypepClean(alias, Startup.Sym("CHARACTER")) is not Nil)
+                kind = ParseElementTypeName(alias) == "BASE-CHAR" ? 2 : 1;
+        }
+        catch (LispErrorException) { kind = 0; }
+        System.Threading.Volatile.Write(ref s_makeStringAlias[slot], new MakeStringAliasEntry(alias, epoch, kind));
+        return kind;
+    }
+
+    /// <summary>Base strings made by MakeBaseString in one block (read by a test).</summary>
+    [ThreadStatic] public static long BaseStringBulkCopies;
+
     internal static LispVector MakeBaseString(string chars)
     {
         var v = new LispVector(chars.Length, Nil.Instance, "BASE-CHAR");
+        // The characters are checked in one pass and copied as a block; the first one that is not a base character
+        // is reported exactly as the character-at-a-time loop below does.
+        if (v._numKind == 7 && v._numData is char[] dst && dst.Length == chars.Length)
+        {
+            int bad = FirstNonBaseChar(chars);
+            if (bad < 0)
+            {
+                chars.CopyTo(0, dst, 0, chars.Length);
+                BaseStringBulkCopies++;
+                return v;
+            }
+            CheckBaseChar(chars[bad]);
+        }
         for (int i = 0; i < chars.Length; i++)
             v.CharSet(i, CheckBaseChar(chars[i]));
         return v;
+    }
+
+    private static int FirstNonBaseChar(string s)
+    {
+#if NETSTANDARD2_0
+        for (int i = 0; i < s.Length; i++) if (s[i] >= BaseCharCodeLimit) return i;
+        return -1;
+#else
+        return s.AsSpan().IndexOfAnyExceptInRange((char)0, (char)(BaseCharCodeLimit - 1));
+#endif
     }
 
     internal static char CheckBaseChar(char c)
@@ -1296,6 +1474,13 @@ public static partial class Runtime
         return len;
     }
 
+    /// <summary>The length of OBJ as a raw int64, for code that wants a count: the same answers and errors as
+    /// Length, without building the Fixnum to be unboxed again.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    public static long LengthL(LispObject obj)
+        => obj is LispString s ? s.Length : LengthLSlow(obj);
+    private static long LengthLSlow(LispObject obj) => ((Fixnum)Length(obj)).Value;
+
     public static LispObject Length(LispObject obj)
     {
         if (obj is Nil) return Fixnum.Make(0);
@@ -1323,6 +1508,9 @@ public static partial class Runtime
             if (v.Rank != 1) throw new LispErrorException(new LispTypeError("LENGTH: not a sequence", obj, Startup.Sym("SEQUENCE")));
             return Fixnum.Make(v.Length);
         }
+        // A .NET array or collection is counted where it is, not copied into a vector first (a 55 MB byte[] was
+        // 2.9 GB of boxes for one LENGTH).
+        if (DotNetSequenceLength(obj) is int dlen) return Fixnum.Make(dlen);
         if (TryDotNetSequence(obj, out var dsnap)) return Fixnum.Make(dsnap.Length);
         throw new LispErrorException(new LispTypeError("LENGTH: not a sequence", obj));
     }
@@ -1358,8 +1546,101 @@ public static partial class Runtime
     {
         var s = GetSymbol(sym, "SET");
         if (s.IsConstant || s.HomePackage?.Name == "KEYWORD") throw ConstantAssignmentError(s, "SET");
+        if (s.DeclaredType != null) CheckDeclaredSpecialValue(s, value);
         DynamicBindings.Set(s, value);
         return value;
+    }
+
+    /// <summary>SET without the check of a proclaimed type (regression tests that need a wrongly typed value).</summary>
+    public static LispObject SetSymbolValueUnchecked(LispObject sym, LispObject value)
+    {
+        var s = GetSymbol(sym, "SET");
+        if (s.IsConstant || s.HomePackage?.Name == "KEYWORD") throw ConstantAssignmentError(s, "SET");
+        DynamicBindings.Set(s, value);
+        return value;
+    }
+
+    /// <summary>The value S is given must be of the type proclaimed for it (a TYPE-ERROR otherwise). A type the
+    /// type system cannot decide (not defined yet) is not a reason to fail.</summary>
+    internal static void CheckDeclaredSpecialValue(Symbol s, LispObject value)
+    {
+        var ty = s.DeclaredType;
+        if (ty == null || ReferenceEquals(value, DynamicBindings.Unbound)) return;
+        // A (FUNCTION ...) type in a proclaimed type tests as FUNCTION only (as SBCL does);
+        // TYPEP refuses the compound, and its error is signalled where it is made, so a
+        // handler around the DEFVAR / DEFPARAMETER would see it.
+        if (MentionsFunctionType(ty))
+        {
+            ty = ReduceFunctionTypes(ty);
+            if (ty == null) return;
+        }
+        bool ok;
+        try { ok = Typep(value, ty) is not Nil; }
+        catch (LispErrorException) { ok = true; }
+        if (!ok)
+            throw new LispErrorException(new LispTypeError(
+                $"The value {FormatObject(value, true)} is not of the type {FormatObject(ty, true)} proclaimed for {FormatObject(s, true)}", value, ty));
+    }
+
+    // The DEFTYPE steps of TY, so a type that expands to a function type is seen as one.
+    private static LispObject ExpandDeftypes(LispObject ty)
+    {
+        for (int i = 0; i < 64; i++)
+        {
+            var next = TypeExpandStep(ty, out bool expanded);
+            if (!expanded) return ty;
+            ty = next;
+        }
+        return ty;
+    }
+
+    private static bool MentionsFunctionType(LispObject ty)
+    {
+        ty = ExpandDeftypes(ty);
+        if (ty is not Cons { Car: Symbol head } c) return false;
+        switch (head.Name)
+        {
+            case "FUNCTION": return c.Cdr is not Nil;
+            case "VALUES": return true;
+            case "OR": case "AND": case "NOT":
+                for (var p = c.Cdr; p is Cons pc; p = pc.Cdr)
+                    if (MentionsFunctionType(pc.Car)) return true;
+                return false;
+            default: return false;
+        }
+    }
+
+    // The type with each (FUNCTION ...) read as FUNCTION; null when nothing can be tested
+    // (VALUES, or a function type under NOT).
+    private static LispObject? ReduceFunctionTypes(LispObject ty)
+    {
+        if (!MentionsFunctionType(ty)) return ty;
+        ty = ExpandDeftypes(ty);
+        var c = (Cons)ty;
+        var head = (Symbol)c.Car;
+        switch (head.Name)
+        {
+            case "FUNCTION": return Startup.Sym("FUNCTION");
+            case "NOT": case "VALUES": return null;
+            default:
+                var items = new List<LispObject>();
+                for (var p = c.Cdr; p is Cons pc; p = pc.Cdr)
+                {
+                    var r = ReduceFunctionTypes(pc.Car);
+                    if (r == null) return null;
+                    items.Add(r);
+                }
+                LispObject res = Nil.Instance;
+                for (int i = items.Count - 1; i >= 0; i--) res = new Cons(items[i], res);
+                return new Cons(head, res);
+        }
+    }
+
+    /// <summary>The initial value of DEFVAR / DEFPARAMETER: checked against a proclaimed type, then set.</summary>
+    public static LispObject DefvarSet(Symbol s, LispObject value)
+    {
+        if (s.DeclaredType != null) CheckDeclaredSpecialValue(s, value);
+        return DynamicBindings.Set(s, value);
     }
 
     public static LispObject Boundp(LispObject obj)
@@ -1379,7 +1660,7 @@ public static partial class Runtime
     public static LispObject Getenv(LispObject name)
     {
         var s = AsStringDesignator(name, "GETENV");
-        var val = Environment.GetEnvironmentVariable(s);
+        var val = NativeEnv.Get(s);
         return val != null ? new LispString(val) : Nil.Instance;
     }
 
@@ -1934,6 +2215,16 @@ public static partial class Runtime
     }
 
     public static LispObject MakeString(LispObject size, LispObject initChar)
+        => MakeStringImpl(size, initChar, false);
+
+    /// <summary>MAKE-STRING whose result is char[]-backed from the start: for a string the code is about
+    /// to fill, where a string-backed LispString would copy itself into a char[] at the first store and
+    /// keep the typed stores (the hoisted buffer) away until then. The compiler asks for it only for a
+    /// LET-bound string it has seen stored into.</summary>
+    public static LispObject MakeStringChars(LispObject size, LispObject initChar)
+        => MakeStringImpl(size, initChar, true);
+
+    private static LispObject MakeStringImpl(LispObject size, LispObject initChar, bool charBacked)
     {
         // CLHS: SIZE is a non-negative integer and :INITIAL-ELEMENT a character.
         if (IsTooLargeSize(size)) throw SizeTooLarge("MAKE-STRING: size", size);
@@ -1945,6 +2236,12 @@ public static partial class Runtime
                 initChar, Startup.Sym("CHARACTER")));
         int len = (int)f.Value;
         char ch = initChar is LispChar c ? c.Value : '\0';
+        if (charBacked)
+        {
+            var chars = new char[len];
+            if (ch != (char)0) for (int i = 0; i < chars.Length; i++) chars[i] = ch;
+            return new LispString(chars);
+        }
         return new LispString(new string(ch, len));
     }
 
@@ -2043,6 +2340,8 @@ public static partial class Runtime
         return FillWith(seq, item, kw);
     }
 
+    [ThreadStatic] public static long SeqFillBlockHits;
+
     private static LispObject FillCore(LispObject seq, LispObject item, int start, int end)
     {
         if (seq is LispString ls)
@@ -2055,9 +2354,13 @@ public static partial class Runtime
         }
         if (seq is LispVector v)
         {
+            if (v.Rank != 1)
+                throw new LispErrorException(new LispTypeError("FILL: not a sequence", seq, Startup.Sym("SEQUENCE")));
             int e = end >= 0 ? end : v.Length;
             CheckBoundingIndices(start, e, v.Length, "FILL");
             if (v.TryFillObjects(start, e, item)) return seq;
+            if (v.TryFillNumeric(start, e, item)) { SeqFillBlockHits++; return seq; }
+            if (v.TryFillBits(start, e, item)) { SeqFillBlockHits++; return seq; }
             for (int i = start; i < e; i++) v[i] = item;
             return seq;
         }
@@ -2128,6 +2431,94 @@ public static partial class Runtime
             ReplaceIndexArg(start2), end2 is Nil ? -1 : ReplaceIndexArg(end2));
     }
 
+    /// <summary>(REPLACE target source :START1 s1 :START2 s2) with the starts already raw
+    /// int64 (no :END): strings and vectors that own their storage copy in one block; anything else,
+    /// and any start outside its sequence, takes the general path, which reports it.</summary>
+    public static LispObject ReplaceStartsL(LispObject target, LispObject source, long start1, long start2)
+    {
+        if (CharSeq(target, true, out int clen1, out var cts, out var ctv)
+            && CharSeq(source, false, out int clen2, out var css, out var csv))
+        {
+            if ((ulong)start1 <= (ulong)clen1 && (ulong)start2 <= (ulong)clen2)
+            {
+                int cn = Math.Min(clen1 - (int)start1, clen2 - (int)start2);
+                if (cn > 0)
+                {
+                    ReadOnlySpan<char> src = css != null ? css.Chars : NumStorage.ArrayCast<char>(csv!._numData).AsSpan(0, clen2);
+                    Span<char> dst = cts != null ? cts.RawChars : NumStorage.ArrayCast<char>(ctv!._numData).AsSpan(0, clen1);
+                    src.Slice((int)start2, cn).CopyTo(dst.Slice((int)start1, cn));
+                }
+                return target;
+            }
+        }
+        else if (target is LispVector tv && source is LispVector sv)
+        {
+            int len1 = ReplaceSeqLength(tv), len2 = ReplaceSeqLength(sv);
+            if ((ulong)start1 <= (ulong)len1 && (ulong)start2 <= (ulong)len2)
+            {
+                int n = Math.Min(len1 - (int)start1, len2 - (int)start2);
+                if (n <= 0 || ReplaceVectorStorage(tv, (int)start1, sv, (int)start2, n))
+                    return target;
+            }
+        }
+        return ReplaceKeys(target, source, Fixnum.Make(start1), Nil.Instance, Fixnum.Make(start2), Nil.Instance);
+    }
+
+    /// <summary>(REPLACE target source :START1 s1 :END1 e1 :START2 s2 :END2 e2) with every bound already
+    /// raw int64; an absent end is long.MinValue. Strings and vectors that own their storage copy in one
+    /// block; anything else, and any bound outside its sequence, takes the general path, which reports it.</summary>
+    public static LispObject ReplaceBoundsL(LispObject target, LispObject source,
+        long start1, long end1, long start2, long end2)
+    {
+        if (end1 == long.MinValue && end2 == long.MinValue)
+            return ReplaceStartsL(target, source, start1, start2);
+        if (CharSeq(target, true, out int clen1, out var cts, out var ctv)
+            && CharSeq(source, false, out int clen2, out var css, out var csv))
+        {
+            long ce1 = end1 == long.MinValue ? clen1 : end1, ce2 = end2 == long.MinValue ? clen2 : end2;
+            if ((ulong)start1 <= (ulong)ce1 && (ulong)ce1 <= (ulong)clen1
+                && (ulong)start2 <= (ulong)ce2 && (ulong)ce2 <= (ulong)clen2)
+            {
+                int cn = (int)Math.Min(ce1 - start1, ce2 - start2);
+                if (cn > 0)
+                {
+                    ReadOnlySpan<char> src = css != null ? css.Chars : NumStorage.ArrayCast<char>(csv!._numData).AsSpan(0, clen2);
+                    Span<char> dst = cts != null ? cts.RawChars : NumStorage.ArrayCast<char>(ctv!._numData).AsSpan(0, clen1);
+                    src.Slice((int)start2, cn).CopyTo(dst.Slice((int)start1, cn));
+                }
+                return target;
+            }
+        }
+        else if (target is LispVector tv && source is LispVector sv)
+        {
+            int len1 = ReplaceSeqLength(tv), len2 = ReplaceSeqLength(sv);
+            long e1 = end1 == long.MinValue ? len1 : end1, e2 = end2 == long.MinValue ? len2 : end2;
+            if ((ulong)start1 <= (ulong)e1 && (ulong)e1 <= (ulong)len1
+                && (ulong)start2 <= (ulong)e2 && (ulong)e2 <= (ulong)len2)
+            {
+                int n = (int)Math.Min(e1 - start1, e2 - start2);
+                if (n <= 0 || ReplaceVectorStorage(tv, (int)start1, sv, (int)start2, n))
+                    return target;
+            }
+        }
+        return ReplaceKeys(target, source, Fixnum.Make(start1),
+            end1 == long.MinValue ? Nil.Instance : Fixnum.Make(end1), Fixnum.Make(start2),
+            end2 == long.MinValue ? Nil.Instance : Fixnum.Make(end2));
+    }
+
+    /// <summary>O as a sequence of characters whose storage is a char buffer: a string, or a plain
+    /// one-dimensional vector of CHARACTER (a base-char vector only as the source: a store into it
+    /// would have to check each character).</summary>
+    private static bool CharSeq(LispObject o, bool forStore, out int len, out LispString? str, out LispVector? vec)
+    {
+        str = null; vec = null; len = 0;
+        if (o is LispString s) { str = s; len = s.Length; return true; }
+        if (o is LispVector v && v._numKind == 7 && v._displacedTo == null && v._dimensions == null
+            && v._bitData == null && (!forStore || !v.IsBaseCharVector))
+        { vec = v; len = ReplaceSeqLength(v); return true; }
+        return false;
+    }
+
     private static int ReplaceIndexArg(LispObject o)
     {
         if (o is Fixnum f && f.Value >= 0 && f.Value <= int.MaxValue) return (int)f.Value;
@@ -2140,6 +2531,8 @@ public static partial class Runtime
     private static LispObject ReplaceCore(LispObject target, LispObject source,
         int start1, int end1, int start2, int end2)
     {
+        if (target is LispVector tv0 && tv0.Rank != 1)
+            throw new LispErrorException(new LispTypeError("REPLACE: not a sequence", target, Startup.Sym("SEQUENCE")));
         source = AsSequenceArg(source);
         int len1 = ReplaceSeqLength(target);
         int len2 = ReplaceSeqLength(source);
@@ -2200,6 +2593,12 @@ public static partial class Runtime
         return cur;
     }
 
+    [ThreadStatic] public static long SeqBitCopyHits;
+
+    /// <summary>Counts block copies made for a vector displaced to one that keeps its elements in an
+    /// object array (REPLACE, SUBSEQ, COPY-SEQ, CONCATENATE): a test reads it to see the block path ran.</summary>
+    [ThreadStatic] public static long SeqBlockCopyHits;
+
     /// <summary>REPLACE between two one-dimensional vectors that own storage of
     /// the same shape and the same element type: copy the storage itself. The
     /// element-by-element path boxed every element of a numeric vector only to
@@ -2211,8 +2610,34 @@ public static partial class Runtime
     /// the caller then copies element by element.</summary>
     private static bool ReplaceVectorStorage(LispVector tv, int start1, LispVector sv, int start2, int count)
     {
-        if (tv._displacedTo != null || sv._displacedTo != null
-            || tv._dimensions != null || sv._dimensions != null
+        if (tv._bitData != null && sv._bitData != null && tv._displacedTo == null && sv._displacedTo == null
+            && tv._dimensions == null && sv._dimensions == null)
+        {
+            LispVector.BitCopyRange(sv._bitData, start2, tv._bitData, start1, count);
+            SeqBitCopyHits++;
+            return true;
+        }
+        if (tv._displacedTo != null || sv._displacedTo != null)
+        {
+            // Displaced to a vector that keeps its elements in one object array (lparallel hands every
+            // worker such parts): copy between the underlying arrays, the offsets added up.
+            var troot = tv; var sroot = sv;
+            long toff = start1, soff = start2;
+            while (troot._displacedTo != null) { toff += troot.DisplacedOffset; troot = troot._displacedTo; }
+            while (sroot._displacedTo != null) { soff += sroot.DisplacedOffset; sroot = sroot._displacedTo; }
+            if (troot.IsPlainObjectVector && sroot.IsPlainObjectVector
+                && tv._dimensions == null && sv._dimensions == null
+                && SameElementTypeName(tv.ElementTypeName, sv.ElementTypeName)
+                && toff >= 0 && soff >= 0
+                && toff + count <= troot._elements!.Length && soff + count <= sroot._elements!.Length)
+            {
+                Array.Copy(sroot._elements, (int)soff, troot._elements, (int)toff, count);
+                SeqBlockCopyHits++;
+                return true;
+            }
+            return false;
+        }
+        if (tv._dimensions != null || sv._dimensions != null
             || tv._bitData != null || sv._bitData != null
             || !SameElementTypeName(tv.ElementTypeName, sv.ElementTypeName))
             return false;
@@ -2293,6 +2718,24 @@ public static partial class Runtime
             return LispChar.Make((char)code);
         }
         return SetChar(str, Fixnum.Make(idx), CodeChar(Fixnum.Make(code)));
+    }
+
+    /// <summary>(SETF (ELT SEQ INDEX) VALUE) with INDEX as a raw integer: a character into a string, or any value into a
+    /// one-dimensional vector, at an in-range index, is stored directly; everything else, and every error, is SETF ELT's.</summary>
+    public static LispObject SetEltL(LispObject seq, long index, LispObject value)
+    {
+        if (seq is LispString s)
+        {
+            if (value is LispChar c && (ulong)index < (ulong)s.Length) { s[(int)index] = c.Value; return value; }
+        }
+        else if (seq is LispVector { Rank: 1 } v && (ulong)index < (ulong)v.Length) { v[(int)index] = value; return value; }
+        else if (seq is Cons && index >= 0)
+        {
+            var cur = seq;
+            for (long j = 0; j < index && cur is Cons cc; j++) cur = cc.Cdr;
+            if (cur is Cons cn) { cn.Car = value; return value; }
+        }
+        return SetElt(seq, Fixnum.Make(index), value);
     }
 
     public static LispObject SetElt(LispObject seq, LispObject index, LispObject value)
@@ -2409,6 +2852,22 @@ public static partial class Runtime
         return ParseInteger(new[] { arg });
     }
 
+    // The PARSE-INTEGER entries at the tail of a body whose caller passed a value mode: the integer alone for
+    // PRIMARY; the two-value entries also publish both for a capture. The keyword forms without a pair entry
+    // answer any other mode with their usual MvReturn.
+    public static LispObject ParseInteger1Mode(LispObject arg, int mode) =>
+        mode == MultipleValues.ModePrimary ? ParseInteger1Primary(arg) : ParseInteger1(arg);
+    public static LispObject ParseIntegerRadixMode(LispObject arg, LispObject radix, int mode) =>
+        mode == MultipleValues.ModePrimary ? ParseIntegerRadixPrimary(arg, radix) : ParseIntegerRadix(arg, radix);
+    public static LispObject ParseIntegerJunkAllowedMode(LispObject arg, LispObject junk, int mode) =>
+        mode == MultipleValues.ModePrimary ? ParseIntegerJunkAllowedPrimary(arg, junk) : ParseIntegerJunkAllowed(arg, junk);
+    public static LispObject ParseIntegerStartEndMode(LispObject arg, LispObject s, LispObject e, int mode) =>
+        mode == MultipleValues.ModePrimary ? ParseIntegerStartEndPrimary(arg, s, e)
+                                           : MultipleValues.PairMode(ParseIntegerStartEndPair(arg, s, e), mode);
+    public static LispObject ParseIntegerStartEndJunkMode(LispObject arg, LispObject s, LispObject e, LispObject j, int mode) =>
+        mode == MultipleValues.ModePrimary ? ParseIntegerStartEndJunkPrimary(arg, s, e, j)
+                                           : MultipleValues.PairMode(ParseIntegerStartEndJunkPair(arg, s, e, j), mode);
+
     public static LispObject ParseInteger1Primary(LispObject arg)
     {
         if (ParseInteger1Digits(arg, out var value, out var length))
@@ -2419,7 +2878,7 @@ public static partial class Runtime
     private static void ParseIntegerKeywordValues(LispObject arg, LispObject kwValue, bool radixKey,
                                                   out LispObject value, out LispObject index)
     {
-        string str = ParseIntegerText(arg);
+        LispString str = ParseIntegerText(arg);
         int radix = 10;
         bool junk = false;
         if (radixKey)
@@ -2458,17 +2917,17 @@ public static partial class Runtime
         return MultipleValues.Values2Primary(value, index);
     }
 
-    private static string ParseIntegerText(LispObject arg)
+    private static LispString ParseIntegerText(LispObject arg)
     {
         if (arg is LispString ls)
-            return ls.Value;
+            return ls;
         if (arg is LispVector vec && vec.IsCharVector)
         {
             int vlen = vec.Length;
-            var sb = new System.Text.StringBuilder(vlen);
+            var chars = new char[vlen];
             for (int vi = 0; vi < vlen; vi++)
-                sb.Append(((LispChar)vec[vi]).Value);
-            return sb.ToString();
+                chars[vi] = ((LispChar)vec[vi]).Value;
+            return new LispString(chars);
         }
         throw new LispErrorException(new LispTypeError("PARSE-INTEGER: not a string", arg));
     }
@@ -2480,15 +2939,16 @@ public static partial class Runtime
             $"PARSE-INTEGER: :{key} is not a valid bounding index", o, Startup.Sym("INTEGER")));
     }
 
-    private static void ParseIntegerDigits(string str, int start, int end, int radix, bool junkAllowed,
+    private static void ParseIntegerDigits(LispString text, int start, int end, int radix, bool junkAllowed,
                                            out LispObject value, out LispObject index)
     {
+        ReadOnlySpan<char> str = text.Chars;
         int i = start;
         while (i < end && IsStandardWhitespace(str[i])) i++;
         if (i >= end)
         {
             if (junkAllowed) { value = Nil.Instance; index = Fixnum.Make(i); return; }
-            throw new LispErrorException(new LispError($"PARSE-INTEGER: no integer in string \"{str}\"") { ConditionTypeName = "PARSE-ERROR" });
+            throw new LispErrorException(new LispError($"PARSE-INTEGER: no integer in string \"{str.ToString()}\"") { ConditionTypeName = "PARSE-ERROR" });
         }
         bool negative = false;
         if (str[i] == '-') { negative = true; i++; }
@@ -2516,7 +2976,7 @@ public static partial class Runtime
                     // A long decimal number: the rest of its digits go to BigInteger.Parse at once.
                     int j = i;
                     while (j < end && str[j] >= '0' && str[j] <= '9') j++;
-                    result = System.Numerics.BigInteger.Parse(str.Substring(digitsStart, j - digitsStart),
+                    result = System.Numerics.BigInteger.Parse(str.Slice(digitsStart, j - digitsStart).ToString(),
                                                               System.Globalization.CultureInfo.InvariantCulture);
                     big = true; hasDigits = true; i = j;
                     break;
@@ -2531,7 +2991,7 @@ public static partial class Runtime
         if (!hasDigits)
         {
             if (junkAllowed) { value = Nil.Instance; index = Fixnum.Make(i); return; }
-            throw new LispErrorException(new LispError($"PARSE-INTEGER: no integer in string \"{str}\"") { ConditionTypeName = "PARSE-ERROR" });
+            throw new LispErrorException(new LispError($"PARSE-INTEGER: no integer in string \"{str.ToString()}\"") { ConditionTypeName = "PARSE-ERROR" });
         }
         // Without :junk-allowed, trailing whitespace is allowed and skipped. With
         // it, the index returned is the first character not part of the integer
@@ -2539,7 +2999,7 @@ public static partial class Runtime
         if (!junkAllowed)
             while (i < end && IsStandardWhitespace(str[i])) i++;
         if (i < end && !junkAllowed)
-            throw new LispErrorException(new LispError($"PARSE-INTEGER: junk in string \"{str}\" at position {i}") { ConditionTypeName = "PARSE-ERROR" });
+            throw new LispErrorException(new LispError($"PARSE-INTEGER: junk in string \"{str.ToString()}\" at position {i}") { ConditionTypeName = "PARSE-ERROR" });
         if (!big)
             value = Fixnum.Make(negative ? -small : small);
         else
@@ -2554,7 +3014,7 @@ public static partial class Runtime
     /// whitespace characters that move the print position (not NBSP, VT or the Unicode spaces).</summary>
     private static bool IsStandardWhitespace(char c) => c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f';
 
-    private static LispObject ParseIntegerRange(string str, int start, int end, int radix, bool junkAllowed)
+    private static LispObject ParseIntegerRange(LispString str, int start, int end, int radix, bool junkAllowed)
     {
         ParseIntegerDigits(str, start, end, radix, junkAllowed, out var value, out var index);
         return MultipleValues.Values2(value, index);
@@ -2563,7 +3023,7 @@ public static partial class Runtime
     private static void ParseIntegerStartEndValues(LispObject arg, LispObject startObj, LispObject endObj,
                                                    out LispObject value, out LispObject index)
     {
-        string str = ParseIntegerText(arg);
+        LispString str = ParseIntegerText(arg);
         int origLen = str.Length;
         int start = ParseIntegerBoundingIndex(startObj, "start");
         int end = endObj is Nil ? origLen : ParseIntegerBoundingIndex(endObj, "end");
@@ -2593,7 +3053,7 @@ public static partial class Runtime
     private static void ParseIntegerStartEndJunkValues(LispObject arg, LispObject startObj, LispObject endObj,
                                                        LispObject junkObj, out LispObject value, out LispObject index)
     {
-        string str = ParseIntegerText(arg);
+        LispString str = ParseIntegerText(arg);
         int origLen = str.Length;
         int start = ParseIntegerBoundingIndex(startObj, "start");
         int end = endObj is Nil ? origLen : ParseIntegerBoundingIndex(endObj, "end");
@@ -2620,12 +3080,55 @@ public static partial class Runtime
         return MultipleValues.Values2Pair(value, index);
     }
 
+    // (PARSE-INTEGER string :start S :end E :radix R :junk-allowed J), any of the four keywords written
+    // once each, as a direct call: an absent keyword is passed as null. The checks run in the order START, END,
+    // RADIX (the generic entry runs them in the order written).
+    private static void ParseIntegerAllValues(LispObject arg, LispObject? startObj, LispObject? endObj,
+                                              LispObject? radixObj, LispObject? junkObj,
+                                              out LispObject value, out LispObject index)
+    {
+        LispString str = ParseIntegerText(arg);
+        int origLen = str.Length;
+        int start = startObj == null ? 0 : ParseIntegerBoundingIndex(startObj, "start");
+        int end = endObj == null || endObj is Nil ? origLen : ParseIntegerBoundingIndex(endObj, "end");
+        int radix = 10;
+        if (radixObj != null)
+        {
+            if (radixObj is not Fixnum rf || rf.Value < 2 || rf.Value > 36)
+                throw new LispErrorException(new LispTypeError(
+                    "PARSE-INTEGER: :radix must be an integer between 2 and 36",
+                    radixObj, List(Startup.Sym("INTEGER"), Fixnum.Make(2), Fixnum.Make(36))));
+            radix = (int)rf.Value;
+        }
+        CheckBoundingIndices(start, end, origLen, "PARSE-INTEGER");
+        ParseIntegerDigits(str, start, end, radix, junkObj != null && junkObj is not Nil, out value, out index);
+    }
+
+    public static LispObject ParseIntegerAll(LispObject arg, LispObject? s, LispObject? e, LispObject? r, LispObject? j)
+    {
+        ParseIntegerAllValues(arg, s, e, r, j, out var value, out var index);
+        return MultipleValues.Values2(value, index);
+    }
+    public static LispObject ParseIntegerAllPrimary(LispObject arg, LispObject? s, LispObject? e, LispObject? r, LispObject? j)
+    {
+        ParseIntegerAllValues(arg, s, e, r, j, out var value, out var index);
+        return MultipleValues.Values2Primary(value, index);
+    }
+    public static LispObject ParseIntegerAllPair(LispObject arg, LispObject? s, LispObject? e, LispObject? r, LispObject? j)
+    {
+        ParseIntegerAllValues(arg, s, e, r, j, out var value, out var index);
+        return MultipleValues.Values2Pair(value, index);
+    }
+    public static LispObject ParseIntegerAllMode(LispObject arg, LispObject? s, LispObject? e, LispObject? r, LispObject? j, int mode) =>
+        mode == MultipleValues.ModePrimary ? ParseIntegerAllPrimary(arg, s, e, r, j)
+                                           : MultipleValues.PairMode(ParseIntegerAllPair(arg, s, e, r, j), mode);
+
     public static LispObject ParseInteger(LispObject[] args)
     {
         // (parse-integer string &key :start :end :radix :junk-allowed)
         if (args.Length == 0)
             throw new LispErrorException(new LispProgramError("PARSE-INTEGER: wrong number of arguments"));
-        string str = ParseIntegerText(args[0]);
+        LispString str = ParseIntegerText(args[0]);
         int start = 0, end = str.Length, radix = 10;
         int origLen = str.Length;
         bool junkAllowed = false;
@@ -2808,6 +3311,17 @@ public static partial class Runtime
         return ht.AddToValue(key, def, delta, true);
     }
 
+    /// <summary>GETHASH at the tail of a body whose caller passed a value mode: the two values as that
+    /// mode asks for them (the primary alone, published for a capture, or the usual MvReturn).</summary>
+    public static LispObject GethashMode(LispObject key, LispObject table, LispObject? defaultValue, int mode)
+    {
+        if (table is not LispHashTable ht)
+            throw new LispErrorException(new LispTypeError("GETHASH: not a hash-table", table, Startup.Sym("HASH-TABLE")));
+        if (ht.TryGet(key, out var value))
+            return MultipleValues.Values2Mode(value, T.Instance, mode);
+        return MultipleValues.Values2Mode(defaultValue ?? Nil.Instance, Nil.Instance, mode);
+    }
+
     public static LispObject GethashPrimary(LispObject key, LispObject table, LispObject? defaultValue = null)
     {
         if (table is not LispHashTable ht)
@@ -2967,6 +3481,9 @@ public static partial class Runtime
             Nil => 0,
             T => 1,
             Fixnum f => SxhashLong(f.Value),
+            // The commonest keys of a table built on SXHASH before the number and structure cases.
+            LispString ls => Compat.StringHash(ls.Chars),
+            Symbol s => Compat.StringHash(s.Name),
             // Every number hashes by its value: EQUAL compares numbers with EQL,
             // and a constant hash put every bignum key of a table built on SXHASH
             // (Coalton's hash maps) in one bucket. Content hashes are fixed
@@ -2978,8 +3495,6 @@ public static partial class Runtime
             Ratio r => unchecked(SxhashInteger(r.Numerator) * 31 + SxhashInteger(r.Denominator)),
             LispComplex cx => unchecked(SxhashCompute(cx.Real, depth - 1) * 31 + SxhashCompute(cx.Imaginary, depth - 1)),
             LispChar ch => ch.Value,
-            Symbol s => Compat.StringHash(s.Name),
-            LispString ls => Compat.StringHash(ls.Chars),
             LispVector lv when lv.IsCharVector => Compat.StringHash(lv.ToCharString()),
             LispVector lv when lv.IsBitVector => SxhashBitVector(lv),
             Cons c => unchecked(SxhashCompute(c.Car, depth - 1) * 31 + SxhashCompute(c.Cdr, depth - 1)),
@@ -3029,6 +3544,8 @@ public static partial class Runtime
 
         // COPY-LIST
         Startup.RegisterUnary("COPY-LIST", Runtime.CopyList);
+        Startup.RegisterUnary("COPY-TREE", Runtime.CopyTree);
+        Startup.RegisterUnary("COPY-ALIST", Runtime.CopyAlist);
 
         // COPY-SYMBOL
         Emitter.CilAssembler.RegisterFunction("COPY-SYMBOL", new LispFunction(args => {
@@ -3325,6 +3842,7 @@ public static partial class Runtime
             // argument and must preserve subtype relations (CLHS 15.1.2.1), and
             // a name like EQL taken from the head of (eql 8) is neither.
             // ParseElementTypeName already upgrades (IsSpecializedElementTypeName).
+            Runtime.CheckElementTypeSpecifier(args[0]);
             if (Runtime.IsUnknownTypeSymbolPublic(args[0]))
                 throw new LispErrorException(new LispError("unknown type specifier: " + Runtime.FormatObject(args[0], true)));
             return MultipleValues.Alone(Runtime.ElementTypeNameToType(Runtime.ParseElementTypeName(args[0])));
@@ -3380,57 +3898,11 @@ public static partial class Runtime
         // ROW-MAJOR-AREF, %SET-ROW-MAJOR-AREF
         Emitter.CilAssembler.RegisterFunction("ROW-MAJOR-AREF", new LispFunction(args => {
             Runtime.CheckArityExact("ROW-MAJOR-AREF", args, 2);
-            var arr = args[0]; var idx = Runtime.IntArg("ROW-MAJOR-AREF", "index", args[1]);
-            if (arr is LispVector v2)
-            {
-                if ((uint)idx >= (uint)v2.Capacity)
-                    throw Runtime.IndexError("ROW-MAJOR-AREF", idx, v2.Capacity, "array");
-                return v2.GetElement(idx);
-            }
-            if (arr is LispString s2)
-            {
-                if ((uint)idx >= (uint)s2.Length)
-                    throw Runtime.IndexError("ROW-MAJOR-AREF", idx, s2.Length, "string");
-                return LispChar.Make(s2[idx]);
-            }
-            if (TryDotNetArray(arr, out var da))
-            {
-                if ((uint)idx >= (uint)da.Length)
-                    throw Runtime.IndexError("ROW-MAJOR-AREF", idx, da.Length, "array");
-                return DotNetToLisp(da.GetValue(DotNetRowMajorIndices(da, idx)));
-            }
-            throw new LispErrorException(new LispTypeError("ROW-MAJOR-AREF: not an array", arr));
+            return RowMajorAref(args[0], args[1]);
         }, "ROW-MAJOR-AREF", 2));
         Emitter.CilAssembler.RegisterFunction("%SET-ROW-MAJOR-AREF", new LispFunction(args => {
             Runtime.CheckArityExact("%SET-ROW-MAJOR-AREF", args, 3);
-            var arr = args[0]; var val = args[2];
-            var idx = Runtime.IntArg("(SETF ROW-MAJOR-AREF)", "index", args[1]);
-            if (arr is LispVector v2)
-            {
-                if ((uint)idx >= (uint)v2.Capacity)
-                    throw Runtime.IndexError("(SETF ROW-MAJOR-AREF)", idx, v2.Capacity, "array");
-                v2.SetElement(idx, val);
-                return val;
-            }
-            if (arr is LispString s2)
-            {
-                if ((uint)idx >= (uint)s2.Length)
-                    throw Runtime.IndexError("(SETF ROW-MAJOR-AREF)", idx, s2.Length, "string");
-                if (val is not LispChar ch)
-                    throw new LispErrorException(new LispTypeError(
-                        "(SETF ROW-MAJOR-AREF): the new element of a string must be a character",
-                        val, Startup.Sym("CHARACTER")));
-                s2[idx] = ch.Value;
-                return val;
-            }
-            if (TryDotNetArray(arr, out var da))
-            {
-                if ((uint)idx >= (uint)da.Length)
-                    throw Runtime.IndexError("(SETF ROW-MAJOR-AREF)", idx, da.Length, "array");
-                da.SetValue(LispToDotNet(val, da.GetType().GetElementType()!), DotNetRowMajorIndices(da, idx));
-                return val;
-            }
-            throw new LispErrorException(new LispTypeError("(SETF ROW-MAJOR-AREF): not an array", arr, Startup.Sym("ARRAY")));
+            return RowMajorArefSet(args[0], args[1], args[2]);
         }, "%SET-ROW-MAJOR-AREF", 3));
 
         // VECTOR-PUSH / VECTOR-PUSH-EXTEND / VECTOR-POP
@@ -3534,6 +4006,11 @@ public static partial class Runtime
         // emit-free eval of LOOP ... being the hash-keys/values works.
         Startup.RegisterUnary("HASH-TABLE-PAIRS", Runtime.HashTablePairs);
         Startup.RegisterUnary("HASH-TABLE-FLAT", Runtime.HashTableFlat);
+        Startup.RegisterUnary("%HASH-WALK-BEGIN", Runtime.HashWalkBegin);
+        Startup.RegisterUnary("%HASH-WALK-NEXT", Runtime.HashWalkNext);
+        Startup.RegisterUnary("%HASH-WALK-KEY", Runtime.HashWalkKey);
+        Startup.RegisterUnary("%HASH-WALK-VALUE", Runtime.HashWalkValue);
+        Startup.RegisterUnary("%HASH-WALK-END", Runtime.HashWalkEnd);
         Startup.RegisterUnary("HASH-TABLE-COUNT", obj =>
             obj is LispHashTable ht ? Fixnum.Make(ht.Count)
             : throw new LispErrorException(new LispTypeError("HASH-TABLE-COUNT: not a hash-table", obj, Startup.Sym("HASH-TABLE"))));
@@ -3677,4 +4154,78 @@ public static partial class Runtime
     }
 
 
+}
+
+/// <summary>The membership index of a set operation over a long list: the keys of the list under EQL, EQUAL or
+/// EQUALP (the comparers a hash table of that test uses).</summary>
+public sealed class LispSetIndex : LispObject
+{
+    internal readonly HashSet<LispObject> Keys;
+
+    public LispSetIndex(string test, int capacity)
+    {
+        var comparer = LispHashTable.SetComparer(test);
+#if NETSTANDARD2_0
+        Keys = new HashSet<LispObject>(comparer);
+#else
+        Keys = new HashSet<LispObject>(capacity, comparer);
+#endif
+    }
+
+    public override string ToString() => "#<SET-INDEX>";
+}
+
+public static partial class Runtime
+{
+    private static Symbol? s_dbAllowOtherKeys;
+    private static Symbol DbAllowOtherKeysKey => s_dbAllowOtherKeys ??= Startup.Keyword("ALLOW-OTHER-KEYS");
+
+    /// <summary>The tail of the keyword argument list PLIST that starts at the first occurrence of KEY
+    /// (the cons holding the key), or NIL: what a destructuring &amp;KEY looks the value of a key up in.</summary>
+    public static LispObject DbKeyFind(LispObject key, LispObject plist)
+    {
+        for (var p = plist; p is Cons c;)
+        {
+            if (ReferenceEquals(c.Car, key)) return c;
+            p = c.Cdr is Cons c2 ? c2.Cdr : Nil.Instance;
+        }
+        return Nil.Instance;
+    }
+
+    /// <summary>T when the keyword argument list TAIL is well formed (an even number of elements, symbols
+    /// for keys unless other keys are allowed) and holds no key outside ALLOWED, unless other keys are
+    /// allowed: ALLOW-OTHER-KEYS-P is true, or the leftmost :ALLOW-OTHER-KEYS in TAIL has a true value.
+    /// NIL otherwise: the caller then runs the slow checks, which signal the PROGRAM-ERROR.</summary>
+    public static LispObject DbKeyOk(LispObject tail, LispObject allowed, LispObject allowOtherKeysP)
+    {
+        bool aok = IsTruthy(allowOtherKeysP);
+        if (!aok)
+        {
+            for (var p = tail; p is Cons c;)
+            {
+                if (ReferenceEquals(c.Car, DbAllowOtherKeysKey)) { aok = c.Cdr is Cons v && IsTruthy(v.Car); break; }
+                p = c.Cdr is Cons c2 ? c2.Cdr : Nil.Instance;
+            }
+        }
+        for (var a = tail; a is not Nil;)
+        {
+            if (a is not Cons c || c.Cdr is not Cons c2) return Nil.Instance;
+            if (!aok && !(c.Car is Symbol || c.Car is T || c.Car is Nil)) return Nil.Instance;
+            a = c2.Cdr;
+        }
+        if (aok) return T.Instance;
+        for (var p = tail; p is Cons c;)
+        {
+            var key = c.Car;
+            if (!ReferenceEquals(key, DbAllowOtherKeysKey))
+            {
+                bool known = false;
+                for (var m = allowed; m is Cons mc; m = mc.Cdr)
+                    if (ReferenceEquals(mc.Car, key)) { known = true; break; }
+                if (!known) return Nil.Instance;
+            }
+            p = c.Cdr is Cons c2 ? c2.Cdr : Nil.Instance;
+        }
+        return T.Instance;
+    }
 }

@@ -122,7 +122,7 @@
           DependsOnTargets="_DotCLLoadItems;ResolveReferences"
           BeforeTargets="GetCopyToOutputDirectoryItems;_CollectAssetPackFiles;_GenerateAndroidAssetsDir;_CollectMauiAssetsTargetFramework;BeforeBuild"
           Condition="'$(DotclProjectAsd)' != ''"
-          Inputs="@(_DotclRootSource);@(_DotclDepFasl);$(DotclProjectAsd);@(DotclBuildInit);$(MSBuildProjectFullPath)"
+          Inputs="@(_DotclRootSource);@(_DotclDepFasl);$(DotclProjectAsd);@(DotclBuildInit);$(MSBuildProjectFullPath);$(DotclBundleDir)dotcl-root-state.txt"
           Outputs="$(DotclRootFasl);$(DotclTrimDescriptor)">
     <DotclCompileProject Asd="$(DotclProjectAsd)"
                          Output="$(DotclRootFasl)"
@@ -142,10 +142,11 @@
           DependsOnTargets="_DotCLBundleDeps;_DotCLCompileRoot"
           BeforeTargets="GetCopyToOutputDirectoryItems;_CollectAssetPackFiles;_GenerateAndroidAssetsDir;_CollectMauiAssetsTargetFramework;BeforeBuild"
           Condition="'$(DotclProjectAsd)' != ''">
+    <!-- No SkipUnchangedFiles: the cores of two package versions can have the same
+         size and the same date (see DotCL.Runtime.targets). -->
     <Copy Condition="'$(DotclBaseCore)' != '' and Exists('$(DotclBaseCore)')"
           SourceFiles="$(DotclBaseCore)"
-          DestinationFolder="$(DotclBundleDir)"
-          SkipUnchangedFiles="true" />
+          DestinationFolder="$(DotclBundleDir)" />
     <ItemGroup>
       <_DotclManifestLine Include="dotcl.core" Condition="'$(DotclBaseCore)' != '' and Exists('$(DotclBaseCore)')" />
       <_DotclManifestLine Include="%(_DotclDepLine.Filename)%(_DotclDepLine.Extension)" />
@@ -309,7 +310,16 @@
   <!-- crossgen2 takes one input per run, and only under a .dll name. -->
   <Target Name="_DotCLReadyToRunFaslsStage"
           Condition="'@(_DotclR2RFasl)' != '' and '$(_DotclCrossgen2)' != ''">
-    <Copy SourceFiles="@(_DotclR2RFasl)" DestinationFiles="@(_DotclR2RFasl->'%(ILCopy)')" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="@(_DotclR2RFasl)" DestinationFiles="@(_DotclR2RFasl->'%(ILCopy)')" />
+    <!-- A file dated 1980-01-01 (from a package) is never newer than the image built
+         from another version of it; its hash, written only when it changes, is. -->
+    <GetFileHash Files="@(_DotclR2RFasl->'%(ILCopy)');@(_ReadyToRunAssembliesToReference)">
+      <Output TaskParameter="Items" ItemName="_DotclR2RHashed" />
+    </GetFileHash>
+    <WriteLinesToFile File="$(_DotclR2RDir)inputs.hash"
+                      Lines="@(_DotclR2RHashed->'%(FileHash)')"
+                      Overwrite="true"
+                      WriteOnlyWhenDifferent="true" />
     <ItemGroup>
       <_DotclR2RRef Include="@(_ReadyToRunAssembliesToReference)" />
       <_DotclR2RRef Include="@(_DotclR2RFasl->'%(ILCopy)')" />
@@ -322,7 +332,7 @@
 
   <Target Name="_DotCLReadyToRunFaslsRun"
           Condition="'@(_DotclR2RFasl)' != '' and '$(_DotclCrossgen2)' != ''"
-          Inputs="@(_DotclR2RRef);%(_DotclR2RFasl.Rsp)"
+          Inputs="@(_DotclR2RRef);$(_DotclR2RDir)inputs.hash;%(_DotclR2RFasl.Rsp)"
           Outputs="%(_DotclR2RFasl.R2RImage)">
     <Delete Files="%(_DotclR2RFasl.R2RImage)" />
     <Exec Command="$(_DotclCrossgen2Cmd) @&quot;%(_DotclR2RFasl.Rsp)&quot;"

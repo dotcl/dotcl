@@ -142,12 +142,14 @@ public sealed class LispChar : LispObject
 {
     public char Value { get; }
 
-    private static readonly LispChar[] AsciiCache = new LispChar[128];
+    private static readonly LispChar[] AsciiCache = MakeAsciiCache();
 
-    static LispChar()
+    private static LispChar[] MakeAsciiCache()
     {
+        var a = new LispChar[128];
         for (int i = 0; i < 128; i++)
-            AsciiCache[i] = new LispChar((char)i);
+            a[i] = new LispChar((char)i);
+        return a;
     }
 
     private LispChar(char value)
@@ -166,9 +168,33 @@ public sealed class LispChar : LispObject
     // for one character.
     private static readonly LispChar?[]?[] Pages = new LispChar?[]?[256];
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     public static LispChar Make(char value)
     {
         if (value < 128) return AsciiCache[value];
+        return MakeNonAscii(value);
+    }
+
+    /// <summary>Make with the table lookup inline, for the per-character READ-CHAR path.</summary>
+    /// <summary>The character for VALUE, which the caller knows is below 128.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal static LispChar Ascii(char value) => AsciiCache[value];
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    public static LispChar MakeHot(char value)
+    {
+        if (value < 128) return AsciiCache[value];
+        var page = Pages[value >> 8];
+        if (page != null)
+        {
+            var c = page[value & 0xFF];
+            if (c != null) return c;
+        }
+        return MakeNonAscii(value);
+    }
+
+    private static LispChar MakeNonAscii(char value)
+    {
         var page = Pages[value >> 8];
         if (page == null)
         {

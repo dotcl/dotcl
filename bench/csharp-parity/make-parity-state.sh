@@ -48,11 +48,11 @@ done
 # floor in every process.
 #
 # The per-process values are also checked for falling into two groups
-# (bench/gate/modes.lisp). That happens without any noise at all: the same binary
+# (bench/csharp-parity/modes.lisp). That happens without any noise at all: the same binary
 # can land a hot loop on either side of an alignment boundary depending on the
 # process, and then every process is either fast or slow. The minimum is then
 # the fast group's floor only if at least one process drew the fast group, so
-# the split is recorded next to it for bench/gate/check-ratios.sh to report:
+# the split is recorded next to it for the ratio check to report:
 #
 #     "dotcl_split": {"fast_n": 3, "fast_ms": 39.453, "slow_n": 4, "slow_ms": 57.608}
 #
@@ -60,13 +60,13 @@ done
 #
 # Output, one line per name: name<TAB>min<TAB>processes<TAB>split-json
 read_pairs() {
-    "${DOTCL_RUNTIME[@]}" "$gate_dir/pairs.lisp" "$1" < /dev/null
+    "${DOTCL_RUNTIME[@]}" "$parity_dir/pairs.lisp" "$1" < /dev/null
 }
 
 # The dotcl command that runs the bench scripts (a Lisp file each). BENCH_RUNTIME is the
 # runtime the Makefile builds for the benchmarks; without it, the built runtime of this tree.
-gate_dir="$(cd "$(dirname "$0")/../gate" && pwd)"
-root="$(cd "$gate_dir/../.." && pwd)"
+parity_dir="$(cd "$(dirname "$0")" && pwd)"
+root="$(cd "$parity_dir/../.." && pwd)"
 if [ -n "${BENCH_RUNTIME:-}" ]; then
     DOTCL_RUNTIME=("$BENCH_RUNTIME" --core "$root/compiler/dotcl.core")
 else

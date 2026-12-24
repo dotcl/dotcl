@@ -48,6 +48,8 @@
 (defun %frc-load (fasl) (%frc-quiet (lambda () (load fasl))))
 
 (defun %frc-dir ()
+  ;; These tests are about the collectible route (reloads that are unloaded again): no reload is kept.
+  (dotnet:static "DotCL.Runtime" "SetFaslReloadBudget" 0)
   (let ((dir (format nil "~a/frc-~a/" (regression-temp-dir) (get-internal-real-time))))
     (ensure-directories-exist dir)
     dir))
@@ -194,3 +196,8 @@
     (list (remove-duplicates results) (<= (length (%frc-live "frcaj")) 3)
           (length kept)))
   ((4) t 20))
+
+;;; The tests above ran with no reload kept; put the default budget back.
+(deftest fasl-reload-collectible.zz-default-budget-back
+  (progn (dotnet:static "DotCL.Runtime" "SetFaslReloadBudget" (* 32 1024 1024)) t)
+  t)

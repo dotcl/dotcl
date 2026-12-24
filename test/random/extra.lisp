@@ -391,8 +391,8 @@
       (1 `(isqrt (abs (* ,x ,y))))
       (1 `(integer-length (* ,x ,y)))
       (1 `(round (/ (+ ,x ,y) 2)))
-      (1 `(mod (- ,x) (if (zerop ,y) 3 ,y)))
-      (1 `(rem (* ,x ,x) (if (zerop ,y) 7 ,y)))
+      (1 `(let ((xn (- ,x)) (xd ,y)) (mod xn (if (zerop xd) 3 xd))))
+      (1 `(let ((xn (* ,x ,x)) (xd ,y)) (rem xn (if (zerop xd) 7 xd))))
       (1 `(if (= (/ ,x 2) (* ,x 1/2)) 1 0))
       (1 `(logcount (logxor ,x (ash ,y -3))))
       (1 `(ldb (byte 8 (mod ,x 60)) ,y))
@@ -576,10 +576,174 @@
         (1 `(eval-when (:compile-toplevel :load-toplevel :execute) (+ ,n ,x)))
         (1 `(+ (length (load-time-value (list (rf-lit-struct ,n ,m) (rf-lit-obj ,m ,n)))) ,x))))))
 
+(defun rf-mask-form (size)
+  "Shapes that mask an integer whose value the compiler cannot bound: LOGAND / LDB of conditionals, LETs, BLOCKs
+   and shifts that may leave the fixnum range, alone and stored into octet and word vectors."
+  (destructuring-bind (x y) (rf-parts size 2)
+    (rcase
+      (1 `(logand (ash ,x (mod ,y 70)) ,(rcase (1 255) (1 65535) (1 #xFFFFFFFF) (1 (1- (expt 2 62))) (1 (1- (expt 2 64))))))
+      (1 `(let ((xv (ash ,x (mod ,y 70)))) (logand xv #xFFFF)))
+      (1 `(logand (if (evenp ,y) (ash ,x (mod ,y 40)) ,x) #xFF))
+      (1 `(block xb (logand (if (minusp ,x) (return-from xb ,y) (* ,x ,y)) 255)))
+      (1 `(ldb (byte 8 0) (let ((xv (+ ,x ,y))) (if (zerop xv) 1 xv))))
+      (1 `(let ((xa (make-array 4 :element-type '(unsigned-byte 8) :initial-element 7)))
+            (setf (aref xa 1) (logand (if (evenp ,y) (ash ,x (mod ,y 50)) (* ,x ,y)) 255))
+            (setf (aref xa 2) (ldb (byte 8 0) (let ((xv (+ ,x ,y))) xv)))
+            (+ (aref xa 1) (aref xa 2) (aref xa 0))))
+      (1 `(let ((xa (make-array 3 :element-type '(unsigned-byte 16) :initial-element 1)))
+            (setf (aref xa 0) (logand (let ((xv (ash ,x (mod ,y 33)))) (if (plusp xv) xv (- xv))) #xFFFF))
+            (aref xa 0)))
+      (1 `(logand ,x (ash ,y (mod ,x 20))))
+      (1 `(ldb (byte (1+ (mod ,y 30)) (mod ,x 20)) (ash ,x (mod ,y 50))))
+      (1 `(logand (the integer (ash ,x (mod ,y 64))) (1- (ash 1 (1+ (mod ,y 61))))))
+      (1 `(let ((xa (make-array 2 :element-type '(unsigned-byte 8))))
+            (setf (aref xa 0) (logand (funcall (lambda (xq) (* xq xq)) ,x) 255))
+            (aref xa 0)))
+      (1 `(logand (+ (ash ,x 40) ,y) #xFF)))))
+
+(defun rf-wrap-form (size)
+  "Shapes where a LOGAND mask asks for the low bits of an operation applied to a shifted or multiplied value that
+   may overflow int64: the modular operations may be computed on the wrapped value, the ones that read the sign or
+   the high bits (ABS SIGNUM MIN MAX comparisons division integer-length right shifts) may not."
+  (destructuring-bind (x y) (rf-parts size 2)
+    (let ((k (nth (random 6) (quote (3 5 7 16 31 40))))
+          (m (nth (random 5) (quote (255 4095 65535 #xffffffff #x7fffffff)))))
+      (rcase
+        (2 `(logand (abs (ash ,x ,k)) ,m))
+        (2 `(logand (signum (ash ,x ,k)) ,m))
+        (1 `(logand (abs (* ,x ,y)) ,m))
+        (1 `(logand (signum (* ,x ,y)) ,m))
+        (1 `(logand (- (abs (ash ,x ,k))) ,m))
+        (1 `(logand (min (ash ,x ,k) ,y) ,m))
+        (1 `(logand (max (ash ,x ,k) ,y) ,m))
+        (1 `(logand (isqrt (abs (ash ,x ,k))) ,m))
+        (1 `(logand (integer-length (ash ,x ,k)) ,m))
+        (1 `(logand (logcount (ash ,x ,k)) ,m))
+        (1 `(logand (ash (ash ,x ,k) ,(- (random 40))) ,m))
+        (1 `(logand (mod (ash ,x ,k) (+ 3 (mod ,y 11))) ,m))
+        (1 `(logand (rem (ash ,x ,k) (+ 3 (mod ,y 11))) ,m))
+        (1 `(logand (floor (ash ,x ,k) (+ 3 (mod ,y 11))) ,m))
+        (1 `(logand (truncate (* ,x ,y) (+ 3 (mod ,x 11))) ,m))
+        (1 `(logand (if (minusp (ash ,x ,k)) 1 2) ,m))
+        (1 `(logand (if (< (* ,x ,y) ,y) 1 2) ,m))
+        (1 `(logand (gcd (ash ,x ,k) 12) ,m))
+        (1 `(logand (+ (ash ,x ,k) (* ,y 3)) ,m))
+        (1 `(logand (logxor (ash ,x ,k) (- ,y)) ,m))))))
+
+(defun rf-capt-form (size)
+  "Shapes where the body of an immediately applied lambda, a local function, a handler or a cleanup assigns a local of
+   the enclosing form, declared or not, or a closure made in a loop reads the loop variable: the variables the
+   analysis of captured and assigned variables decides to box. Compiled and interpreted code have to agree."
+  (destructuring-bind (x y) (rf-parts size 2)
+    (rcase
+      (2 `(let ((xc 0)) ((lambda (xa) (incf xc (logand xa 255))) ,x) ((lambda (xa xb) (setf xc (+ xc (logand xa 255) (logand xb 3)))) ,x ,y) xc))
+      (2 `(let ((xc 0)) (declare (type fixnum xc)) (dotimes (xi 5) ((lambda (xa) (setf xc (logand (+ xc (logand xa 255) xi) #xffff))) ,x)) xc))
+      (1 `(let ((xc 1)) (flet ((xf (xa) (setf xc (logand (+ (* xc 3) (logand xa 255)) 65535)))) (xf ,x) (xf ,y) xc)))
+      (1 `(let ((xc 0)) (labels ((xf (n) (when (> n 0) (incf xc n) (xf (1- n))))) (xf (+ 1 (mod ,x 5))) xc)))
+      (1 `(let ((xc 0)) (handler-case (progn (setf xc (logand ,x 255)) (error "e") (setf xc 99)) (error () (incf xc 1))) xc))
+      (2 `(let ((xc 0) (xi 0)) (declare (type fixnum xc xi)) (tagbody top ((lambda (xa) (incf xc (logand xa 7)) (incf xi)) ,x) (when (< xi 4) (go top))) xc))
+      (1 `(let ((xfs (quote ())) (xc 0)) (dotimes (xi 4) (push (lambda () (incf xc (+ xi 1))) xfs)) (dolist (xf xfs) (funcall xf)) (+ xc (length xfs))))
+      (1 `(let ((xs 0)) (dotimes (xi 3) (funcall (lambda () (incf xs (* xi (logand ,x 3)))))) xs))
+      (1 `(let ((xc 0)) (unwind-protect (setf xc (logand ,x 15)) (incf xc 100)) xc))
+      (1 `(let ((xc 0)) ((lambda (xa &optional (xb 5)) (incf xc (+ (logand xa 7) xb))) ,x) xc))
+      (1 `(let ((xc 0)) (declare (type (signed-byte 32) xc)) ((lambda (xa) (declare (type (unsigned-byte 8) xa)) (setf xc (+ xc xa))) (logand ,x 255)) xc))
+      (1 `(let ((xv (make-array 3 :element-type (quote (unsigned-byte 8)) :initial-element 0)) (xi 0)) ((lambda (xa) (setf (aref xv xi) (logand xa 255)) (incf xi)) ,x) (+ (aref xv 0) xi)))
+      (1 `(let ((xc 1)) ((lambda (xc) (setf xc (+ (logand xc 255) 1)) xc) ,x) xc))
+      (1 `(let ((xc 0) (xd 0)) ((lambda (xa) (setf xd (logand xa 31)) ((lambda (xb) (incf xc (+ xb xd))) (logand ,y 7))) ,x) (+ xc xd))))))
+
+(defvar cl-user::*rf-capt-rate*
+  (let ((v #+dotcl (dotcl:getenv "RF_CAPT_RATE") #+sbcl (sb-ext:posix-getenv "RF_CAPT_RATE") #-(or dotcl sbcl) nil))
+    (if v (let ((*read-eval* nil)) (read-from-string v)) 0))
+  "Fraction of the extra shapes that are the captured-and-assigned-variable family (RF_CAPT_RATE in the environment).")
+
+(defvar cl-user::*rf-wrap-rate*
+  (let ((v #+dotcl (dotcl:getenv "RF_WRAP_RATE") #+sbcl (sb-ext:posix-getenv "RF_WRAP_RATE") #-(or dotcl sbcl) nil))
+    (if v (let ((*read-eval* nil)) (read-from-string v)) 0))
+  "Fraction of the extra shapes that are the wrapped-operand family (RF_WRAP_RATE in the environment).")
+
+(defvar cl-user::*rf-mask-rate*
+  (let ((v #+dotcl (dotcl:getenv "RF_MASK_RATE") #+sbcl (sb-ext:posix-getenv "RF_MASK_RATE") #-(or dotcl sbcl) nil))
+    (if v (let ((*read-eval* nil)) (read-from-string v)) 0))
+  "Fraction of the extra shapes that are the mask family (RF_MASK_RATE in the environment).")
+
+(defun rf-letdecl-form (size)
+  "Shapes around a LET of one declared variable that is its own value, alone and under BLOCK / LOCALLY / MACROLET, and the
+   ones that must not fold: assigned, captured, with a second variable, wider than the declaration, multiple valued."
+  (destructuring-bind (x y) (rf-parts size 2)
+    (rcase
+      (1 `(let ((xo (logand ,x 255))) (declare (type (unsigned-byte 8) xo)) xo))
+      (1 `(let ((xo (logand ,x 255))) (declare (type (unsigned-byte 8) xo)) (block xb xo)))
+      (1 `(macrolet ((xh () 1)) (let ((xo (logand ,x 127))) (declare (type (unsigned-byte 8) xo)) (block xb xo))))
+      (1 `(let ((xo (logand ,x 127))) (declare (type (unsigned-byte 8) xo)) (setq xo (1+ xo)) xo))
+      (1 `(let ((xo (logand ,x 255))) (declare (type (unsigned-byte 8) xo)) (funcall (lambda () xo))))
+      (1 `(let ((xs (make-string 3 :initial-element #\a)))
+            (setf (schar xs 1) (code-char (let ((xo (logand ,x 255))) (declare (type (unsigned-byte 8) xo)) (block xb xo))))
+            (char-code (schar xs 1))))
+      (1 `(let ((xv (make-array 3 :element-type '(unsigned-byte 32) :initial-element 0)))
+            (setf (aref xv 1) (macrolet ((xh () 2)) (locally (logand ,x 65535))))
+            (+ (aref xv 1) (aref xv 0))))
+      (1 `(let ((xo (floor ,x 2))) (declare (type integer xo)) xo))
+      (1 `(let ((xo (logand ,x 255)) (xp ,y)) (declare (type (unsigned-byte 8) xo) (ignorable xp)) xo))
+      (1 `(let* ((xp (logand ,y 15)) (xo (logand ,x 255))) (declare (type (unsigned-byte 8) xo) (type (unsigned-byte 4) xp)) (+ xo xp)))
+      (1 `(let ((xa (make-array 4 :element-type '(unsigned-byte 8) :initial-element 9)))
+            (setf (aref xa 2) (logand ,x 255))
+            (let ((xo (aref xa 2))) (declare (type (unsigned-byte 8) xo)) (+ xo (aref xa 0)))))
+      (1 `(multiple-value-list (let ((xo (logand ,x 255))) (declare (type (unsigned-byte 8) xo)) (values xo 1)))))))
+
+(defvar cl-user::*rf-letdecl-rate*
+  (let ((v #+dotcl (dotcl:getenv "RF_LETDECL_RATE") #+sbcl (sb-ext:posix-getenv "RF_LETDECL_RATE") #-(or dotcl sbcl) nil))
+    (if v (let ((*read-eval* nil)) (read-from-string v)) 0))
+  "Fraction of the extra shapes that are the LET-with-declaration family (RF_LETDECL_RATE in the environment).")
+
+(defvar cl-user::*rf-ctrl-rate*
+  (let ((v #+dotcl (dotcl:getenv "RF_CTRL_RATE") #+sbcl (sb-ext:posix-getenv "RF_CTRL_RATE") #-(or dotcl sbcl) nil))
+    (if v (let ((*read-eval* nil)) (read-from-string v)) 0))
+  "Fraction of the extra shapes drawn from the control-flow and multiple-value families only (RF_CTRL_RATE in the
+   environment): multiple values, non-local exits, local functions, conditions, restarts and the closure shapes.")
+
+(defun rf-ctrl-form (size)
+  (rcase
+    (3 (rf-mv-form size))
+    (3 (rf-exit-form size))
+    (3 (rf-call-form size))
+    (3 (rf-condition-form size))
+    (2 (rf-cond2-form size))
+    (2 (rf-closure-form size))
+    (2 (rf-restart2-form size))))
+
+(defvar cl-user::*rf-family*
+  (let ((v #+dotcl (dotcl:getenv "RF_FAMILY") #+sbcl (sb-ext:posix-getenv "RF_FAMILY") #-(or dotcl sbcl) nil))
+    (if v (intern (string-upcase v) "KEYWORD") nil))
+  "RF_FAMILY in the environment: OBJ, STREAM, SEQ or NUM, the group of shapes RF_FAMILY_RATE draws from.")
+(defvar cl-user::*rf-family-rate*
+  (let ((v #+dotcl (dotcl:getenv "RF_FAMILY_RATE") #+sbcl (sb-ext:posix-getenv "RF_FAMILY_RATE") #-(or dotcl sbcl) nil))
+    (if v (let ((*read-eval* nil)) (read-from-string v)) 0))
+  "Fraction of the extra shapes drawn from the group RF_FAMILY names (RF_FAMILY_RATE in the environment).")
+
+(defun rf-family-form (size)
+  (ecase cl-user::*rf-family*
+    (:obj (rcase (3 (rf-clos-form size)) (3 (rf-clos2-form size)) (3 (rf-slots-form size)) (1 (rf-place-form size))))
+    (:stream (rcase (3 (rf-stream-form size)) (3 (rf-print-form size)) (2 (rf-printvar-form size)) (3 (rf-format-form size))
+                    (2 (rf-string-form size)) (2 (rf-string2-form size))))
+    (:seq (rcase (4 (rf-seq-form size)) (2 (rf-loop-form size)) (1 (rf-hash2-form size)) (1 (rf-array2-form size))))
+    (:num (rcase (4 (rf-number-form size)) (3 (rf-mask-form size)) (2 (rf-float-form size)) (2 (rf-array-form size))))))
+
 (defun make-random-integer-form (size)
   ;; One value: a shape's second value (the float remainder of FLOOR, the
   ;; present-p of GETHASH) would reach a MULTIPLE-VALUE-CALL of #'+ when the
   ;; shape ends the body of a local function.
+  (if (and (>= size 4) cl-user::*rf-family* (plusp cl-user::*rf-family-rate*) (< (random 1.0) cl-user::*rf-family-rate*))
+      (list (quote values) (rf-family-form size))
+  (if (and (>= size 4) (plusp cl-user::*rf-ctrl-rate*) (< (random 1.0) cl-user::*rf-ctrl-rate*))
+      (list (quote values) (rf-ctrl-form size))
+  (if (and (>= size 4) (plusp cl-user::*rf-letdecl-rate*) (< (random 1.0) cl-user::*rf-letdecl-rate*))
+      (list 'values (let ((f (rf-letdecl-form size))) (if (and (consp f) (eq (car f) 'multiple-value-list)) (list 'length f) f)))
+  (if (and (>= size 4) (plusp cl-user::*rf-capt-rate*) (< (random 1.0) cl-user::*rf-capt-rate*))
+      (list (quote values) (rf-capt-form size))
+  (if (and (>= size 4) (plusp cl-user::*rf-wrap-rate*) (< (random 1.0) cl-user::*rf-wrap-rate*))
+      (list (quote values) (rf-wrap-form size))
+  (if (and (>= size 4) (plusp cl-user::*rf-mask-rate*) (< (random 1.0) cl-user::*rf-mask-rate*))
+      (list 'values (rf-mask-form size))
   (if (and (>= size 4) (< (random 1.0) cl-user::*rf-extra-rate*))
       (list 'values
        (rcase
@@ -604,6 +768,8 @@
         (2 (rf-closure-form size))
         (2 (rf-number-form size))
         (2 (rf-print-form size))
+        (2 (rf-mask-form size))
+        (2 (let ((f (rf-letdecl-form size))) (if (and (consp f) (eq (car f) 'multiple-value-list)) (list 'length f) f)))
         (2 (rf-clos2-form size))
         (2 (rf-slots-form size))
         (2 (rf-restart2-form size))
@@ -611,4 +777,4 @@
         (2 (rf-stream-form size))
         (2 (rf-printvar-form size))
         (4 (rf-literal-form size))))
-      (funcall *rf-original-make-random-integer-form* size)))
+      (funcall *rf-original-make-random-integer-form* size)))))))))

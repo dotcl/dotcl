@@ -5,12 +5,26 @@ namespace DotCL;
 
 public static partial class Runtime
 {
+    /// <summary>The default method of a standard generic function that the runtime calls itself (SLOT-MISSING,
+    /// SLOT-UNBOUND): a primary method on T for each required argument, so that an :AROUND / :BEFORE / :AFTER method
+    /// of a program has a primary method to run with and CALL-NEXT-METHOD of a program's method reaches the default.</summary>
+    private static void AddDefaultPrimary(GenericFunction gf, int required, Func<LispObject[], LispObject> body)
+    {
+        var tCls = Runtime.FindClass(Startup.Sym("T"));
+        LispObject specializers = Nil.Instance;
+        for (int i = 0; i < required; i++) specializers = new Cons(tCls, specializers);
+        Runtime.AddMethod(gf, Runtime.MakeMethod(specializers, Nil.Instance, new LispFunction(args => body(args))));
+    }
+
     internal static void RegisterCLOSBuiltins()
     {
         // CLOS internal primitives
         Startup.RegisterBinary("%MAKE-GF", Runtime.MakeGF);
         Startup.RegisterBinary("%REGISTER-GF", Runtime.RegisterGF);
         Startup.RegisterUnary("%CLEAR-DEFGENERIC-INLINE-METHODS", Runtime.ClearDefgenericInlineMethods);
+        Startup.RegisterUnaryOnSymbol("%SLOT-CACHE-PUSHES", "DOTCL", _ => Fixnum.Make(System.Threading.Interlocked.Read(ref ReaderCache.PushCount)));
+        Startup.RegisterUnaryOnSymbol("%PROTOCOL-FAST-NAMES", "DOTCL", _ => Runtime.ProtocolFastNames());
+        Startup.RegisterUnaryOnSymbol("%CLOS-COUNTER", "DOTCL", a => Fixnum.Make(a is Fixnum f ? (f.Value == 1 ? Runtime.ClassNameSlowCount : f.Value == 2 ? (Runtime.AnyInvocationProtocolCustomized ? 1 : 0) : f.Value == 3 ? Runtime.PrintMemoComputes : f.Value == 4 ? Runtime.ProtocolSlowCount : f.Value == 5 ? Runtime.SubclassScans : f.Value == 6 ? Runtime.EqlSigLooseHits : f.Value == 7 ? CTypeOps.SubtypepClassPairs : f.Value == 8 ? Runtime.ChainClosureCalls : Runtime.GfIc1Misses) : 0));
         Startup.RegisterBinary("%MARK-DEFGENERIC-INLINE-METHOD", Runtime.MarkDefgenericInlineMethod);
         Emitter.CilAssembler.RegisterFunction("%REGISTER-METHOD-COMBINATION",
             new LispFunction(args =>
@@ -68,6 +82,7 @@ public static partial class Runtime
             var cnDefaultMethod = Runtime.MakeMethod(cnSpecializers, Nil.Instance,
                 new LispFunction(args => Runtime.ClassName(args[0])));
             ((LispMethod)cnDefaultMethod).RequiredCount = 1;
+            Runtime.ClassNameDefaultMethod = cnDefaultMethod;
             Runtime.AddMethod(cnGF, cnDefaultMethod);
         }
         // (SETF CLASS-NAME) as a proper GF
@@ -187,12 +202,19 @@ public static partial class Runtime
                 // A structure instance has slots too (SBCL serves them here as well).
                 if (LispStruct.TryAs(obj, out _) && args[2] is SlotDefinition stSlot)
                     return Runtime.SlotValue(obj, stSlot.Name);
+                if (Runtime.ExtraSlotMeta(obj) != null && args[2] is SlotDefinition hes)
+                {
+                    bool was = Runtime.InClassMetaSlotProtocol;
+                    Runtime.InClassMetaSlotProtocol = true;
+                    try { return Runtime.SlotValue(obj, hes.Name); }
+                    finally { Runtime.InClassMetaSlotProtocol = was; }
+                }
                 if (obj is not LispInstance inst)
                     throw new LispErrorException(new LispTypeError("SLOT-VALUE-USING-CLASS: not a CLOS instance", args[1]));
                 if (args[2] is not SlotDefinition slotDef)
                     throw new LispErrorException(new LispTypeError("SLOT-VALUE-USING-CLASS: slot-def is not a slot definition", args[2]));
                 if (!inst.Class.TryGetSlotIndex(slotDef, out int idx))
-                    throw new LispErrorException(new LispError($"SLOT-VALUE-USING-CLASS: no slot named {slotDef.Name.Name} in {inst.Class.Name.Name}"));
+                    throw Runtime.TornOrSlotError(inst.Class, $"SLOT-VALUE-USING-CLASS: no slot named {slotDef.Name.Name} in {inst.Class.Name.Name}");
                 return Runtime.SlotValueDirect(inst, idx, slotDef.Name, slotDef.Name.Name);
             }));
             ((LispMethod)svucDefault).RequiredCount = 3;
@@ -214,12 +236,19 @@ public static partial class Runtime
                 var obj = args[2] is LispInstanceCondition lic3 ? lic3.Instance : args[2];
                 if (LispStruct.TryAs(obj, out _) && args[3] is SlotDefinition stSlot)
                     return Runtime.SetSlotValue(obj, stSlot.Name, newVal);
+                if (Runtime.ExtraSlotMeta(obj) != null && args[3] is SlotDefinition hes)
+                {
+                    bool was = Runtime.InClassMetaSlotProtocol;
+                    Runtime.InClassMetaSlotProtocol = true;
+                    try { return Runtime.SetSlotValue(obj, hes.Name, newVal); }
+                    finally { Runtime.InClassMetaSlotProtocol = was; }
+                }
                 if (obj is not LispInstance inst)
                     throw new LispErrorException(new LispTypeError("(SETF SLOT-VALUE-USING-CLASS): not a CLOS instance", args[2]));
                 if (args[3] is not SlotDefinition slotDef)
                     throw new LispErrorException(new LispTypeError("(SETF SLOT-VALUE-USING-CLASS): slot-def is not a slot definition", args[3]));
                 if (!inst.Class.TryGetSlotIndex(slotDef, out int idx))
-                    throw new LispErrorException(new LispError($"(SETF SLOT-VALUE-USING-CLASS): no slot named {slotDef.Name.Name} in {inst.Class.Name.Name}"));
+                    throw Runtime.TornOrSlotError(inst.Class, $"(SETF SLOT-VALUE-USING-CLASS): no slot named {slotDef.Name.Name} in {inst.Class.Name.Name}");
                 return Runtime.SetSlotValueDirect(inst, idx, slotDef.Name.Name, newVal);
             }));
             ((LispMethod)setfSvucDefault).RequiredCount = 4;
@@ -245,6 +274,13 @@ public static partial class Runtime
                 var obj = args[1] is LispInstanceCondition licb ? licb.Instance : args[1];
                 if (LispStruct.TryAs(obj, out _) && args[2] is SlotDefinition stSlot)
                     return Runtime.SlotBoundp(obj, stSlot.Name);
+                if (Runtime.ExtraSlotMeta(obj) != null && args[2] is SlotDefinition hes)
+                {
+                    bool was = Runtime.InClassMetaSlotProtocol;
+                    Runtime.InClassMetaSlotProtocol = true;
+                    try { return Runtime.SlotBoundp(obj, hes.Name); }
+                    finally { Runtime.InClassMetaSlotProtocol = was; }
+                }
                 if (obj is not LispInstance inst)
                     throw new LispErrorException(new LispTypeError("SLOT-BOUNDP-USING-CLASS: not a CLOS instance", args[1]));
                 if (args[2] is not SlotDefinition slotDef)
@@ -271,6 +307,13 @@ public static partial class Runtime
                 if (args.Length < 3)
                     throw new LispErrorException(new LispProgramError("SLOT-MAKUNBOUND-USING-CLASS: wrong number of arguments"));
                 var obj = args[1] is LispInstanceCondition licm ? licm.Instance : args[1];
+                if (Runtime.ExtraSlotMeta(obj) != null && args[2] is SlotDefinition hes)
+                {
+                    bool was = Runtime.InClassMetaSlotProtocol;
+                    Runtime.InClassMetaSlotProtocol = true;
+                    try { return ((LispFunction)Startup.Sym("SLOT-MAKUNBOUND").Function!).Invoke(new LispObject[] { obj, hes.Name }); }
+                    finally { Runtime.InClassMetaSlotProtocol = was; }
+                }
                 if (obj is not LispInstance inst)
                     throw new LispErrorException(new LispTypeError("SLOT-MAKUNBOUND-USING-CLASS: not a CLOS instance", args[1]));
                 if (args[2] is not SlotDefinition slotDef)
@@ -291,10 +334,17 @@ public static partial class Runtime
                 Symbol sym => sym.Name,
                 _ => args[1].ToString()
             };
+            // AMOP 5.4: a program's SLOT-MAKUNBOUND-USING-CLASS method on the class of a metaobject.
+            if (Runtime.ViaSlotProtocol(obj0, args[1], name, out var pMeta, out var pSlot)
+                && Startup.Sym("SLOT-MAKUNBOUND-USING-CLASS").Function is LispFunction pSmuc)
+            {
+                Runtime.CallForPrimary(pSmuc, pMeta, obj0, pSlot);
+                return args[0];
+            }
             // Metaclass-added slot on a class metaobject.
             if (obj0 is LispClass klass && klass.Metaclass != null)
             {
-                klass.ExtraSlots?.TryRemove(name, out _);
+                Runtime.RemoveMetaSlot(klass, name);
                 return klass;
             }
             // Funcallable instance: its slots live in ExtraSlots (see SlotBoundp).
@@ -303,6 +353,12 @@ public static partial class Runtime
             {
                 gfm.ExtraSlots?.TryRemove(name, out _);
                 return gfm;
+            }
+            // A method under a method class that adds slots: they live in ExtraSlots too.
+            if (obj0 is LispMethod mth && mth.MetaClass != null && mth.MetaClass.SlotIndex.ContainsKey(name))
+            {
+                mth.ExtraSlots?.TryRemove(name, out _);
+                return mth;
             }
             if (obj0 is LispCondition cond)
             {
@@ -339,19 +395,23 @@ public static partial class Runtime
             Runtime.SlotMakunboundDirect(inst, idx, name);
             return args[0];
         }));
-        Emitter.CilAssembler.RegisterFunction("SLOT-EXISTS-P", new LispFunction(args => {
+        var slotExistsFn = new LispFunction(args => {
             if (args.Length != 2) throw new LispErrorException(new LispProgramError("SLOT-EXISTS-P requires exactly 2 arguments"));
             var obj0 = args[0] is LispInstanceCondition lic1 ? lic1.Instance : args[0];
             return Runtime.SlotExists(obj0, args[1]);
-        }));
+        });
+        slotExistsFn.SetDirectDelegate((Func<LispObject, LispObject, LispObject>)((o, n) =>
+            Runtime.SlotExists(o is LispInstanceCondition lic2 ? lic2.Instance : o, n)));
+        Emitter.CilAssembler.RegisterFunction("SLOT-EXISTS-P", slotExistsFn);
         // SLOT-MISSING generic function
         var slotMissingSym = Startup.Sym("SLOT-MISSING");
         GenericFunction slotMissingGF = null!;
-        slotMissingGF = new GenericFunction(slotMissingSym, -1,
+        slotMissingGF = new GenericFunction(slotMissingSym, 4,
             args => { Runtime.CheckArgCount("SLOT-MISSING", args, 4, 5); return Runtime.DispatchGFOrDefault(slotMissingGF, args, Runtime.SlotMissingDefault); });
         slotMissingSym.Function = slotMissingGF;
         Runtime.RegisterGF(slotMissingSym, slotMissingGF);
         Emitter.CilAssembler.RegisterFunction("SLOT-MISSING", slotMissingGF);
+        AddDefaultPrimary(slotMissingGF, 4, Runtime.SlotMissingDefault);
         // SLOT-UNBOUND generic function
         var slotUnboundSym = Startup.Sym("SLOT-UNBOUND");
         GenericFunction slotUnboundGF = null!;
@@ -360,6 +420,7 @@ public static partial class Runtime
         slotUnboundSym.Function = slotUnboundGF;
         Runtime.RegisterGF(slotUnboundSym, slotUnboundGF);
         Emitter.CilAssembler.RegisterFunction("SLOT-UNBOUND", slotUnboundGF);
+        AddDefaultPrimary(slotUnboundGF, 3, Runtime.SlotUnboundDefault);
 
         // UPDATE-INSTANCE-FOR-DIFFERENT-CLASS as a proper GF
         {
@@ -597,6 +658,7 @@ public static partial class Runtime
         RegClos("%SLOT-DEF-DOCUMENTATION-OR-NIL",
             a => a[0] is SlotDefinition sd ? sd.Documentation : Nil.Instance, 1);
         RegClos("%SET-CLASS-DEFAULT-INITARGS", a => Runtime.SetClassDefaultInitargs(a[0], a[1]), 2);
+        RegClos("%WITH-DEFAULT-INITARGS", a => Runtime.WithDefaultInitargs(a[0], a[1]), 2);
         RegClos("%FIND-CLASS-OR-NIL", a => Runtime.FindClassOrNil(a[0]), 1);
         RegClos("%SPECIALIZER-CLASS", a => Runtime.SpecializerClass(a[0]), 1);
         RegClos("%SET-SLOT-VALUE", a => Runtime.SetSlotValue(a[0], a[1], a[2]), 3);
@@ -698,7 +760,7 @@ public static partial class Runtime
         }
 
         // FIND-CLASS
-        Emitter.CilAssembler.RegisterFunction("FIND-CLASS", new LispFunction(args => {
+        var findClassFn = new LispFunction(args => {
             if (args.Length == 0) throw new LispErrorException(new LispProgramError("FIND-CLASS: too few arguments"));
             if (args.Length > 3) throw new LispErrorException(new LispProgramError($"FIND-CLASS: too many arguments: {args.Length} (expected 1-3)"));
             bool errorp = args.Length < 2 || Runtime.IsTruthy(args[1]);
@@ -708,7 +770,11 @@ public static partial class Runtime
                 && Runtime.FindCompileTimeClass(args[0]) is LispClass pending)
                 return pending;
             return errorp ? Runtime.FindClass(args[0]) : Runtime.FindClassOrNil(args[0]);
-        }, "FIND-CLASS"));
+        }, "FIND-CLASS");
+        findClassFn.SetDirectDelegate((Func<LispObject, LispObject>)Runtime.FindClassDirect);
+        findClassFn.SetDirectDelegate((Func<LispObject, LispObject, LispObject>)((n, e) =>
+            Runtime.IsTruthy(e) ? Runtime.FindClassDirect(n) : Runtime.FindClassOrNil(n)));
+        Emitter.CilAssembler.RegisterFunction("FIND-CLASS", findClassFn);
         Emitter.CilAssembler.RegisterFunction("%COMPILER-DEFCLASS",
             new LispFunction(args => Runtime.CompilerDefclass(args[0]), "%COMPILER-DEFCLASS", 1));
         var findOrForward = new LispFunction(args => Runtime.FindOrForwardClass(args[0]),
@@ -1513,8 +1579,11 @@ public static partial class Runtime
         Emitter.CilAssembler.RegisterFunction("ENSURE-CLASS", new LispFunction(args => {
             // (ensure-class name &key metaclass direct-superclasses direct-slots ...)
             var name = args[0];
-            // Normalize name to a symbol (list names become their print-name symbol)
-            Symbol nameSym = name is Symbol s ? s : Startup.Sym(name.ToString() ?? "");
+            // A class name is a symbol: NIL is a symbol too, but it names no class.
+            if (name is not Symbol s || name is Nil)
+                throw new LispErrorException(new LispTypeError(
+                    "ENSURE-CLASS: not a class name: " + FormatObject(name, true), name, Startup.Sym("SYMBOL")));
+            Symbol nameSym = s;
             LispObject metaclassSpec = Nil.Instance, supersSpec = Nil.Instance;
             // Metaclass-slot initargs (e.g. :type-name), plus :DIRECT-SLOTS and
             // :DIRECT-DEFAULT-INITARGS, which MakeClassCore reads from here.

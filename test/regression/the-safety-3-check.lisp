@@ -29,8 +29,9 @@
 (deftest-emitting-only let-declared-type-safety-3.accepts
   (values (funcall (compile nil '(lambda (x) (declare (optimize (safety 3))) (let ((y x)) (declare (type string y)) y))) "s")
           (funcall (compile nil '(lambda (x) (declare (optimize (safety 3))) (let* ((a 1) (y (car x))) (declare (type (integer 0 3) y)) (+ a y)))) '(2))
-          (funcall (compile nil '(lambda (x) (let ((y x)) (declare (type string y)) y))) 1))
-  "s" 3 1)
+          (handler-case (funcall (compile nil '(lambda (x) (let ((y x)) (declare (type string y)) y))) 1)
+            (type-error () :type-error)))
+  "s" 3 :type-error)
 
 ;;; A declaimed FTYPE that is wrong about a parameter (as in real libraries) does not make a function
 ;;; compiled under (safety 0) reject the argument; at the default safety it still does.

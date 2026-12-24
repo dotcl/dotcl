@@ -13,6 +13,12 @@ public abstract class ChildProcess
     public abstract void WaitForExit();
     /// <summary>Kill the child and its descendants.</summary>
     public abstract void Kill();
+    /// <summary>Ask the child to stop: SIGTERM to its process group on Unix, and SIGKILL if it is still
+    /// there after GRACEMS. Where there is no such signal (Windows) this is Kill.</summary>
+    public virtual void Terminate(int graceMs = 3000) => Kill();
+    /// <summary>Send SIGNAL (a signal number) to the child's process group. Where that is not
+    /// possible (Windows) this is Kill.</summary>
+    public virtual void Signal(int signal) => Kill();
     public abstract System.IO.StreamWriter StandardInput { get; }
     public abstract System.IO.StreamReader StandardOutput { get; }
     public abstract System.IO.StreamReader StandardError { get; }
@@ -76,6 +82,22 @@ internal sealed unsafe class SpawnedChildProcess : ChildProcess
     public override int ExitCode => _exited.IsSet ? _exitCode
         : throw new InvalidOperationException("Process must exit before requested information can be determined.");
     public override void WaitForExit() => _exited.Wait();
+    public override void Terminate(int graceMs = 3000)
+    {
+        if (_exited.IsSet) return;
+        Signal(SIGTERM);
+        var watcher = new System.Threading.Thread(() =>
+        {
+            if (!_exited.Wait(graceMs)) Kill();
+        }) { IsBackground = true, Name = "dotcl-terminate-" + _pid };
+        watcher.Start();
+    }
+    public override void Signal(int signal)
+    {
+        if (_exited.IsSet) return;
+        // The child leads a process group of its own: signal the group, so its descendants hear it too.
+        if (kill(-_pid, signal) != 0) kill(_pid, signal);
+    }
     public override void Kill()
     {
         if (_exited.IsSet) return;
@@ -236,7 +258,7 @@ internal sealed unsafe class SpawnedChildProcess : ChildProcess
         return arr;
     }
 
-    private const int EINTR = 4, SIGKILL = 9, SIGPIPE = 13;
+    private const int EINTR = 4, SIGKILL = 9, SIGPIPE = 13, SIGTERM = 15;
     private const int O_CLOEXEC_LINUX = 0x80000;
     private const ulong FIOCLEX_DARWIN = 0x20006601;
     private const int POSIX_SPAWN_SETPGROUP = 0x02, POSIX_SPAWN_SETSIGDEF = 0x04, POSIX_SPAWN_SETSIGMASK = 0x08;

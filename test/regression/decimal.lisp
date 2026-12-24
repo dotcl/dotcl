@@ -1,70 +1,70 @@
 ;;; Item A: first-class CLR decimal (LispDecimal): reader/printer, predicates,
 ;;; exact rational round-trip, tower participation by value, and .NET marshalling.
 
-;; --- reader / printer (#m, scale preserved) ---
+;; --- reader / printer (1.50m0, scale preserved) ---
 (deftest dec-read-print
-  (princ-to-string #m1.50)
-  "#m1.50")
+  (princ-to-string 1.50m0)
+  "1.50m0")
 
 (deftest dec-read-string-form
-  (princ-to-string #m"3.14159")
-  "#m3.14159")
+  (princ-to-string 3.14159m0)
+  "3.14159m0")
 
 (deftest dec-read-preserves-scale        ; 1.50m keeps its trailing zero
-  (princ-to-string #m1.500)
-  "#m1.500")
+  (princ-to-string 1.500m0)
+  "1.500m0")
 
 ;; --- predicates / type ---
 (deftest dec-decimalp
-  (list (dotcl:decimalp #m1.5) (dotcl:decimalp 1.5) (dotcl:decimalp 3/2))
+  (list (dotcl:decimalp 1.5m0) (dotcl:decimalp 1.5) (dotcl:decimalp 3/2))
   (t nil nil))
 
 (deftest dec-number-classification        ; third exactness category
-  (list (numberp #m1.5) (realp #m1.5) (rationalp #m1.5) (floatp #m1.5)
-        (typep #m1.5 'decimal) (typep #m1.5 'real) (typep #m1.5 'rational))
+  (list (numberp 1.5m0) (realp 1.5m0) (rationalp 1.5m0) (floatp 1.5m0)
+        (typep 1.5m0 'decimal) (typep 1.5m0 'real) (typep 1.5m0 'rational))
   (t t nil nil t t nil))
 
 ;; --- exact conversions out ---
 (deftest dec-rational-exact
-  (list (rational #m1.50) (rational #m100) (rational #m0.125))
+  (list (rational 1.50m0) (rational 100.m0) (rational 0.125m0))
   (3/2 100 1/8))
 
 (deftest dec-float
-  (list (float #m1.5) (float #m1.5 1d0))
+  (list (float 1.5m0) (float 1.5m0 1d0))
   (1.5 1.5d0))
 
 ;; --- tower participates by exact value; standard ops yield standard types (invariant) ---
 (deftest dec-equal-by-value               ; = compares value, ignoring scale/type
-  (list (= #m1.0 1) (= #m1.50 3/2) (= #m1.0 #m1.00) (= #m0.5 0.5))
+  (list (= 1.0m0 1) (= 1.50m0 3/2) (= 1.0m0 1.00m0) (= 0.5m0 0.5))
   (t t t t))
 
 (deftest dec-order
-  (list (< #m1.5 #m1.6) (> #m2.5 #m1.5) (<= #m1.0 1) (>= #m2.0 2))
+  (list (< 1.5m0 1.6m0) (> 2.5m0 1.5m0) (<= 1.0m0 1) (>= 2.0m0 2))
   (t t t t))
 
 (deftest dec-arith-degrades-to-rational   ; standard + never produces a decimal
-  (list (+ #m1.5 1) (* #m0.5 4) (- #m1.5) (abs #m-2.5)
-        (dotcl:decimalp (+ #m1.5 #m1.5)))
+  (list (+ 1.5m0 1) (* 0.5m0 4) (- 1.5m0) (abs -2.5m0)
+        (dotcl:decimalp (+ 1.5m0 1.5m0)))
   (5/2 2 -3/2 5/2 nil))
 
 ;; --- eql is representation-sensitive (scale); = is value-based ---
 (deftest dec-eql
-  (list (eql #m1.0 #m1.0) (eql #m1.0 #m1.00) (eql #m1.5 #m1.5))
+  (list (eql 1.0m0 1.0m0) (eql 1.0m0 1.00m0) (eql 1.5m0 1.5m0))
   (t nil t))
 
 ;; --- .NET interop: decimal-returning/-taking APIs marshal with scale intact ---
 (deftest dec-interop-outbound             ; System.Decimal.Parse -> LispDecimal, scale kept
   (let ((d (dotnet:static "System.Decimal" "Parse" "12.750")))
     (list (dotcl:decimalp d) (princ-to-string d) (= d 51/4)))
-  (t "#m12.750" t))
+  (t "12.750m0" t))
 
 (deftest dec-interop-inbound-exact        ; a CL ratio marshals into a decimal param exactly
   (princ-to-string (dotnet:static "System.Decimal" "Multiply" 1/2 4))
-  "#m2.0")
+  "2.0m0")
 
 (deftest dec-interop-decimal-in-out
-  (princ-to-string (dotnet:static "System.Decimal" "Add" #m1.25 #m2.25))
-  "#m3.50")
+  (princ-to-string (dotnet:static "System.Decimal" "Add" 1.25m0 2.25m0))
+  "3.50m0")
 
 (deftest dec-interop-precision-error      ; 1/3 is not exactly representable as decimal
   (handler-case (progn (dotnet:static "System.Decimal" "Multiply" 1/3 1) :no-error)
@@ -94,43 +94,43 @@
 ;;; compile phase to diagnose from.
 
 (deftest-compiled-only dec-decl-add-preserves-scale
-  (let ((r (%dec-sum #m1.50 #m2.25)))
+  (let ((r (%dec-sum 1.50m0 2.25m0)))
     (list (dotcl:decimalp r) (princ-to-string r)))
-  (t "#m3.75"))
+  (t "3.75m0"))
 
 (deftest-compiled-only dec-decl-sub
-  (princ-to-string (%dec-diff #m5.00 #m1.25))
-  "#m3.75")
+  (princ-to-string (%dec-diff 5.00m0 1.25m0))
+  "3.75m0")
 
 (deftest-compiled-only dec-decl-mul
-  (princ-to-string (%dec-mul #m1.5 #m2))
-  "#m3.0")
+  (princ-to-string (%dec-mul 1.5m0 2.m0))
+  "3.0m0")
 
 (deftest-compiled-only dec-decl-neg
-  (princ-to-string (%dec-neg #m3.14))
-  "#m-3.14")
+  (princ-to-string (%dec-neg 3.14m0))
+  "-3.14m0")
 
 (deftest-compiled-only dec-decl-chain               ; (+ (* x y) z), all native decimal
-  (princ-to-string (%dec-chain #m1.5 #m2.0 #m0.25))
-  "#m3.25")
+  (princ-to-string (%dec-chain 1.5m0 2.0m0 0.25m0))
+  "3.25m0")
 
 ;; let-bound decimal locals get the same native path
 (deftest-compiled-only dec-decl-let
-  (let ((r (let ((a #m1.50) (b #m2.25))
+  (let ((r (let ((a 1.50m0) (b 2.25m0))
              (declare (type dotcl:decimal a b))
              (+ a b))))
     (list (dotcl:decimalp r) (princ-to-string r)))
-  (t "#m3.75"))
+  (t "3.75m0"))
 
 ;; (the dotcl:decimal E) is a "strong" trigger: native decimal arithmetic even without a
 ;; declared local. Bare-literal arithmetic (dec-arith-degrades-to-rational) stays on
 ;; the standard tower: only a declared decimal / (the decimal) opts into native ops.
 (deftest-compiled-only dec-the-triggers-native
-  (princ-to-string (+ (the dotcl:decimal #m1.50) (the dotcl:decimal #m2.25)))
-  "#m3.75")
+  (princ-to-string (+ (the dotcl:decimal 1.50m0) (the dotcl:decimal 2.25m0)))
+  "3.75m0")
 
 (deftest dec-bare-literal-degrades      ; no declaration -> standard tower (invariant #1)
-  (list (dotcl:decimalp (+ #m1.50 #m2.25)) (- #m1.5))
+  (list (dotcl:decimalp (+ 1.50m0 2.25m0)) (- 1.5m0))
   (nil -3/2))
 
 ;; --- declared-scope mixing guard: decimal + float requires explicit coerce ---
@@ -141,52 +141,52 @@
 
 (defun %dec-mix (x y) (declare (type dotcl:decimal x) (type double-float y)) (+ x y))
 (deftest-compiled-only dec-mix-float-errors
-  (handler-case (progn (%dec-mix #m1.5 2.0d0) :no-error)
+  (handler-case (progn (%dec-mix 1.5m0 2.0d0) :no-error)
     (program-error () :mix-error))
   :mix-error)
 
 (defun %dec-mix-single (x y) (declare (type dotcl:decimal x) (type single-float y)) (* x y))
 (deftest-compiled-only dec-mix-single-errors
-  (handler-case (progn (%dec-mix-single #m2.0 3.0) :no-error)
+  (handler-case (progn (%dec-mix-single 2.0m0 3.0) :no-error)
     (program-error () :mix-error))
   :mix-error)
 
 ;; explicit rational coerce -> standard tower (double contagion), no error
 (defun %dec-mix-coerce (x y) (declare (type dotcl:decimal x) (type double-float y)) (+ (rational x) y))
 (deftest dec-mix-coerce-dissolves
-  (%dec-mix-coerce #m1.5 2.0d0)
+  (%dec-mix-coerce 1.5m0 2.0d0)
   3.5d0)
 
 ;; decimal + integer literal is NOT a float mix -> stays on the standard tower (rational),
 ;; no error (only decimal<->float is guarded)
 (defun %dec-plus-int (x) (declare (type dotcl:decimal x)) (+ x 1))
 (deftest dec-plus-int-no-error
-  (%dec-plus-int #m1.5)
+  (%dec-plus-int 1.5m0)
   5/2)
 
 ;; --- coerce INTO decimal ---
 (deftest dec-coerce-integer               ; integer -> exact decimal
   (let ((d (coerce 1 'dotcl:decimal)))
     (list (dotcl:decimalp d) (princ-to-string d)))
-  (t "#m1"))
+  (t "1.m0"))
 
 (deftest dec-coerce-bignum-in-range
   (princ-to-string (coerce 1000000000000000000000000000 'dotcl:decimal))
-  "#m1000000000000000000000000000")
+  "1000000000000000000000000000.m0")
 
 (deftest dec-coerce-ratio-exact           ; 2/5-smooth denominators -> exact, minimal scale
   (mapcar (lambda (r) (princ-to-string (coerce r 'dotcl:decimal)))
           '(1/2 3/4 1/8 1/5))
-  ("#m0.5" "#m0.75" "#m0.125" "#m0.2"))
+  ("0.5m0" "0.75m0" "0.125m0" "0.2m0"))
 
 (deftest dec-coerce-float-escape          ; float is the explicit escape out of the mix ban
   (list (princ-to-string (coerce 1.5d0 'dotcl:decimal))
         (princ-to-string (coerce 1.5f0 'dotcl:decimal)))
-  ("#m1.5" "#m1.5"))
+  ("1.5m0" "1.5m0"))
 
 (deftest dec-coerce-decimal-idempotent    ; already a decimal -> returned as-is, scale kept
-  (princ-to-string (coerce #m2.50 'dotcl:decimal))
-  "#m2.50")
+  (princ-to-string (coerce 2.50m0 'dotcl:decimal))
+  "2.50m0")
 
 (deftest dec-coerce-nonrepresentable-signals  ; 1/3 denominator has factor 3 -> error, no rounding
   (handler-case (progn (coerce 1/3 'dotcl:decimal) :no-error)
@@ -205,31 +205,31 @@
 
 (defun %dec-native-sum (n)
   (declare (fixnum n))
-  (let ((acc #m0.00))
+  (let ((acc 0.00m0))
     (declare (type dotcl:decimal acc))
     (dotimes (i n acc)
-      (setq acc (+ acc #m1.25)))))
+      (setq acc (+ acc 1.25m0)))))
 
 (deftest-compiled-only dec-native-slot-accumulates
   (princ-to-string (%dec-native-sum 4))
-  "#m5.00")
+  "5.00m0")
 
 ;; The slot's value read generically is a first-class decimal again.
 (deftest-compiled-only dec-native-slot-boxes-on-generic-read
   (let ((r (%dec-native-sum 2)))
     (list (dotcl:decimalp r) (princ-to-string r)))
-  (t "#m2.50"))
+  (t "2.50m0"))
 
 ;; let* bindings get the same treatment when their inits are decimals themselves.
 (deftest-compiled-only dec-native-slot-let*
-  (let* ((a #m1.50)
-         (b #m0.25))
+  (let* ((a 1.50m0)
+         (b 0.25m0))
     (declare (type dotcl:decimal a b))
     (princ-to-string (+ a b)))
-  "#m1.75")
+  "1.75m0")
 
 ;; This was the known gap, pinned here so it could not change silently: a LET*
-;; sibling init did not see this form's declarations, so (+ a #m0.25) was
+;; sibling init did not see this form's declarations, so (+ a 0.25m0) was
 ;; undeclared arithmetic and degraded to a rational on the standard tower.
 ;;
 ;; The gap is closed. A binding type declaration in a LET* body applies from the
@@ -239,27 +239,27 @@
 ;; emitting-only: the interpreter does not have a native decimal slot, so the
 ;; representation this test pins does not exist there.
 (deftest-emitting-only dec-native-slot-let*-sibling-init-stays-decimal
-  (let* ((a #m1.50)
-         (b (+ a #m0.25)))
+  (let* ((a 1.50m0)
+         (b (+ a 0.25m0)))
     (declare (type dotcl:decimal a b))
     (list (dotcl:decimalp b) (princ-to-string b)))
-  (t "#m1.75"))
+  (t "1.75m0"))
 
 ;; A captured variable keeps the boxed slot (env capture stores an object), so the
 ;; closure and the body still agree on the value.
 (deftest dec-native-slot-captured-stays-boxed
-  (let ((x #m2.50))
+  (let ((x 2.50m0))
     (declare (type dotcl:decimal x))
     (let ((peek (lambda () x)))
       (list (princ-to-string x) (princ-to-string (funcall peek)))))
-  ("#m2.50" "#m2.50"))
+  ("2.50m0" "2.50m0"))
 
 ;; Mixing with a float in a declared scope is still a compile-time error; the
 ;; native slot does not open a back door around the guard. Compiled-only: the
 ;; guard lives in the compiler, so the interpreter reaches the generic + instead.
 (deftest-compiled-only dec-native-slot-mix-still-errors
   (handler-case
-      (progn (eval '(let ((d #m1.5))
+      (progn (eval '(let ((d 1.5m0))
                       (declare (type dotcl:decimal d))
                       (+ d 2.0d0)))
              :no-error)

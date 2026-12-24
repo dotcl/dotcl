@@ -29,16 +29,28 @@ public sealed class LispLambdaListAttribute : System.Attribute
 public partial class LispFunction : LispObject
 {
     // Null only for a direct-params closure, whose body delegate is called
-    // straight from _directDel + Environment (see MakeDirectClosure): building
-    // an args-array wrapper for it meant a closure object and a delegate on
-    // every closure creation, for a path most closures never take.
-    // Not readonly only so WithArgCount can put a guard in front of it right
-    // after construction.
-    private Func<LispObject[], LispObject>? _func;
+    // straight from _directDel + Environment (see MakeDirectClosure).
+    private Func<LispObject[], LispObject>? _func
+    {
+        get => _dt?.Func;
+        set
+        {
+            if (value is null) { if (_dt != null) _dt.Func = null; }
+            else (_dt ??= new DirectTable()).Func = value;
+        }
+    }
 
     // Direct-params closure body: Func<object[] env, LispObject a0..aN-1, LispObject>.
     internal Delegate? _directDel;
-    private string? _name;
+    private string? _name
+    {
+        get => _dt?.Name;
+        set
+        {
+            if (value is null) { if (_dt != null) _dt.Name = null; }
+            else (_dt ??= new DirectTable()).Name = value;
+        }
+    }
     public string? Name
     {
         get => _name;
@@ -82,6 +94,10 @@ public partial class LispFunction : LispObject
     // Interned, so a tail call can tell whether it owns the innermost frame by
     // comparing the frame's name with a string literal by reference (TailPrepN).
     private static string? FrameNameOf(string? name) =>
+        // The names the call-next-method / next-method-p closures are made with, one per method call: C# literals are
+        // interned already, and a reference test is cheaper than the table lookup.
+        ReferenceEquals(name, "CALL-NEXT-METHOD") ? "CALL-NEXT-METHOD" :
+        ReferenceEquals(name, "NEXT-METHOD-P") ? "NEXT-METHOD-P" :
         name == null || name.StartsWith("%MINI-", StringComparison.Ordinal)
                      || name.StartsWith("%CALL-WITH-", StringComparison.Ordinal)
             ? null : string.Intern(name);
@@ -102,7 +118,15 @@ public partial class LispFunction : LispObject
     // continued in the caller's own loop instead of on a new .NET frame, which is
     // what makes interpreted tail recursion run in constant stack. Null for
     // everything else, so the trampoline falls back to an ordinary call.
-    public LispObject? InterpInfo { get; internal set; }
+    public LispObject? InterpInfo
+    {
+        get => _dt?.InterpInfo;
+        internal set
+        {
+            if (value is null) { if (_dt != null) _dt.InterpInfo = null; }
+            else (_dt ??= new DirectTable()).InterpInfo = value;
+        }
+    }
 
     // A direct-params closure has no stored args-array delegate; hand out one
     // over the spreading entry instead (restart-bind takes this, and a closure
@@ -112,7 +136,7 @@ public partial class LispFunction : LispObject
     // The delegate over the compiled body of this function: the closure body for
     // a closure, otherwise the args-array entry. FUNCTION-LAMBDA-LIST finds an
     // anonymous function's lambda list through it.
-    internal Delegate? BodyDelegate => (Delegate?)_closureFunc ?? _directDel ?? _func;
+    internal Delegate? BodyDelegate => _directDel ?? (Delegate?)_func;
     public object[]? Environment { get; internal set; }
     // The lambda list the user wrote, when something recorded it. A function that
     // came out of a FASL holds it as the LispString it was written as until
@@ -124,7 +148,15 @@ public partial class LispFunction : LispObject
     // this function's arguments?" -- SLIME/SLY autodoc, DESCRIBE, completion.
     // Arity is not enough (it counts required parameters only) and InterpInfo
     // exists only for interpreted closures, so a compiled DEFUN had nothing.
-    public LispObject? StoredLambdaList { get; internal set; }
+    public LispObject? StoredLambdaList
+    {
+        get => _dt?.StoredLambdaList;
+        internal set
+        {
+            if (value is null) { if (_dt != null) _dt.StoredLambdaList = null; }
+            else (_dt ??= new DirectTable()).StoredLambdaList = value;
+        }
+    }
 
     // Debug: SIL body stored when dotcl:*save-sil* is true at defun time. Kept
     // beside the function, not in it: almost no function has one, and every
@@ -143,10 +175,22 @@ public partial class LispFunction : LispObject
     // single <anon:<RegisterSequenceBuiltins>b___> bucket. RegisterFunction fills
     // this in so the counters name the symbol instead. Read only while
     // CollectInvokeStats is on: no hot-path cost.
-    internal string? StatsName;
+    internal string? StatsName
+    {
+        get => _dt?.StatsName;
+        set
+        {
+            if (string.IsNullOrEmpty(value)) { if (_dt != null) _dt.StatsName = value; }
+            else (_dt ??= new DirectTable()).StatsName = value;
+        }
+    }
 
-    // Closure delegate: receives explicit env array
-    private readonly Func<object[], LispObject[], LispObject>? _closureFunc;
+    // Closure delegate: receives explicit env array (stored in _directDel).
+    private Func<object[], LispObject[], LispObject>? _closureFunc
+    {
+        get => _directDel as Func<object[], LispObject[], LispObject>;
+        set => _directDel = value;
+    }
 
     // S4: strong reference to this function's compilation-unit closure-DM
     // store (CilAssembler unit holder). Set on functions whose body builds
@@ -172,6 +216,14 @@ public partial class LispFunction : LispObject
         internal Func<LispObject, LispObject, LispObject, LispObject, LispObject, LispObject, LispObject>? F6;
         internal Func<LispObject, LispObject, LispObject, LispObject, LispObject, LispObject, LispObject, LispObject>? F7;
         internal Func<LispObject, LispObject, LispObject, LispObject, LispObject, LispObject, LispObject, LispObject, LispObject>? F8;
+        internal Func<LispObject[], LispObject>? Func;
+        internal string? Name;
+        internal LispObject? StoredLambdaList;
+        internal string? StatsName;
+        internal Delegate? NativeDel;
+        internal LispObject? InterpInfo;
+        internal byte FwdKind, FwdA, FwdB;
+        internal bool SelfFramed;
     }
     internal DirectTable? _dt;
     internal Func<LispObject>? _func0 { get => _dt?.F0; set => (_dt ??= new DirectTable()).F0 = value; }
@@ -198,8 +250,22 @@ public partial class LispFunction : LispObject
     // Func<LispFunction, long x N, LispObject> exactly when _nativeArity is N (set
     // together in SetNativeDelegate, the only writer), and a type test on a generic
     // delegate type costs more than the call it guards.
-    private Delegate? _nativeDel;
+    private Delegate? _nativeDel
+    {
+        get => _dt?.NativeDel;
+        set
+        {
+            if (value is null) { if (_dt != null) _dt.NativeDel = null; }
+            else (_dt ??= new DirectTable()).NativeDel = value;
+        }
+    }
+    // The tag, the typed entry and its argument spec stay on the object: a typed call reads all three at every call, and
+    // through DirectTable each read was a null test and a dependent load first (a measurable slowdown of the call rows
+    // on Linux x64). InterpInfo, which only interpreted closures use, lives in the table instead, so a closure is 8 bytes
+    // larger than with all three in the table.
     private int _nativeArity;
+    internal nint _typedEntry;
+    internal ushort _typedArgSpec;
 
     public LispFunction(Func<LispObject[], LispObject> func, string? name = null, int arity = -1)
     {
@@ -661,7 +727,7 @@ public partial class LispFunction : LispObject
     [MethodImpl(MethodImplOptions.NoInlining)]
     private unsafe LispObject UnderKeeperArgs(params LispObject[] args)
     {
-        var kf = new Frame(UnitKeeperName); Link(&kf); kf.Depth = 0;
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
         try { return Invoke(args); } finally { s_top = kf.Prev; }
     }
 
@@ -814,6 +880,7 @@ public partial class LispFunction : LispObject
             var fr = new Frame(n); Link(&fr); fr._unit = RetainUnit;
             try { return c0(Environment!); } finally { s_top = fr.Prev; }
         }
+        if (_fwdKind != 0) return RestForward.Call(this, 0, null!, null!, null!, null!);
         return InvokeSlow(Array.Empty<LispObject>());
     }
 
@@ -864,6 +931,7 @@ public partial class LispFunction : LispObject
             var fr = new Frame(n); Link(&fr); fr._unit = RetainUnit;
             try { return c0(Environment!); } finally { s_top = fr.Prev; }
         }
+        if (_fwdKind != 0) return RestForward.Call(this, 0, null!, null!, null!, null!);
         return InvokeSlow(Array.Empty<LispObject>());
     }
 
@@ -887,6 +955,7 @@ public partial class LispFunction : LispObject
             var fr = new Frame(n, a); Link(&fr); fr._unit = RetainUnit;
             try { return c1(Environment!, a); } finally { s_top = fr.Prev; }
         }
+        if (_fwdKind != 0) return RestForward.Call(this, 1, a, null!, null!, null!);
         return InvokeSlow(new[] { a });
     }
 
@@ -910,6 +979,7 @@ public partial class LispFunction : LispObject
             var fr = new Frame(n, a, b); Link(&fr); fr._unit = RetainUnit;
             try { return c2(Environment!, a, b); } finally { s_top = fr.Prev; }
         }
+        if (_fwdKind != 0) return RestForward.Call(this, 2, a, b, null!, null!);
         return InvokeSlow(new[] { a, b });
     }
 
@@ -933,6 +1003,7 @@ public partial class LispFunction : LispObject
             var fr = new Frame(n, a, b, c); Link(&fr); fr._unit = RetainUnit;
             try { return c3(Environment!, a, b, c); } finally { s_top = fr.Prev; }
         }
+        if (_fwdKind != 0) return RestForward.Call(this, 3, a, b, c, null!);
         return InvokeSlow(new[] { a, b, c });
     }
 
@@ -956,6 +1027,7 @@ public partial class LispFunction : LispObject
             var fr = new Frame(n, a, b, c, d); Link(&fr); fr._unit = RetainUnit;
             try { return c4(Environment!, a, b, c, d); } finally { s_top = fr.Prev; }
         }
+        if (_fwdKind != 0) return RestForward.Call(this, 4, a, b, c, d);
         return InvokeSlow(new[] { a, b, c, d });
     }
 
@@ -1074,10 +1146,20 @@ public partial class LispFunction : LispObject
         return Invoke4(a, b, c, d);
     }
 
+    /// <summary>Runs F, a top level form's method, with the keeper frame under it when the thread has no frame at all: every call
+    /// the form makes then finds a frame and does not push a keeper of its own (a call of a function that owns a unit made one
+    /// per call, 25 ns, from a loop at top level).</summary>
+    internal static unsafe LispObject RunUnderBaseKeeper(Func<LispObject> f)
+    {
+        if (s_top != null) return f();
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
+        try { return f(); } finally { s_top = kf.Prev; }
+    }
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     private unsafe LispObject UnderKeeper0()
     {
-        var kf = new Frame(UnitKeeperName); Link(&kf); kf.Depth = 0;
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
         try { return Invoke0(); } finally { s_top = kf.Prev; }
     }
 
@@ -1106,13 +1188,14 @@ public partial class LispFunction : LispObject
             var fr = new Frame(n, a); Link(&fr); fr._unit = RetainUnit;
             try { return c1(Environment!, a); } finally { s_top = fr.Prev; }
         }
+        if (_fwdKind != 0) return RestForward.Call(this, 1, a, null!, null!, null!);
         return InvokeSlow(new[] { a });
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private unsafe LispObject UnderKeeper1(LispObject a)
     {
-        var kf = new Frame(UnitKeeperName); Link(&kf); kf.Depth = 0;
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
         try { return Invoke1(a); } finally { s_top = kf.Prev; }
     }
 
@@ -1141,13 +1224,14 @@ public partial class LispFunction : LispObject
             var fr = new Frame(n, a, b); Link(&fr); fr._unit = RetainUnit;
             try { return c2(Environment!, a, b); } finally { s_top = fr.Prev; }
         }
+        if (_fwdKind != 0) return RestForward.Call(this, 2, a, b, null!, null!);
         return InvokeSlow(new[] { a, b });
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private unsafe LispObject UnderKeeper2(LispObject a, LispObject b)
     {
-        var kf = new Frame(UnitKeeperName); Link(&kf); kf.Depth = 0;
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
         try { return Invoke2(a, b); } finally { s_top = kf.Prev; }
     }
 
@@ -1176,13 +1260,14 @@ public partial class LispFunction : LispObject
             var fr = new Frame(n, a, b, c); Link(&fr); fr._unit = RetainUnit;
             try { return c3(Environment!, a, b, c); } finally { s_top = fr.Prev; }
         }
+        if (_fwdKind != 0) return RestForward.Call(this, 3, a, b, c, null!);
         return InvokeSlow(new[] { a, b, c });
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private unsafe LispObject UnderKeeper3(LispObject a, LispObject b, LispObject c)
     {
-        var kf = new Frame(UnitKeeperName); Link(&kf); kf.Depth = 0;
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
         try { return Invoke3(a, b, c); } finally { s_top = kf.Prev; }
     }
 
@@ -1211,13 +1296,14 @@ public partial class LispFunction : LispObject
             var fr = new Frame(n, a, b, c, d); Link(&fr); fr._unit = RetainUnit;
             try { return c4(Environment!, a, b, c, d); } finally { s_top = fr.Prev; }
         }
+        if (_fwdKind != 0) return RestForward.Call(this, 4, a, b, c, d);
         return InvokeSlow(new[] { a, b, c, d });
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private unsafe LispObject UnderKeeper4(LispObject a, LispObject b, LispObject c, LispObject d)
     {
-        var kf = new Frame(UnitKeeperName); Link(&kf); kf.Depth = 0;
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
         try { return Invoke4(a, b, c, d); } finally { s_top = kf.Prev; }
     }
 
@@ -1239,7 +1325,7 @@ public partial class LispFunction : LispObject
     [MethodImpl(MethodImplOptions.NoInlining)]
     private unsafe LispObject UnderKeeper5(LispObject a, LispObject b, LispObject c, LispObject d, LispObject e)
     {
-        var kf = new Frame(UnitKeeperName); Link(&kf); kf.Depth = 0;
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
         try { return Invoke5(a, b, c, d, e); } finally { s_top = kf.Prev; }
     }
 
@@ -1261,7 +1347,7 @@ public partial class LispFunction : LispObject
     [MethodImpl(MethodImplOptions.NoInlining)]
     private unsafe LispObject UnderKeeper6(LispObject a, LispObject b, LispObject c, LispObject d, LispObject e, LispObject f)
     {
-        var kf = new Frame(UnitKeeperName); Link(&kf); kf.Depth = 0;
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
         try { return Invoke6(a, b, c, d, e, f); } finally { s_top = kf.Prev; }
     }
 
@@ -1283,7 +1369,7 @@ public partial class LispFunction : LispObject
     [MethodImpl(MethodImplOptions.NoInlining)]
     private unsafe LispObject UnderKeeper7(LispObject a, LispObject b, LispObject c, LispObject d, LispObject e, LispObject f, LispObject g)
     {
-        var kf = new Frame(UnitKeeperName); Link(&kf); kf.Depth = 0;
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
         try { return Invoke7(a, b, c, d, e, f, g); } finally { s_top = kf.Prev; }
     }
 
@@ -1305,7 +1391,7 @@ public partial class LispFunction : LispObject
     [MethodImpl(MethodImplOptions.NoInlining)]
     private unsafe LispObject UnderKeeper8(LispObject a, LispObject b, LispObject c, LispObject d, LispObject e, LispObject f, LispObject g, LispObject h)
     {
-        var kf = new Frame(UnitKeeperName); Link(&kf); kf.Depth = 0;
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
         try { return Invoke8(a, b, c, d, e, f, g, h); } finally { s_top = kf.Prev; }
     }
 
@@ -1318,6 +1404,14 @@ public partial class LispFunction : LispObject
     // some other body to pick up; any other entry is called exactly as InvokeN
     // calls it.
     internal int _mvModeMask;
+
+    /// <summary>The bit of the mode mask for the array entry: a function that reads the caller's value mode when it
+    /// is entered with an argument array (a generic function does; see GFEntryArgs). A caller with more
+    /// arguments than the fixed entries hold leaves its mode for it.</summary>
+    internal const int ArrayModeBit = 1 << 31;
+
+    /// <summary>A fixed-arity entry for N arguments (5 to 8) is installed.</summary>
+    internal bool HasFixedEntry(int n) => n switch { 5 => _func5 != null, 6 => _func6 != null, 7 => _func7 != null, 8 => _func8 != null, _ => false };
 
     /// <summary>The arity-ARITY direct entry reads a value mode on entry.</summary>
     public void MarkMvModeEntry(int arity)
@@ -1384,6 +1478,9 @@ public partial class LispFunction : LispObject
     /// so it is not part of the backtrace, and no body ever owns it.</summary>
     internal const string UnitKeeperName = "\0unit-keeper";
 
+    /// <summary>Counts the keeper frames calls pushed because the thread had no frame; a test reads it.</summary>
+    [ThreadStatic] public static long KeeperFrames;
+
     /// <summary>What a body that records no frame of its own passes to
     /// TailPrep as its frame name. No frame has an empty name.</summary>
     public const string TailAnonName = "";
@@ -1423,7 +1520,7 @@ public partial class LispFunction : LispObject
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static unsafe int TryTailPrepClosure(LispFunction callee, int arity, int mode, string? self)
     {
-        if (callee._directDel == null || callee.Arity != arity || callee._frameName != null
+        if (callee._directDel == null || callee._closureFunc != null || callee.Arity != arity || callee._frameName != null
             || (callee._sfMask & (1 << arity)) != 0) return -1;
         var top = s_top;
         var unit = callee.RetainUnit;
@@ -1735,7 +1832,7 @@ public partial class LispFunction : LispObject
     [MethodImpl(MethodImplOptions.NoInlining)]
     private unsafe LispObject UnderKeeper0M(int mode)
     {
-        var kf = new Frame(UnitKeeperName); Link(&kf); kf.Depth = 0;
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
         try { return Invoke0M(mode); } finally { s_top = kf.Prev; }
     }
 
@@ -1764,7 +1861,7 @@ public partial class LispFunction : LispObject
     [MethodImpl(MethodImplOptions.NoInlining)]
     private unsafe LispObject UnderKeeper1M(LispObject a, int mode)
     {
-        var kf = new Frame(UnitKeeperName); Link(&kf); kf.Depth = 0;
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
         try { return Invoke1M(a, mode); } finally { s_top = kf.Prev; }
     }
 
@@ -1793,7 +1890,7 @@ public partial class LispFunction : LispObject
     [MethodImpl(MethodImplOptions.NoInlining)]
     private unsafe LispObject UnderKeeper2M(LispObject a, LispObject b, int mode)
     {
-        var kf = new Frame(UnitKeeperName); Link(&kf); kf.Depth = 0;
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
         try { return Invoke2M(a, b, mode); } finally { s_top = kf.Prev; }
     }
 
@@ -1822,7 +1919,7 @@ public partial class LispFunction : LispObject
     [MethodImpl(MethodImplOptions.NoInlining)]
     private unsafe LispObject UnderKeeper3M(LispObject a, LispObject b, LispObject c, int mode)
     {
-        var kf = new Frame(UnitKeeperName); Link(&kf); kf.Depth = 0;
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
         try { return Invoke3M(a, b, c, mode); } finally { s_top = kf.Prev; }
     }
 
@@ -1851,7 +1948,7 @@ public partial class LispFunction : LispObject
     [MethodImpl(MethodImplOptions.NoInlining)]
     private unsafe LispObject UnderKeeper4M(LispObject a, LispObject b, LispObject c, LispObject d, int mode)
     {
-        var kf = new Frame(UnitKeeperName); Link(&kf); kf.Depth = 0;
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
         try { return Invoke4M(a, b, c, d, mode); } finally { s_top = kf.Prev; }
     }
 
@@ -1874,13 +1971,14 @@ public partial class LispFunction : LispObject
             FrameExt x = default; x.A4 = e; var fr = new Frame(n, 5, a, b, c, d, &x); Link(&fr); fr._unit = RetainUnit;
             try { if ((_mvModeMask & 32) != 0) MultipleValues.SetMode(mode); return c5(Environment!, a, b, c, d, e); } finally { s_top = fr.Prev; }
         }
+        if ((_mvModeMask & ArrayModeBit) != 0) MultipleValues.SetMode(mode);
         return Invoke5(a, b, c, d, e);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private unsafe LispObject UnderKeeper5M(LispObject a, LispObject b, LispObject c, LispObject d, LispObject e, int mode)
     {
-        var kf = new Frame(UnitKeeperName); Link(&kf); kf.Depth = 0;
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
         try { return Invoke5M(a, b, c, d, e, mode); } finally { s_top = kf.Prev; }
     }
 
@@ -1903,14 +2001,61 @@ public partial class LispFunction : LispObject
             FrameExt x = default; x.A4 = e; x.A5 = f; var fr = new Frame(n, 6, a, b, c, d, &x); Link(&fr); fr._unit = RetainUnit;
             try { if ((_mvModeMask & 64) != 0) MultipleValues.SetMode(mode); return c6(Environment!, a, b, c, d, e, f); } finally { s_top = fr.Prev; }
         }
+        if ((_mvModeMask & ArrayModeBit) != 0) MultipleValues.SetMode(mode);
         return Invoke6(a, b, c, d, e, f);
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
     private unsafe LispObject UnderKeeper6M(LispObject a, LispObject b, LispObject c, LispObject d, LispObject e, LispObject f, int mode)
     {
-        var kf = new Frame(UnitKeeperName); Link(&kf); kf.Depth = 0;
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
         try { return Invoke6M(a, b, c, d, e, f, mode); } finally { s_top = kf.Prev; }
+    }
+
+    public unsafe LispObject Invoke7M(LispObject a, LispObject b, LispObject c, LispObject d, LispObject e, LispObject f, LispObject g, int mode)
+    {
+        var f7 = _func7;
+        if (f7 != null)
+        {
+            PeriodicStackCheck();
+            var n = _frameName;
+            if (n == null || (_sfMask & 128) != 0) { var saved = s_top; try { if ((_mvModeMask & 128) != 0) MultipleValues.SetMode(mode); if (RetainUnit == null) return f7(a, b, c, d, e, f, g); if (s_top == null && (_sfMask & 128) == 0) return UnderKeeper7M(a, b, c, d, e, f, g, mode); var r = f7(a, b, c, d, e, f, g); GC.KeepAlive(this); return r; } finally { s_top = saved; } }
+            FrameExt x = default; x.A4 = e; x.A5 = f; x.A6 = g;
+            var fr = new Frame(n, 7, a, b, c, d, &x); Link(&fr); fr._unit = RetainUnit;
+            try { if ((_mvModeMask & 128) != 0) MultipleValues.SetMode(mode); return f7(a, b, c, d, e, f, g); } finally { s_top = fr.Prev; }
+        }
+        if ((_mvModeMask & ArrayModeBit) != 0) MultipleValues.SetMode(mode);
+        return Invoke7(a, b, c, d, e, f, g);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private unsafe LispObject UnderKeeper7M(LispObject a, LispObject b, LispObject c, LispObject d, LispObject e, LispObject f, LispObject g, int mode)
+    {
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
+        try { return Invoke7M(a, b, c, d, e, f, g, mode); } finally { s_top = kf.Prev; }
+    }
+
+    public unsafe LispObject Invoke8M(LispObject a, LispObject b, LispObject c, LispObject d, LispObject e, LispObject f, LispObject g, LispObject h, int mode)
+    {
+        var f8 = _func8;
+        if (f8 != null)
+        {
+            PeriodicStackCheck();
+            var n = _frameName;
+            if (n == null || (_sfMask & 256) != 0) { var saved = s_top; try { if ((_mvModeMask & 256) != 0) MultipleValues.SetMode(mode); if (RetainUnit == null) return f8(a, b, c, d, e, f, g, h); if (s_top == null && (_sfMask & 256) == 0) return UnderKeeper8M(a, b, c, d, e, f, g, h, mode); var r = f8(a, b, c, d, e, f, g, h); GC.KeepAlive(this); return r; } finally { s_top = saved; } }
+            FrameExt x = default; x.A4 = e; x.A5 = f; x.A6 = g; x.A7 = h;
+            var fr = new Frame(n, 8, a, b, c, d, &x); Link(&fr); fr._unit = RetainUnit;
+            try { if ((_mvModeMask & 256) != 0) MultipleValues.SetMode(mode); return f8(a, b, c, d, e, f, g, h); } finally { s_top = fr.Prev; }
+        }
+        if ((_mvModeMask & ArrayModeBit) != 0) MultipleValues.SetMode(mode);
+        return Invoke8(a, b, c, d, e, f, g, h);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private unsafe LispObject UnderKeeper8M(LispObject a, LispObject b, LispObject c, LispObject d, LispObject e, LispObject f, LispObject g, LispObject h, int mode)
+    {
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
+        try { return Invoke8M(a, b, c, d, e, f, g, h, mode); } finally { s_top = kf.Prev; }
     }
 
     // InvokeN for code that runs once: the method EVAL builds for a top level
@@ -2004,11 +2149,12 @@ public partial class LispFunction : LispObject
     // Install a native long->LispObject delegate for the appropriate arity.
     public void SetNativeDelegate(Delegate del)
     {
+        var dt = _dt ??= new DirectTable();
         // Clear the tag first so no reader pairs a new delegate with an old arity.
-        _nativeArity = 0;
+        Volatile.Write(ref _nativeArity, 0);
         _typedEntry = 0;
         _typedArgSpec = 0;
-        _nativeDel = del;
+        dt.NativeDel = del;
         switch (del)
         {
             case Func<LispFunction, long, LispObject>: Volatile.Write(ref _nativeArity, 1); break;
@@ -2030,10 +2176,11 @@ public partial class LispFunction : LispObject
     {
         if ((sigCode & 0x100) == 0)
             throw new ArgumentException($"SetTypedEntry: bad signature code {sigCode}");
-        _nativeArity = 0;
+        var dt = _dt ??= new DirectTable();
+        Volatile.Write(ref _nativeArity, 0);
         _typedEntry = 0;
         _typedArgSpec = 0;
-        _nativeDel = del;
+        dt.NativeDel = del;
         Volatile.Write(ref _nativeArity, sigCode);
     }
 
@@ -2073,8 +2220,8 @@ public partial class LispFunction : LispObject
     // Lisp API: dotcl:collect-invoke-stats / dotcl:invoke-slow-stats /
     // dotcl:reset-invoke-slow-stats (registered in Startup.cs).
     internal static bool CollectInvokeStats;
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string Name, int Argc), long>
-        s_invokeSlowStats = new();
+    private static System.Collections.Concurrent.ConcurrentDictionary<(string Name, int Argc), long>? _lz_s_invokeSlowStats;
+    private static System.Collections.Concurrent.ConcurrentDictionary<(string Name, int Argc), long> s_invokeSlowStats => System.Threading.Volatile.Read(ref _lz_s_invokeSlowStats) ?? System.Threading.Interlocked.CompareExchange(ref _lz_s_invokeSlowStats, new(), null) ?? _lz_s_invokeSlowStats!;
 
     internal static void ResetInvokeSlowStats() => s_invokeSlowStats.Clear();
 

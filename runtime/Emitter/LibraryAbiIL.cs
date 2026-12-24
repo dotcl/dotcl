@@ -149,6 +149,8 @@ internal sealed class LibraryAbiIL : ILGenerator
         Plain(typeof(CatchThrowException).GetProperty("Value")!.GetGetMethod()!, Abi(nameof(LibraryAbi.ThrownValue), typeof(object)));
         Plain(typeof(CatchThrowException).GetProperty("Tag")!.GetGetMethod()!, Abi(nameof(LibraryAbi.ThrownTag), typeof(object)));
         Plain(M(typeof(HandlerClusterStack), "PushCluster", typeof(HandlerBinding[])), Abi(nameof(LibraryAbi.PushHandlers), binding.MakeArrayType()));
+        Plain(M(typeof(HandlerClusterStack), "SetBinding", typeof(HandlerBinding[]), typeof(int), lo, lf),
+            Abi(nameof(LibraryAbi.SetHandlerBinding), binding.MakeArrayType(), typeof(int), lo, lf));
         var restart = typeof(LibraryAbi.Restart);
         Plain(typeof(LispRestart).GetProperty("NameSymbol")!.GetSetMethod()!, Abi(nameof(LibraryAbi.SetRestartName), restart, typeof(Symbol)));
         Plain(typeof(LispRestart).GetProperty("ReportFunction")!.GetSetMethod()!, Abi(nameof(LibraryAbi.SetRestartReport), restart, lo));
@@ -157,6 +159,7 @@ internal sealed class LibraryAbiIL : ILGenerator
         Plain(M(typeof(RestartClusterStack), "PushCluster", typeof(LispRestart[])), Abi(nameof(LibraryAbi.PushRestarts), restart.MakeArrayType()));
         Plain(M(typeof(RestartClusterStack), "PopCluster"), Abi(nameof(LibraryAbi.PopRestarts)));
         Plain(M(typeof(ControlFlowFilters), "RestartCaseTag", typeof(object), typeof(object[])), Abi(nameof(LibraryAbi.RestartMatches), typeof(object), typeof(object[])));
+        Plain(M(typeof(ControlFlowFilters), "RestartCaseCluster", typeof(object), typeof(LispRestart[])), Abi(nameof(LibraryAbi.RestartMatchesCluster), typeof(object), restart.MakeArrayType()));
         Plain(typeof(RestartInvocationException).GetProperty("Arguments")!.GetGetMethod()!, Abi(nameof(LibraryAbi.RestartArguments), typeof(object)));
         Plain(M(typeof(HandlerClusterStack), "PopCluster"), Abi(nameof(LibraryAbi.PopHandlers)));
         Plain(M(typeof(ControlFlowFilters), "HandlerCaseClause", typeof(object), typeof(HandlerBinding[])),

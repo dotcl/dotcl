@@ -48,22 +48,81 @@ public static partial class Runtime
     {
         internal static int Epoch;
         public ClassRegistry() : base(SymbolIdentityComparer.Instance) { }
+
+        // A class named by an uninterned symbol (a GENSYM, as a mode-combination class made on the fly is)
+        // is findable only through that very symbol object. Such an entry is held weakly, keyed on the
+        // symbol: the class refers to its name, so once nothing else refers to the symbol the entry, the
+        // class and its slot tables can be collected; with a plain dictionary every one was kept for ever.
+        // Which table an entry lives in is decided when it is made. A lookup tries the dictionary first
+        // (the one lookup every ordinary name costs) and the weak table only after that, whatever the
+        // symbol's package is now: a symbol can be given a home package after its class was entered.
+        private readonly System.Runtime.CompilerServices.ConditionalWeakTable<Symbol, LispClass> _weak = new();
+        private int _weakEntries;
+#if NET5_0_OR_GREATER
+        private static bool IsWeakKey(Symbol key) => key.HomePackage == null;
+#else
+        // netstandard2.0 cannot enumerate a ConditionalWeakTable: keep every entry in the dictionary.
+        private static bool IsWeakKey(Symbol key) => false;
+#endif
+        public new bool TryGetValue(Symbol key, out LispClass value)
+        {
+            if (base.TryGetValue(key, out value!)) return true;
+            if (System.Threading.Volatile.Read(ref _weakEntries) != 0 && _weak.TryGetValue(key, out value!)) return true;
+            value = default!;
+            return false;
+        }
+        public new bool ContainsKey(Symbol key) => TryGetValue(key, out _);
         public new LispClass this[Symbol key]
         {
-            get => base[key];
+            get => TryGetValue(key, out var found) ? found : throw new KeyNotFoundException();
             set
             {
                 // The class this key named until now no longer answers to it (FIND-CLASS gives the
                 // new one), which the fast check of a declared class has to know.
-                if (base.TryGetValue(key, out var old) && !ReferenceEquals(old, value)) old.Superseded = true;
+                if (TryGetValue(key, out var old) && !ReferenceEquals(old, value)) old.Superseded = true;
                 value.Superseded = false;
-                base[key] = value;
+                if (IsWeakKey(key))
+                {
+                    base.TryRemove(key, out _);
+                    _weak.Remove(key);
+                    _weak.Add(key, value);
+                    System.Threading.Interlocked.Increment(ref _weakEntries);
+                }
+                else
+                {
+                    if (System.Threading.Volatile.Read(ref _weakEntries) != 0) _weak.Remove(key);
+                    base[key] = value;
+                }
                 System.Threading.Interlocked.Increment(ref Epoch);
             }
         }
+        public new IEnumerable<LispClass> Values
+        {
+            get
+            {
+                if (System.Threading.Volatile.Read(ref _weakEntries) == 0) return base.Values;
+                var all = new List<LispClass>(base.Values);
+#if NET5_0_OR_GREATER
+                foreach (var kv in _weak) all.Add(kv.Value);
+#endif
+                return all;
+            }
+        }
+        public new IEnumerator<KeyValuePair<Symbol, LispClass>> GetEnumerator()
+        {
+            if (System.Threading.Volatile.Read(ref _weakEntries) == 0) return base.GetEnumerator();
+            var all = new List<KeyValuePair<Symbol, LispClass>>(this.AsBase());
+#if NET5_0_OR_GREATER
+            foreach (var kv in _weak) all.Add(kv);
+#endif
+            return all.GetEnumerator();
+        }
+        private IEnumerable<KeyValuePair<Symbol, LispClass>> AsBase() => this;
         public new bool TryRemove(Symbol key, out LispClass value)
         {
             bool removed = base.TryRemove(key, out value!);
+            if (!removed && System.Threading.Volatile.Read(ref _weakEntries) != 0)
+                removed = _weak.TryGetValue(key, out value!) && _weak.Remove(key);
             if (removed) value.Superseded = true;
             System.Threading.Interlocked.Increment(ref Epoch);
             return removed;
@@ -87,6 +146,7 @@ public static partial class Runtime
 
     public static void RegisterMethodCombination(string name, string operatorName, bool identityWithOneArg = false)
     {
+        System.Threading.Interlocked.Increment(ref s_mcEpoch);
         _methodCombinationRegistry[name] = (operatorName, identityWithOneArg);
         _methodCombinationOperatorSymbols.TryRemove(name, out _);
     }
@@ -95,6 +155,7 @@ public static partial class Runtime
     {
         RegisterMethodCombination(name, operatorName, identityWithOneArg);
         if (operatorSymbol != null) _methodCombinationOperatorSymbols[name] = operatorSymbol;
+        System.Threading.Interlocked.Increment(ref s_mcEpoch);
     }
 
     // A combination is registered under its symbol's package-qualified name, so
@@ -195,6 +256,17 @@ public static partial class Runtime
         if (_classRegistry.TryGetValue(sym, out var cls))
             return cls;
         throw new LispErrorException(new LispError($"FIND-CLASS: no class named {sym.Name}"));
+    }
+
+    /// <summary>(FIND-CLASS name): the memo of FINDCLASSORNIL answers a symbol that names a class.</summary>
+    public static LispObject FindClassDirect(LispObject name)
+    {
+        if (name is Symbol)
+        {
+            var found = FindClassOrNil(name);
+            if (found is not Nil) return found;
+        }
+        return FindClass(name);
     }
 
     public static LispObject FindClassOrNil(LispObject name)
@@ -378,6 +450,7 @@ public static partial class Runtime
             existing.SwapInStaleAccessors();
             existing.DirectSlots = lc.DirectSlots;
             existing.DirectSuperclasses = lc.DirectSuperclasses;
+            System.Threading.Interlocked.Increment(ref LispClass.SuperclassEpoch);
             existing.DirectDefaultInitargs = lc.DirectDefaultInitargs;
             existing.IsForwardReferenced = false;
             // Carry over a (changed) metaclass and its slot values, so re-defining /
@@ -398,7 +471,9 @@ public static partial class Runtime
         // with CLIM-INTERNALS::FOO but the forward-ref was stored under DOTCL-INTERNAL::FOO.
         // Without this check, the forward-ref is never updated, leaving dependent classes
         // (which hold a reference to the stale forward-ref placeholder) with empty CPLs.
-        if (existing == null)
+        // An uninterned name (a GENSYM) is never the placeholder's interned twin; interning its print-name
+        // here would add a symbol to the package for every such class, for ever.
+        if (existing == null && lc.Name.HomePackage != null)
         {
             var normalizedSym = Startup.Sym(lc.Name.Name);
             if (!ReferenceEquals(normalizedSym, lc.Name) &&
@@ -408,6 +483,7 @@ public static partial class Runtime
                 NotifyDirectSubclasses(fwdRef.DirectSuperclasses, lc.DirectSuperclasses, fwdRef);
                 fwdRef.DirectSlots = lc.DirectSlots;
                 fwdRef.DirectSuperclasses = lc.DirectSuperclasses;
+                System.Threading.Interlocked.Increment(ref LispClass.SuperclassEpoch);
                 fwdRef.DirectDefaultInitargs = lc.DirectDefaultInitargs;
                 fwdRef.IsForwardReferenced = false;
                 fwdRef.Metaclass = lc.Metaclass;   // metaclass change on forward-ref resolve
@@ -765,7 +841,18 @@ public static partial class Runtime
     /// there), when it is forward-referenced, or when one of its superclasses is:
     /// in all of those the precedence list has not been computed yet.</summary>
     public static LispObject ClassFinalizedP(LispObject arg)
-        => IsClassFinalized(RequireClass("CLASS-FINALIZED-P", arg)) ? T.Instance : Nil.Instance;
+        => RequireClass("CLASS-FINALIZED-P", arg) is var fc && IsClassFinalized(fc) && !fc.FinalizeHooksPending ? T.Instance : Nil.Instance;
+
+    /// <summary>Runs the metaclass's FINALIZE-INHERITANCE methods for a class whose structure
+    /// is computed but whose finalization hooks were deferred past DEFCLASS (SBCL
+    /// finalizes at the first MAKE-INSTANCE, ENSURE-FINALIZED or subclass definition).</summary>
+    internal static void RunFinalizeHooks(LispClass c)
+    {
+        if (!c.FinalizeHooksPending) return;
+        c.FinalizeHooksPending = false;
+        if (Startup.Sym("FINALIZE-INHERITANCE").Function is LispFunction fi)
+            fi.Invoke(new LispObject[] { c });
+    }
 
     internal static bool IsClassFinalized(LispClass c)
         => !c.IsForwardReferenced && c.ClassPrecedenceList.Length > 0;
@@ -795,10 +882,33 @@ public static partial class Runtime
     public static LispObject ClassPrototypeOf(LispObject arg)
     {
         var c = RequireClass("CLASS-PROTOTYPE", arg);
+        RunFinalizeHooks(c);
         if (c.IsBuiltIn)
+        {
+            // A built-in class has no instance made for the purpose: answer an ordinary instance of it.
+            foreach (var sample in BuiltInPrototypeSamples())
+                if (IsTruthy(Typep(sample, c.Name))) return sample;
             throw new LispErrorException(new LispError(
                 "CLASS-PROTOTYPE: cannot create prototype for built-in class"));
+        }
         return c.Prototype;
+    }
+
+    private static LispObject[]? s_builtInPrototypeSamples;
+
+    private static LispObject[] BuiltInPrototypeSamples()
+    {
+        if (s_builtInPrototypeSamples != null) return s_builtInPrototypeSamples;
+        var forms = ReadFromString(new LispObject[] { new LispString(
+            "(list 0 1/2 1.5f0 1.5d0 #c(1 2) (make-symbol \"PROTOTYPE\") :prototype \"\" #\\a (list nil) #() #*1 " +
+            "(make-hash-table) (function car) #p\"/\" (make-string-output-stream) (make-random-state nil) (copy-readtable nil) " +
+            "(make-array (quote (1 1))) nil)") });
+        if (forms is MvReturn fmv) forms = fmv.PrimaryValue;
+        var list = Eval(forms);
+        if (list is MvReturn lmv) list = lmv.PrimaryValue;
+        var items = new List<LispObject>();
+        for (var p = list; p is Cons c; p = c.Cdr) items.Add(c.Car);
+        return s_builtInPrototypeSamples = items.ToArray();
     }
 
     private static GenericFunction RequireGf(string who, LispObject arg)
@@ -871,16 +981,32 @@ public static partial class Runtime
             m.HasRest, m.HasKey, m.KeywordNames, m.HasAllowOtherKeys);
     }
 
+    internal static long SubclassScans;
+
     public static LispObject ClassDirectSubclasses(LispObject arg)
     {
         if (arg is not LispClass c)
             throw new LispErrorException(new LispTypeError(
                 "CLASS-DIRECT-SUBCLASSES: not a class", arg, Startup.Sym("CLASS")));
+        int epoch = System.Threading.Volatile.Read(ref ClassRegistry.Epoch), superEpoch = System.Threading.Volatile.Read(ref LispClass.SuperclassEpoch);
+        var memo = c.DirectSubclassMemo;
+        if (memo != null && memo.Epoch == epoch && memo.SuperEpoch == superEpoch)
+        {
+            var cached = new LispObject[memo.Subclasses.Length];
+            bool alive = true;
+            for (int i = 0; i < cached.Length; i++)
+                if (memo.Subclasses[i].TryGetTarget(out var sc)) cached[i] = sc; else { alive = false; break; }
+            if (alive) return List(cached);
+        }
+        SubclassScans++;
         var subs = new List<LispClass>();
         foreach (var cls in AllClasses())
             if (Array.IndexOf(cls.DirectSuperclasses, c) >= 0)
                 subs.Add(cls);
         subs.Sort((a, b) => b.CreationSeq.CompareTo(a.CreationSeq));
+        var weak = new WeakReference<LispClass>[subs.Count];
+        for (int i = 0; i < weak.Length; i++) weak[i] = new WeakReference<LispClass>(subs[i]);
+        c.DirectSubclassMemo = new LispClass.SubclassMemo(epoch, superEpoch, weak);
         return List(subs.ToArray());
     }
 
@@ -1004,8 +1130,9 @@ public static partial class Runtime
     /// COMPUTE-EFFECTIVE-METHOD-FUNCTION. Returns null when the protocol cannot answer,
     /// in which case the caller falls back to dotcl's own dispatch.</summary>
     private static LispFunction? EffectiveMethodThroughProtocol(GenericFunction gf,
-                                                                LispObject[] args)
+                                                                LispObject[] args, out bool cacheable)
     {
+        cacheable = false;
         if (Startup.Sym("COMPUTE-APPLICABLE-METHODS").Function is not LispFunction cam)
             return null;
         var (cemSym, cemStatus) = Mop.MopPkg.FindSymbol("COMPUTE-EFFECTIVE-METHOD");
@@ -1025,11 +1152,14 @@ public static partial class Runtime
             for (int i = 0; i < classes.Length; i++)
                 classes[i] = (LispObject?)ArgDispatchClass(args[i]) ?? Nil.Instance;
             var answer = camuc.Invoke(new LispObject[] { gf, List(classes) });
+            var values = MultipleValues.Of(answer);
             var primary = MultipleValues.Primary(answer);
-            var values = MultipleValues.Get();
             bool definitive = values.Length > 1 && values[1] is not Nil;
-            if (definitive) methods = primary;
+            if (definitive) { methods = primary; cacheable = true; }
         }
+        // COMPUTE-APPLICABLE-METHODS-USING-CLASSES said the classes alone do not decide (a
+        // custom specializer looks at the argument values): the answer is for these arguments
+        // only, so it is not cached under their classes.
         if (methods is Nil)
             methods = MultipleValues.Primary(cam.Invoke(new LispObject[] { gf, List(args) }));
         if (methods is Nil) return null;

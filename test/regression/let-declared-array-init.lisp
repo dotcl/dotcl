@@ -20,7 +20,7 @@
     (do ((i 0 (1+ i)) (table (lda-st-table st))) ((>= i n) s)
       (incf s (aref table (logand i 7))))))
 
-(defun %lda-set (v) (setf *lda-tbl* v))
+(defun %lda-set (v) (%set-symbol-value-unchecked (quote *lda-tbl*) v))
 
 (deftest let-declared-array-init.values
   (list (%lda-sum-global 16) (%lda-sum-slot (make-lda-st) 16)

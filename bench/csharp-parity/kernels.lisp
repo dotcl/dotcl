@@ -172,7 +172,7 @@
 ;;; enough for struct-slots) or set DOTNET_TieredCompilation=0, which gives a
 ;;; slower but self-consistent number that variants can be compared against.
 ;;; Why tiering on is worse here than tiering off is not understood.
-;;; bench/ablation is the harness for taking a kernel apart once you are there.
+;;; An ablation harness (kept outside this tree) is for taking a kernel apart once you are there.
 
 (defparameter *parity-runs* 5)
 (defparameter *parity-since* nil)

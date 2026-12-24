@@ -52,5 +52,5 @@
   ((1 9 "b" 10) "ok"))
 
 (deftest-emitting-only safety3-declared-setq.default-safety-trusts-the-declaration
-  (list (s3d-default-let*-setq) (s3d-default-lambda-setq) (s3d-default-init))
-  ((1 1.5) 11 1.5))
+  (list (s3d-default-let*-setq) (s3d-default-lambda-setq) (s3d-err (s3d-default-init)))
+  ((1 1.5) 11 (:type-error 1.5)))

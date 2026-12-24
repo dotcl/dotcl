@@ -4,8 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Version to publish (e.g. 0.1.6)'
-        required: true
+        description: 'Version to publish (e.g. 0.1.6); not needed for a dry run'
+        required: false
+        default: ''
+      dry_run:
+        description: 'Only check the Trusted Publishing login: get a short-lived key, report whether one was issued, push nothing'
+        type: boolean
+        required: false
+        default: false
 
 defaults:
   run:
@@ -26,7 +32,15 @@ jobs:
         with:
           dotnet-version: '10.0.x'
 
+      - name: Check inputs
+        run: |
+          if [ "${{ inputs.dry_run }}" != "true" ] && [ -z "${{ inputs.version }}" ]; then
+            echo "::error::version is required unless dry_run is set"
+            exit 1
+          fi
+
       - name: Download nupkg from GitHub Release
+        if: ${{ !inputs.dry_run }}
         run: |
           gh release download "v${{ inputs.version }}" \
             --repo ${{ github.repository }} \
@@ -36,21 +50,44 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
       - name: List packages to push
+        if: ${{ !inputs.dry_run }}
         run: ls -lh out/*.nupkg
 
       # Trusted Publishing: exchange the workflow's OIDC token for a
       # short-lived key. The nuget.org policy names this repository and this
-      # workflow file. NUGET_USER is the nuget.org profile name (not an email).
-      # If the exchange fails, the upload below falls back to the long-lived
-      # NUGET_API_KEY secret, which stays until a release has gone out this way.
+      # workflow file. The repository variable NUGET_USER holds the nuget.org
+      # profile name (not an email); it is not written here. When it is not set
+      # the login is skipped with a warning (NuGet/login requires the input and
+      # would fail), and when the exchange itself fails the upload below falls
+      # back to the long-lived NUGET_API_KEY secret, which stays until a release
+      # has gone out this way.
+      - name: Warn when NUGET_USER is not set
+        if: ${{ vars.NUGET_USER == '' }}
+        run: echo "::warning::The repository variable NUGET_USER is not set; skipping the Trusted Publishing login"
+
       - name: Get a short-lived NuGet API key
         id: nuget-login
+        if: ${{ vars.NUGET_USER != '' }}
         continue-on-error: true
         uses: NuGet/login@8d196754b4036150537f80ac539e15c2f1028841 # v1.2.0
         with:
           user: ${{ vars.NUGET_USER }}
 
+      # Dry run: report whether the login produced a key, never print it, push nothing.
+      - name: Dry run result
+        if: ${{ inputs.dry_run }}
+        run: |
+          if [ -n "${SHORT_LIVED_KEY}" ]; then
+            echo "Trusted Publishing works: a short-lived key was issued. Nothing was pushed."
+          else
+            echo "::error::No short-lived key was issued (check the NUGET_USER variable and the nuget.org policy). Nothing was pushed."
+            exit 1
+          fi
+        env:
+          SHORT_LIVED_KEY: ${{ steps.nuget-login.outputs.NUGET_API_KEY }}
+
       - name: Publish to NuGet.org
+        if: ${{ !inputs.dry_run }}
         run: |
           if [ -n "${SHORT_LIVED_KEY}" ]; then
             echo "Using the short-lived key from Trusted Publishing"

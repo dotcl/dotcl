@@ -5,10 +5,117 @@ namespace DotCL;
 
 public static partial class Runtime
 {
+    // The built-in class of an array, by the things the array classes tell arrays apart by
+    // (CLHS 4.2.2): rank other than 1 or a vector, simple or not, and the element type for
+    // strings, bit vectors and simple-vector. An array of any other element type is a VECTOR
+    // here (a rank-1 one) and a SIMPLE-ARRAY / ARRAY otherwise. ClassOf and the generic
+    // function dispatch both use this, so the two agree.
+    internal static readonly string[] VectorClassNames =
+    {
+        "ARRAY", "SIMPLE-ARRAY", "BIT-VECTOR", "SIMPLE-BIT-VECTOR", "BASE-STRING", "SIMPLE-BASE-STRING",
+        "STRING", "SIMPLE-STRING", "VECTOR", "SIMPLE-VECTOR", "VECTOR",
+    };
+
+
+    // The common case, a vector of general (T) elements, is decided here and inlined into the
+    // dispatch; the rest takes the longer way.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int VectorClassKind(LispVector v)
+        => v.Rank == 1 && v.IsGeneralElement ? (v.IsSimple ? 9 : 8) : VectorClassKindOther(v);
+
+    private static int VectorClassKindOther(LispVector v)
+    {
+        if (v.Rank != 1) return v.IsSimple ? 1 : 0;
+        if (v.IsCharVector)
+        {
+            var et = v.ElementTypeName;
+            return et is "BASE-CHAR" or "STANDARD-CHAR" ? (v.IsSimple ? 5 : 4) : (v.IsSimple ? 7 : 6);
+        }
+        if (v.IsBitVector) return v.IsSimple ? 3 : 2;
+        return 10;
+    }
+
+    // The standard metaclasses and STRUCTURE-OBJECT, found once per class registry epoch.
+    private sealed class MetaclassMemo
+    {
+        internal readonly int Epoch;
+        internal readonly Symbol StructureObject;
+        internal readonly LispClass? Standard, BuiltIn, Structure;
+        internal readonly LispClass? EffectiveSlotDefinition, DirectSlotDefinition, StandardMethod, StandardGenericFunction;
+        internal MetaclassMemo(int epoch)
+        {
+            Epoch = epoch;
+            StructureObject = Startup.Sym("STRUCTURE-OBJECT");
+            _classRegistry.TryGetValue(Startup.Sym("STANDARD-CLASS"), out Standard);
+            _classRegistry.TryGetValue(Startup.Sym("BUILT-IN-CLASS"), out BuiltIn);
+            _classRegistry.TryGetValue(Startup.Sym("STRUCTURE-CLASS"), out Structure);
+            _classRegistry.TryGetValue(Startup.Sym("STANDARD-EFFECTIVE-SLOT-DEFINITION"), out EffectiveSlotDefinition);
+            _classRegistry.TryGetValue(Startup.Sym("STANDARD-DIRECT-SLOT-DEFINITION"), out DirectSlotDefinition);
+            _classRegistry.TryGetValue(Startup.Sym("STANDARD-METHOD"), out StandardMethod);
+            _classRegistry.TryGetValue(Startup.Sym("STANDARD-GENERIC-FUNCTION"), out StandardGenericFunction);
+        }
+    }
+    private static MetaclassMemo? _metaclassMemo;
+
+    internal static LispClass? SlotDefinitionDispatchClass(SlotDefinition sd)
+    {
+        if (sd.MetaClass != null) return sd.MetaClass;
+        var m = CurrentMetaclassMemo();
+        return sd.IsEffective ? m.EffectiveSlotDefinition : m.DirectSlotDefinition;
+    }
+
+    private static MetaclassMemo CurrentMetaclassMemo()
+    {
+        int epoch = System.Threading.Volatile.Read(ref ClassRegistry.Epoch);
+        var m = _metaclassMemo;
+        if (m == null || m.Epoch != epoch) _metaclassMemo = m = new MetaclassMemo(epoch);
+        return m;
+    }
+
+    /// <summary>The class of a slot definition, method or generic function metaobject, or null for any other object.</summary>
+    internal static LispClass? MetaobjectDispatchClass(LispObject obj)
+    {
+        switch (obj)
+        {
+            case SlotDefinition sd: return SlotDefinitionDispatchClass(sd);
+            case GenericFunction gf: return gf.StoredClass ?? CurrentMetaclassMemo().StandardGenericFunction;
+            case LispMethod lm: return lm.MetaClass ?? CurrentMetaclassMemo().StandardMethod;
+        }
+        return null;
+    }
+
+    internal static LispObject MetaclassOfClass(LispClass lc)
+    {
+        // A class named as a superclass before it was defined is a placeholder, and
+        // AMOP gives placeholders their own class. Defining the class for real
+        // clears the flag on this same object, which is the CHANGE-CLASS the
+        // protocol describes: the identity a dependent class already holds does
+        // not move.
+        if (lc.IsForwardReferenced && lc.Metaclass == null
+            && _classRegistry.TryGetValue(Startup.Sym("FORWARD-REFERENCED-CLASS"),
+                                          out var fwdMeta))
+            return fwdMeta;
+        // Custom metaclass takes priority
+        if (!lc.IsBuiltIn && !lc.IsStructureClass && lc.Metaclass != null)
+            return lc.Metaclass;
+        int epoch = System.Threading.Volatile.Read(ref ClassRegistry.Epoch);
+        var m = _metaclassMemo;
+        if (m == null || m.Epoch != epoch) _metaclassMemo = m = new MetaclassMemo(epoch);
+        bool isStructureObject = ReferenceEquals(lc.Name, m.StructureObject);
+        LispClass? meta = lc.IsBuiltIn && !isStructureObject ? m.BuiltIn
+                        : isStructureObject || lc.IsStructureClass ? m.Structure
+                        : m.Standard;
+        return meta != null ? meta : Nil.Instance;
+    }
+
     public static LispObject ClassOf(LispObject obj)
     {
         if (obj is LispInstance inst)
             return inst.Class;
+        if (obj is LispClass lcEarly)
+            return MetaclassOfClass(lcEarly);
+        if (MetaobjectDispatchClass(obj) is { } metaobjectClass)
+            return metaobjectClass;
         if (obj is LispInstanceCondition lic)
             return lic.Instance.Class;
         // Native (runtime-signaled) condition objects: e.g. the DIVISION-BY-ZERO
@@ -47,27 +154,6 @@ public static partial class Runtime
         if (obj is SlotDefinition sdmc && sdmc.MetaClass != null)
             return sdmc.MetaClass;
         // LispClass objects: return their metaclass
-        if (obj is LispClass lc)
-        {
-            // A class named as a superclass before it was defined is a placeholder, and
-            // AMOP gives placeholders their own class. Defining the class for real
-            // clears the flag on this same object, which is the CHANGE-CLASS the
-            // protocol describes: the identity a dependent class already holds does
-            // not move.
-            if (lc.IsForwardReferenced && lc.Metaclass == null
-                && _classRegistry.TryGetValue(Startup.Sym("FORWARD-REFERENCED-CLASS"),
-                                              out var fwdMeta))
-                return fwdMeta;
-            // Custom metaclass takes priority
-            if (!lc.IsBuiltIn && !lc.IsStructureClass && lc.Metaclass != null)
-                return lc.Metaclass;
-            string metaName = lc.IsBuiltIn && !ReferenceEquals(lc.Name, Startup.Sym("STRUCTURE-OBJECT")) ? "BUILT-IN-CLASS"
-                            : ReferenceEquals(lc.Name, Startup.Sym("STRUCTURE-OBJECT")) ? "STRUCTURE-CLASS"
-                            : lc.IsStructureClass ? "STRUCTURE-CLASS"
-                            : "STANDARD-CLASS";
-            if (_classRegistry.TryGetValue(Startup.Sym(metaName), out var meta)) return meta;
-            return Nil.Instance;
-        }
         if (obj is GenericFunction gf)
         {
             if (gf.StoredClass != null) return gf.StoredClass;
@@ -98,7 +184,13 @@ public static partial class Runtime
             return Nil.Instance;
         }
         // Built-in types return their class if registered
-        string typeName = obj switch
+        string typeName;
+        if (obj is LispVector vec)
+        {
+            int vk = VectorClassKind(vec);
+            typeName = VectorClassNames[vk];
+        }
+        else typeName = obj switch
         {
             Fixnum => "FIXNUM",
             Bignum => "BIGNUM",
@@ -106,7 +198,7 @@ public static partial class Runtime
             LispComplex => "COMPLEX",
             SingleFloat => "SINGLE-FLOAT",
             DoubleFloat => "DOUBLE-FLOAT",
-            LispString => "STRING",
+            LispString => "SIMPLE-STRING", // a LispString is always simple
             LispChar => "CHARACTER",
             Nil => "NULL",
             Symbol or T => "SYMBOL",
@@ -114,17 +206,6 @@ public static partial class Runtime
             GenericFunction => "STANDARD-GENERIC-FUNCTION",
             LispFunction => "FUNCTION",
             LispHashTable => "HASH-TABLE",
-            LispVector v when v.IsCharVector && v.Rank == 1
-                && v.ElementTypeName is "BASE-CHAR" or "STANDARD-CHAR" =>
-                v.IsSimple ? "SIMPLE-BASE-STRING" : "BASE-STRING",
-            LispVector v when v.IsCharVector && v.Rank == 1 => "STRING",
-            // A bit vector is an instance of BIT-VECTOR (and SIMPLE-BIT-VECTOR when
-            // simple), so a method specialized on either is applicable to it.
-            LispVector v when v.IsBitVector && v.Rank == 1 =>
-                v.IsSimple ? "SIMPLE-BIT-VECTOR" : "BIT-VECTOR",
-            LispVector v when v.Rank != 1 => "ARRAY",
-            LispVector v when v.IsSimple && v.ElementTypeName == "T" => "SIMPLE-VECTOR",
-            LispVector => "VECTOR",
             LispLogicalPathname => "LOGICAL-PATHNAME",
             LispPathname => "PATHNAME",
             LispReadtable => "READTABLE",
@@ -146,6 +227,40 @@ public static partial class Runtime
         if (cls is LispClass lc)
             return lc.NameCleared ? Nil.Instance : CanonicalizeSymbol(lc.Name);
         throw new LispErrorException(new LispTypeError("CLASS-NAME: not a class", cls));
+    }
+
+    internal static LispObject? ClassNameDefaultMethod;
+    private static Symbol? _classNameSym;
+    private static GenericFunction? _classNameGf;
+    private static int _classNameEpoch = -1;
+    private static bool _classNamePlain;
+
+    /// <summary>(CLASS-NAME x) as the compiler calls it: while the generic function holds only its
+    /// built-in method the answer is computed directly, and any method added since is seen through the
+    /// method epoch.</summary>
+    public static LispObject ClassNameFast(LispObject cls)
+    {
+        if (_classNameEpoch == GenericFunction.MethodEpoch && _classNamePlain
+            && ReferenceEquals(_classNameSym!.Function, _classNameGf))
+            return ClassName(cls);
+        return ClassNameSlow(cls);
+    }
+
+    internal static long ClassNameSlowCount;
+
+    private static LispObject ClassNameSlow(LispObject cls)
+    {
+        ClassNameSlowCount++;
+        int epoch = GenericFunction.MethodEpoch;
+        var sym = _classNameSym ??= Startup.Sym("CLASS-NAME");
+        if (sym.Function is GenericFunction gf && gf.Methods.Count == 1 && ReferenceEquals(gf.Methods[0], ClassNameDefaultMethod))
+        {
+            _classNameGf = gf;
+            _classNamePlain = true;
+            _classNameEpoch = epoch;
+        }
+        else _classNamePlain = false;
+        return ((LispFunction)sym.Function!).Invoke1(cls);
     }
 
     public static LispObject MakeInstanceRaw(LispObject cls)
@@ -267,7 +382,124 @@ public static partial class Runtime
         return false;
     }
 
+    /// <summary>Set while dotcl's default SLOT-VALUE-USING-CLASS reads a class metaobject's
+    /// metaclass slot directly, so that the read does not re-enter the generic function.</summary>
+    [ThreadStatic] internal static bool InClassMetaSlotProtocol;
+
+    /// <summary>The class whose slots HOLDER keeps by name in ExtraSlots: the metaclass of a
+    /// class metaobject, the slot-definition class of a slot definition, the funcallable class of
+    /// a generic function, the method class of a method; null for anything else.</summary>
+    internal static LispClass? ExtraSlotMeta(LispObject holder) => holder switch
+    {
+        SlotDefinition sd => sd.MetaClass,
+        LispClass k => k.Metaclass,
+        GenericFunction g => g.StoredClass,
+        LispMethod m => m.MetaClass,
+        _ => null,
+    };
+
+    /// <summary>A class metaobject whose metaclass declares slot NAME with :ALLOCATION :CLASS shares
+    /// that slot between all its instances (the class objects) and those of the subclasses of the
+    /// metaclass: the value lives in the ClassSlotValues of the metaclass that declares it, not in the
+    /// ExtraSlots of the one class object. Returns that metaclass, or null for an instance slot.</summary>
+    internal static LispClass? MetaSharedSlotOwner(LispClass klass, string name)
+    {
+        var m = klass.Metaclass;
+        if (m == null || !m.SlotIndex.TryGetValue(name, out int idx) || idx >= m.EffectiveSlots.Length
+            || !m.EffectiveSlots[idx].IsClassAllocation)
+            return null;
+        return FindClassSlotOwner(m, name);
+    }
+
+    /// <summary>The value of the metaclass-added slot NAME of the class metaobject KLASS, null when unbound.</summary>
+    internal static LispObject? GetMetaSlot(LispClass klass, string name)
+    {
+        LispObject? v = null;
+        if (MetaSharedSlotOwner(klass, name) is { } o) o.ClassSlotValues.TryGetValue(name, out v);
+        else klass.ExtraSlots?.TryGetValue(name, out v);
+        return v;
+    }
+
+    internal static void SetMetaSlot(LispClass klass, string name, LispObject value)
+    {
+        if (MetaSharedSlotOwner(klass, name) is { } o) o.ClassSlotValues[name] = value;
+        else klass.EnsureExtraSlots()[name] = value;
+    }
+
+    internal static void RemoveMetaSlot(LispClass klass, string name)
+    {
+        if (MetaSharedSlotOwner(klass, name) is { } o) o.ClassSlotValues.TryRemove(name, out _);
+        else klass.ExtraSlots?.TryRemove(name, out _);
+    }
+
+    private static System.Collections.Concurrent.ConcurrentDictionary<string, LispObject?>? ExtraSlotsOf(LispObject holder) => holder switch
+    {
+        SlotDefinition sd => sd.ExtraSlots,
+        LispClass k => k.ExtraSlots,
+        GenericFunction g => g.ExtraSlots,
+        LispMethod m => m.ExtraSlots,
+        _ => null,
+    };
+
+    private static System.Collections.Concurrent.ConcurrentDictionary<string, LispObject?> EnsureExtraSlotsOf(LispObject holder) => holder switch
+    {
+        SlotDefinition sd => sd.EnsureExtraSlots(),
+        LispClass k => k.EnsureExtraSlots(),
+        GenericFunction g => g.EnsureExtraSlots(),
+        LispMethod m => m.EnsureExtraSlots(),
+        _ => throw new InvalidOperationException("no extra slots"),
+    };
+
+    /// <summary>AMOP 5.4 for a metaobject that keeps the slots its class adds in ExtraSlots: when
+    /// the program has a *-USING-CLASS method that applies, the slot ES of META the access names.</summary>
+    internal static bool ViaSlotProtocol(LispObject holder, LispObject slotName, string name,
+        out LispClass meta, out SlotDefinition es)
+    {
+        meta = null!; es = null!;
+        if (InClassMetaSlotProtocol || ExtraSlotMeta(holder) is not { } m || !UsesSlotProtocol(m)
+            || !m.TryGetSlotIndex(slotName, name, out int idx))
+            return false;
+        meta = m; es = m.EffectiveSlots[idx];
+        return true;
+    }
+
+    /// <summary>Store VALUE into the slot ES that META added to the metaobject HOLDER, through
+    /// (SETF SLOT-VALUE-USING-CLASS) when the program has a method for it (AMOP 5.4: it is how
+    /// shared-initialize stores initargs and initforms).</summary>
+    internal static void StoreExtraMetaSlot(LispObject holder, LispClass meta, SlotDefinition es, LispObject value)
+    {
+        if (UsesSlotProtocol(meta) && Startup.Sym("SLOT-VALUE-USING-CLASS").SetfFunction is LispFunction setf)
+            CallForPrimary(setf, value, meta, holder, es);
+        else if (holder is LispClass hk)
+            SetMetaSlot(hk, es.Name.Name, value);
+        else
+            EnsureExtraSlotsOf(holder)[es.Name.Name] = value;
+    }
+
+    /// <summary>SLOT-VALUE of a slot named by a symbol the caller computed: the symbol keeps one cache cell of its own,
+    /// the cell a call site with a quoted name has, so a loop over the slot names of a class reads through it.</summary>
     public static LispObject SlotValue(LispObject obj, LispObject slotName)
+    {
+        if (obj is LispInstance && slotName is Symbol s)
+            return SlotValueIC(obj, s.SlotCell ??= new ReaderCache(s));
+        return SlotValueCore(obj, slotName);
+    }
+
+    public static LispObject SetSlotValue(LispObject obj, LispObject slotName, LispObject value)
+    {
+        if (obj is LispInstance && slotName is Symbol s)
+            return SlotValueSetIC(obj, value, s.SlotCell ??= new ReaderCache(s));
+        return SetSlotValueCore(obj, slotName, value);
+    }
+
+    public static LispObject SlotBoundp(LispObject obj, LispObject slotName)
+    {
+        if (obj is LispInstance && slotName is Symbol s)
+            return SlotBoundpIC(obj, s.SlotCell ??= new ReaderCache(s));
+        return SlotBoundpCore(obj, slotName);
+    }
+
+    internal static LispObject SlotValueCore(LispObject obj, LispObject slotName)
     {
         if (obj is LispInstanceCondition lic) obj = lic.Instance;
         string name = slotName switch { Symbol sym => sym.Name, _ => slotName.ToString() };
@@ -281,6 +513,9 @@ public static partial class Runtime
         }
         // Slot-definition metaobjects with a custom slot-definition class carry their
         // extra Lisp slots in ExtraSlots (e.g. McCLIM's DYNAMIC slot).
+        if (ViaSlotProtocol(obj, slotName, name, out var pMeta, out var pSlot)
+            && Startup.Sym("SLOT-VALUE-USING-CLASS").Function is LispFunction pSvuc)
+            return CallForPrimary(pSvuc, pMeta, obj, pSlot);
         if (obj is SlotDefinition slotd)
         {
             if (slotd.ExtraSlots != null && slotd.ExtraSlots.TryGetValue(name, out var sv) && sv != null)
@@ -295,8 +530,8 @@ public static partial class Runtime
         // in ExtraSlots, mirroring the SlotDefinition case above.
         if (obj is LispClass klass && klass.Metaclass != null)
         {
-            if (klass.ExtraSlots != null && klass.ExtraSlots.TryGetValue(name, out var cv))
-                return cv ?? Nil.Instance;
+            if (GetMetaSlot(klass, name) is { } cv)
+                return cv;
             if (klass.Metaclass.SlotIndex.ContainsKey(name)
                 && Startup.Sym("SLOT-UNBOUND").Function is LispFunction csu)
                 return MultipleValues.Primary(csu.Invoke(new LispObject[] {
@@ -468,9 +703,45 @@ public static partial class Runtime
 
     // The LispInstance part of SLOT-VALUE, split out so the entry can test for a
     // standard instance (a sealed class, one compare) before the other kinds.
+    /// <summary>TryGetSlotIndex, but a miss while the class is being redefined (its slot table is
+    /// rebuilt in steps) is looked up again once that is done.</summary>
+    private static bool TryGetSlotIndexStable(LispClass cls, LispObject slotName, string name, out int idx)
+    {
+        if (cls.TryGetSlotIndex(slotName, name, out idx)) return true;
+        // A miss: only now is it worth asking whether the class was mid-redefinition.
+        for (int spin = 0; ; spin++)
+        {
+            int seq = cls.FinalizeSeq;
+            if ((seq & 1) == 0)
+            {
+                if (cls.TryGetSlotIndex(slotName, name, out idx)) return true;
+                if (cls.FinalizeSeqFence == seq) return false;
+            }
+            else if (System.Threading.Monitor.IsEntered(cls.DefLock)) return false;
+            if (spin > 20000) return false;
+            System.Threading.Thread.Yield();
+        }
+    }
+
     private static LispObject SlotValueOfInstance(LispInstance inst, LispObject slotName, string name)
     {
-        if (!inst.Class.TryGetSlotIndex(slotName, name, out int idx))
+        // A class redefined meanwhile (see LispClass.FinalizeSeq) can leave the slot index looked up
+        // below beyond the slot vector it is applied to: look it up again.
+        for (int attempt = 0; ; attempt++)
+        {
+            try { return SlotValueOfInstanceCore(inst, slotName, name); }
+            catch (IndexOutOfRangeException) when (attempt < 16 && !System.Threading.Monitor.IsEntered(inst.Class.DefLock))
+            {
+                System.Threading.Thread.Yield();
+            }
+        }
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static LispObject SlotValueOfInstanceCore(LispInstance inst, LispObject slotName, string name)
+    {
+        int idx;
+        if (!inst.Class.TryGetSlotIndex(slotName, name, out idx) && !TryGetSlotIndexStable(inst.Class, slotName, name, out idx))
         {
             if (Startup.Sym("SLOT-MISSING").Function is LispFunction slotMissing)
                 return CallForPrimary(slotMissing, inst.Class, inst, slotName is Symbol ? slotName : Startup.Sym(name), Startup.Sym("SLOT-VALUE"));
@@ -496,13 +767,24 @@ public static partial class Runtime
         lock (inst)
         {
             var cls = inst.Class;
-            var current = cls.Layout;
+            // The class's current layout and its slot list from one finalization: during a
+            // redefinition the slot list changes before the layout does.
+            ClassLayout current;
+            SlotDefinition[] newSlots;
+            for (int spin = 0; ; spin++)
+            {
+                int seq = cls.FinalizeSeq;
+                current = cls.Layout;
+                newSlots = cls.EffectiveSlots;
+                if (((seq & 1) == 0 && seq == cls.FinalizeSeqFence) || spin > 20000
+                    || System.Threading.Monitor.IsEntered(cls.DefLock)) break;
+                System.Threading.Thread.Yield();
+            }
             var old = inst.Layout;
             if (ReferenceEquals(old, current)) return;   // another thread got here first
             var shape = old.Superseded;
             var oldSlots = shape?.Slots ?? Array.Empty<SlotDefinition>();
             var oldShared = shape?.Shared ?? Array.Empty<(Symbol Name, LispObject? Value)>();
-            var newSlots = cls.EffectiveSlots;
             var values = new LispObject?[newSlots.Length];
             var oldValues = inst.Slots;
 
@@ -554,7 +836,10 @@ public static partial class Runtime
                     if (os.IsClassAllocation && LispClass.SameSlotName(os.Name, ns.Name)) { wasShared = true; break; }
                 if (!wasShared) newShared.Add(ns);
             }
-            inst.Slots = values;
+            // Release stores, in this order: a reader that sees the new vector then also sees the layout parked (or the
+            // new one), and so never applies an index of the old layout to the new vector.
+            System.Threading.Volatile.Write(ref inst.Layout, ClassLayout.Updating);
+            System.Threading.Volatile.Write(ref inst._slots, values);
             System.Threading.Volatile.Write(ref inst.Layout, current);
 
             for (int k = addedList.Count - 1; k >= 0; k--) added = new Cons(addedList[k], added);
@@ -575,25 +860,114 @@ public static partial class Runtime
             uirFn.Invoke(new LispObject[] { inst, added, discarded, plist });
     }
 
+    /// <summary>An unbound reading made through an index looked up before a class redefinition can
+    /// be the new layout's other slot. Looks the slot up and reads it again once the class is not
+    /// being redefined; true when that gave a bound value.</summary>
+    private static bool ReReadStable(LispInstance inst, LispObject slotName, string name, out LispObject? val)
+    {
+        var cls = inst.Class;
+        val = null;
+        for (int spin = 0; spin < 20000; spin++)
+        {
+            int seq = cls.FinalizeSeq;
+            if ((seq & 1) != 0)
+            {
+                if (System.Threading.Monitor.IsEntered(cls.DefLock)) return false;
+                System.Threading.Thread.Yield();
+                continue;
+            }
+            if (!ReferenceEquals(inst.Layout, cls.Layout)) UpdateObsoleteInstance(inst);
+            if (!cls.TryGetSlotIndex(slotName, name, out int i2)) return false;
+            var eff = cls.EffectiveSlots;
+            if ((uint)i2 >= (uint)eff.Length || eff[i2].IsClassAllocation) return false;
+            var s = inst.Slots;
+            var v = (uint)i2 < (uint)s.Length ? s[i2] : null;
+            if (cls.FinalizeSeqFence != seq || !ReferenceEquals(inst.Layout, cls.Layout)) continue;
+            val = v;
+            return v != null;
+        }
+        return false;
+    }
+
+    /// <summary>Bring INST up to date and settle which slot IDX is, for a class that may be redefined while this runs.
+    /// IDX came from a lookup made before (under whatever layout the class had then), so it is only used when the slot at
+    /// that position of the class's current slot list is this one; else the slot is looked up again. Returns 1 for an
+    /// instance-allocated slot (IDX is its position in the vector SLOTS, read after the layout), 2 for a class-allocated
+    /// one, 0 to try again (the class is being redefined). SEQ and LAYOUT are what StableSlotEnd compares after the
+    /// access.</summary>
+    private static int StableSlotBegin(LispInstance inst, ref int idx, LispObject? slotName, string name, int spin,
+                                       out int seq, out ClassLayout layout, out LispObject?[] slots)
+    {
+        var cls = inst.Class;
+        seq = cls.FinalizeSeq;
+        layout = null!;
+        slots = null!;
+        if ((seq & 1) != 0 && spin < 20000 && !System.Threading.Monitor.IsEntered(cls.DefLock))
+        {
+            System.Threading.Thread.Yield();
+            return 0;
+        }
+        if (!ReferenceEquals(System.Threading.Volatile.Read(ref inst.Layout), cls.Layout)) UpdateObsoleteInstance(inst);
+        layout = System.Threading.Volatile.Read(ref inst.Layout);
+        var eff = cls.EffectiveSlots;
+        int i = idx;
+        if ((uint)i >= (uint)eff.Length || !(slotName is Symbol sn ? ReferenceEquals(eff[i].Name, sn) : eff[i].Name.Name == name))
+        {
+            bool found = slotName != null ? cls.TryGetSlotIndex(slotName, name, out i) : cls.SlotIndex.TryGetValue(name, out i);
+            if (!found || (uint)i >= (uint)eff.Length)
+            {
+                if (spin < 20000 && cls.FinalizeSeqFence != seq) return 0;
+                i = idx;   // not found: the access below fails the way it always did
+            }
+            idx = i;
+        }
+        if ((uint)idx < (uint)eff.Length && eff[idx].IsClassAllocation) return 2;
+        slots = System.Threading.Volatile.Read(ref inst._slots);
+        return 1;
+    }
+
+    /// <summary>Whether the access StableSlotBegin prepared saw one layout throughout: the class was not redefined, and
+    /// the instance was neither being nor was brought up to date, between the two looks.</summary>
+    private static bool StableSlotEnd(LispInstance inst, int seq, ClassLayout layout, LispObject?[] slots, int spin, bool afterStore = false)
+    {
+        if (spin >= 20000) return true;
+        var cls = inst.Class;
+        // The access's loads are done before the re-check below (a load fence; nothing on x64). After a store the
+        // re-check must also see the store done first, which x64 does not order by itself: a full fence.
+        if (afterStore) System.Threading.Thread.MemoryBarrier(); else MemOrder.LoadFence();
+        return cls.FinalizeSeq == seq
+               && ReferenceEquals(System.Threading.Volatile.Read(ref inst.Layout), layout)
+               && ReferenceEquals(layout, cls.Layout)
+               && ReferenceEquals(System.Threading.Volatile.Read(ref inst._slots), slots);
+    }
+
     internal static LispObject SlotValueDirect(LispInstance inst, int idx, LispObject slotName, string name)
     {
-        // Obsolete-instance check, against the class read once (an update never
-        // changes the class, so IDX stays valid).
         var cls = inst.Class;
-        if (!ReferenceEquals(inst.Layout, cls.Layout)) UpdateObsoleteInstance(inst);
         LispObject? val;
-        if (cls.EffectiveSlots[idx].IsClassAllocation)
+        for (int spin = 0; ; spin++)
         {
-            // Class-allocated slot: stored on the class that defines it
-            var ownerClass = FindClassSlotOwner(cls, name);
-            ownerClass.ClassSlotValues.TryGetValue(name, out val);
+            int kind = StableSlotBegin(inst, ref idx, slotName, name, spin, out int seq, out var layout, out var slots);
+            if (kind == 0) continue;
+            if (kind == 2)
+            {
+                // Class-allocated slot: stored on the class that defines it
+                var ownerClass = FindClassSlotOwner(cls, name);
+                ownerClass.ClassSlotValues.TryGetValue(name, out val);
+                break;
+            }
+            val = (uint)idx < (uint)slots.Length ? slots[idx] : null;
+            if (StableSlotEnd(inst, seq, layout, slots, spin)) break;
         }
-        else
-        {
-            val = inst.Slots[idx];
-        }
+        if (val == null && ReReadStable(inst, slotName, name, out var again))
+            val = again;
         if (val == null)
         {
+            // The class may have been redefined, without this slot, between the caller's look for the slot and this read:
+            // the slot is then missing, not unbound.
+            if (!inst.Class.TryGetSlotIndex(slotName, name, out _) && !TryGetSlotIndexStable(inst.Class, slotName, name, out _)
+                && Startup.Sym("SLOT-MISSING").Function is LispFunction slotMissingNow)
+                return CallForPrimary(slotMissingNow, inst.Class, inst, slotName is Symbol ? slotName : Startup.Sym(name), Startup.Sym("SLOT-VALUE"));
             if (Startup.Sym("SLOT-UNBOUND").Function is LispFunction slotUnbound)
                 return MultipleValues.Primary(slotUnbound.Invoke(new LispObject[] { inst.Class, inst, slotName is Symbol ? slotName : Startup.Sym(name) }));
             throw new LispErrorException(new LispError(
@@ -617,7 +991,7 @@ public static partial class Runtime
         return cls; // fallback
     }
 
-    public static LispObject SetSlotValue(LispObject obj, LispObject slotName, LispObject value)
+    internal static LispObject SetSlotValueCore(LispObject obj, LispObject slotName, LispObject value)
     {
         if (obj is LispInstanceCondition lic) obj = lic.Instance;
         string name = slotName switch { Symbol sym => sym.Name, _ => slotName.ToString() };
@@ -632,6 +1006,12 @@ public static partial class Runtime
             }
             throw new LispErrorException(new LispError($"SET-SLOT-VALUE: no slot named {name} in struct {st.TypeName.Name}"));
         }
+        if (ViaSlotProtocol(obj, slotName, name, out var pMeta, out var pSlot)
+            && Startup.Sym("SLOT-VALUE-USING-CLASS").SetfFunction is LispFunction pSetf)
+        {
+            CallForPrimary(pSetf, value, pMeta, obj, pSlot);
+            return value;
+        }
         if (obj is SlotDefinition slotd)
         {
             (slotd.EnsureExtraSlots())[name] = value;
@@ -640,7 +1020,7 @@ public static partial class Runtime
         // Metaclass-added slot on a class metaobject.
         if (obj is LispClass klass && klass.Metaclass != null && klass.Metaclass.SlotIndex.ContainsKey(name))
         {
-            (klass.EnsureExtraSlots())[name] = value;
+            SetMetaSlot(klass, name, value);
             return value;
         }
         // The same for a generic function under a user-defined generic function class.
@@ -680,7 +1060,23 @@ public static partial class Runtime
     // standard instance (a sealed class, one compare) before the other kinds.
     private static LispObject SetSlotValueOfInstance(LispInstance inst, LispObject slotName, string name, LispObject value)
     {
-        if (!inst.Class.TryGetSlotIndex(slotName, name, out int idx))
+        // A class redefined meanwhile (see LispClass.FinalizeSeq) can leave the slot index looked up
+        // below beyond the slot vector it is applied to: look it up again.
+        for (int attempt = 0; ; attempt++)
+        {
+            try { return SetSlotValueOfInstanceCore(inst, slotName, name, value); }
+            catch (IndexOutOfRangeException) when (attempt < 16 && !System.Threading.Monitor.IsEntered(inst.Class.DefLock))
+            {
+                System.Threading.Thread.Yield();
+            }
+        }
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static LispObject SetSlotValueOfInstanceCore(LispInstance inst, LispObject slotName, string name, LispObject value)
+    {
+        int idx;
+        if (!inst.Class.TryGetSlotIndex(slotName, name, out idx) && !TryGetSlotIndexStable(inst.Class, slotName, name, out idx))
         {
             if (Startup.Sym("SLOT-MISSING").Function is LispFunction slotMissing)
             {
@@ -696,20 +1092,100 @@ public static partial class Runtime
         return SetSlotValueDirect(inst, idx, name, value);
     }
 
+    /// <summary>Store VALUE into the instance-allocated slot SLOT of INST, whose index IDX was taken from the class's slot
+    /// list some time ago: the slot is looked up again against the class as it is now, and the store is made only through a
+    /// snapshot (class count, layout, slot vector) that is whole before and after it, so that a redefinition that moved the
+    /// indices meanwhile never sends the value to another slot. False when the slot is gone from the class.</summary>
+    internal static bool TryStoreSlotStable(LispInstance inst, SlotDefinition slot, int idx, LispObject value)
+    {
+        for (int spin = 0; ; spin++)
+        {
+            int kind = StableSlotBegin(inst, ref idx, slot.Name, slot.Name.Name, spin, out int seq, out var layout, out var slots);
+            if (kind == 0) continue;
+            if (kind == 2) return true;   // class-allocated: not kept in the vector
+            var eff = inst.Class.EffectiveSlots;
+            bool present = (uint)idx < (uint)eff.Length && ReferenceEquals(eff[idx].Name, slot.Name);
+            if (!StableSlotEnd(inst, seq, layout, slots, spin)) continue;
+            if (!present || (uint)idx >= (uint)slots.Length) return false;
+            slots[idx] = value;
+            if (StableSlotEnd(inst, seq, layout, slots, spin, afterStore: true)) return true;
+        }
+    }
+
+    /// <summary>1 when the instance-allocated slot SLOT of INST is bound, 0 when it is unbound, -1 when the class no longer
+    /// has it (see TryStoreSlotStable).</summary>
+    internal static int SlotBoundStable(LispInstance inst, SlotDefinition slot, int idx)
+    {
+        for (int spin = 0; ; spin++)
+        {
+            int kind = StableSlotBegin(inst, ref idx, slot.Name, slot.Name.Name, spin, out int seq, out var layout, out var slots);
+            if (kind == 0) continue;
+            if (kind == 2) return 1;
+            var eff = inst.Class.EffectiveSlots;
+            bool present = (uint)idx < (uint)eff.Length && ReferenceEquals(eff[idx].Name, slot.Name);
+            bool bound = (uint)idx < (uint)slots.Length && slots[idx] != null;
+            if (!StableSlotEnd(inst, seq, layout, slots, spin)) continue;
+            return !present ? -1 : bound ? 1 : 0;
+        }
+    }
+
     internal static LispObject SetSlotValueDirect(LispInstance inst, int idx, string name, LispObject value)
     {
         var cls = inst.Class;
-        if (!ReferenceEquals(inst.Layout, cls.Layout)) UpdateObsoleteInstance(inst);
-        if (cls.EffectiveSlots[idx].IsClassAllocation)
+        for (int spin = 0; ; spin++)
         {
-            var ownerClass = FindClassSlotOwner(cls, name);
-            ownerClass.ClassSlotValues[name] = value;
+            int kind = StableSlotBegin(inst, ref idx, null, name, spin, out int seq, out var layout, out var slots);
+            if (kind == 0) continue;
+            if (kind == 2)
+            {
+                var ownerClass = FindClassSlotOwner(cls, name);
+                ownerClass.ClassSlotValues[name] = value;
+                return value;
+            }
+            // The index was settled against the class's slot list at this moment of its redefinition: a redefinition under
+            // way replaces that list before the layout, so a store through it into a vector of the old layout would
+            // land in another slot and stay there. Only a snapshot that is still whole is stored through.
+            if (!StableSlotEnd(inst, seq, layout, slots, spin)) continue;
+            slots[idx] = value;   // out of range: the exception it always was
+            // The store went into the vector read above: if the instance was brought up to date (or the class
+            // redefined) meanwhile, it may have missed the new vector, so it is made again through the new layout.
+            if (StableSlotEnd(inst, seq, layout, slots, spin, afterStore: true)) return value;
         }
-        else
+    }
+
+    /// <summary>Read slot IDX of INST on the strength of its layout being LAYOUT. An instance
+    /// being brought up to date has Slots and Layout rewritten in two steps (see
+    /// UpdateObsoleteInstance, which parks Layout on a token no cache holds in between), so the
+    /// layout is checked again after the read; false when the read may be torn.</summary>
+    /// <summary>The inline-cache entry for slot SLOT of INST's class under INST's (current) layout, or
+    /// null when it is not an instance-allocated slot or the class was being redefined meanwhile:
+    /// the index and the layout must come from one finalization, or the entry would send every
+    /// later access of that layout to the wrong slot. EPOCH was read before the lookup.</summary>
+    private static ReaderCache.Entry? MakeSlotEntry(LispInstance inst, Symbol slot, int epoch)
+    {
+        var cls = inst.Class;
+        int seq = cls.FinalizeSeq;
+        if ((seq & 1) != 0) return null;
+        inst.EnsureCurrent();
+        var layout = inst.Layout;
+        if (!cls.TryGetSlotIndex(slot, out int idx)) return null;
+        var eff = cls.EffectiveSlots;
+        if ((uint)idx >= (uint)eff.Length || eff[idx].IsClassAllocation) return null;
+        if (cls.FinalizeSeqFence != seq || !ReferenceEquals(layout, cls.Layout)) return null;
+        return layout.SlotEntry(idx, epoch);
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static bool TryReadSlot(LispInstance inst, ClassLayout layout, int idx, out LispObject? v)
+    {
+        var s = System.Threading.Volatile.Read(ref inst._slots);
+        if ((uint)idx < (uint)s.Length)
         {
-            inst.Slots[idx] = value;
+            v = s[idx];
+            return ReferenceEquals(System.Threading.Volatile.Read(ref inst.Layout), layout);
         }
-        return value;
+        v = null;
+        return false;
     }
 
     /// <summary>Item3b: compile-time-inlined fast path for a call to a simple
@@ -724,15 +1200,34 @@ public static partial class Runtime
     /// semantics are identical to calling the GF directly.</summary>
     public static LispObject ReaderIC(LispObject obj, ReaderCache cell)
     {
+        if (obj is LispInstance hit)
+        {
+            var he = cell.E;
+            if (he != null && he.Epoch == GenericFunction.MethodEpoch && ReferenceEquals(System.Threading.Volatile.Read(ref hit.Layout), he.Layout)
+                && TryReadSlot(hit, he.Layout, he.Idx, out var hv) && hv != null)
+                return hv;
+        }
+        return ReaderICSlow(obj, cell);
+    }
+
+    private static LispObject ReaderICSlow(LispObject obj, ReaderCache cell)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+        try
+        {
         if (obj is LispInstance inst)
         {
             var e = cell.E;
             if (e != null && e.Epoch == GenericFunction.MethodEpoch
-                && ReferenceEquals(inst.Layout, e.Layout))
+                && ReferenceEquals(System.Threading.Volatile.Read(ref inst.Layout), e.Layout))
             {
-                var v = inst.Slots[e.Idx];
-                if (v != null) return v;   // bound slot (bound NIL is non-null); hot path
+                if (TryReadSlot(inst, e.Layout, e.Idx, out var v) && v != null) return v;   // bound slot (bound NIL is non-null); hot path
                 // unbound slot: fall to full path for the SLOT-UNBOUND protocol
+            }
+            else if (cell.FindOlder(System.Threading.Volatile.Read(ref inst.Layout), GenericFunction.MethodEpoch) is { } oe)
+            {
+                if (TryReadSlot(inst, oe.Layout, oe.Idx, out var ov) && ov != null) return ov;
             }
             else if (Emitter.CilAssembler.GetFunctionBySymbol(cell.Sym) is GenericFunction gf
                      && gf.SimpleReaderSlot is { } s && !UsesSlotProtocol(inst.Class)
@@ -742,10 +1237,20 @@ public static partial class Runtime
                 // :class-allocation lives on the owner class, so serve it without caching.
                 // The entry keys on the layout token, so the instance must be current
                 // first: an obsolete one would otherwise hand out the stale token.
-                inst.EnsureCurrent();
-                if (!inst.Class.EffectiveSlots[idx].IsClassAllocation)
-                    cell.E = inst.Layout.SlotEntry(idx, GenericFunction.MethodEpoch);
-                return SlotValueDirect(inst, idx, s, s.Name);
+                if (MakeSlotEntry(inst, s, GenericFunction.MethodEpoch) is { } ne) cell.Push(ne);
+                return SlotValueOfInstance(inst, s, s.Name);
+            }
+            else if (Emitter.CilAssembler.GetFunctionBySymbol(cell.Sym) is GenericFunction gfx
+                     && gfx.SimpleReaderSlot == null && !UsesSlotProtocol(inst.Class)
+                     && LooseEntry(gfx, obj, null, null, null, 1) is { ReaderSlotIndex: >= 0, ReaderSlotName: { } rsn, EffectiveMethodFunction: null, FallbackOnly: false }
+                     && MakeSlotEntry(inst, rsn, GenericFunction.MethodEpoch) is { } xe)
+            {
+                // The generic function holds a method of the program's (on another class, say) next to the accessor,
+                // so it is no pure reader, but for THIS class the cached dispatch entry is one accessor method alone:
+                // the slot is read as the dispatch would read it. Any method added or removed bumps the epoch the
+                // entry is keyed on.
+                cell.Push(xe);
+                return SlotValueOfInstance(inst, rsn, rsn.Name);
             }
         }
         // INVOKE1, not INVOKE with a one-element array: this is the path every call
@@ -754,41 +1259,114 @@ public static partial class Runtime
         // is ordinary CLOS, not a corner. The array was 32 bytes on each of those
         // calls; the one-argument entry dispatches without one.
         return Emitter.CilAssembler.GetFunctionBySymbol(cell.Sym).Invoke1(obj);
+        }
+        catch (IndexOutOfRangeException) when (attempt < 16 && obj is LispInstance ri && !System.Threading.Monitor.IsEntered(ri.Class.DefLock)) { System.Threading.Thread.Yield(); }
+        }
+    }
+
+    /// <summary>(setf (slot-value obj 'name) newval) with the per-call-site cache of SLOT-VALUE-IC, keyed and
+    /// invalidated the same way: on a hit (same layout, same method epoch, an instance-allocated slot) the value is
+    /// stored straight into the slot vector; anything else, and the first call, is SET-SLOT-VALUE as before, which
+    /// also fills the cell when the slot is a plain instance-allocated one.</summary>
+    public static LispObject SlotValueSetIC(LispObject obj, LispObject newval, ReaderCache cell)
+    {
+        if (obj is LispInstance hit)
+        {
+            var he = cell.E;
+            if (he != null && he.Epoch == GenericFunction.MethodEpoch
+                && ReferenceEquals(System.Threading.Volatile.Read(ref hit.Layout), he.Layout))
+            {
+                var sv = System.Threading.Volatile.Read(ref hit._slots);
+                // An instance being brought up to date parks its layout on a token before its slot vector is
+                // replaced, so a vector read after that shows in this second look at the layout: the index is
+                // only applied to a vector whose layout was still the cached one after the vector was read.
+                if ((uint)he.Idx < (uint)sv.Length
+                    && ReferenceEquals(System.Threading.Volatile.Read(ref hit.Layout), he.Layout))
+                {
+                    sv[he.Idx] = newval;
+                    // The instance may have been brought up to date to a redefined class while this store
+                    // was under way: it then went into the old slot vector. Check the layout again and, if it
+                    // moved, store through the full path, which finds the slot again.
+                    if (ReferenceEquals(System.Threading.Volatile.Read(ref hit.Layout), he.Layout)
+                        && ReferenceEquals(System.Threading.Volatile.Read(ref hit._slots), sv)) return newval;
+                }
+            }
+        }
+        return SlotValueSetICSlow(obj, newval, cell);
+    }
+
+    private static LispObject SlotValueSetICSlow(LispObject obj, LispObject newval, ReaderCache cell)
+    {
+        if (obj is LispInstance inst)
+        {
+            if (cell.FindOlder(System.Threading.Volatile.Read(ref inst.Layout), GenericFunction.MethodEpoch) is { } oe
+                && TryStoreSlot(inst, oe, newval)) return newval;
+            if (!UsesSlotProtocol(inst.Class) && inst.Class.TryGetSlotIndex(cell.Sym, out _)
+                && MakeSlotEntry(inst, cell.Sym, GenericFunction.MethodEpoch) is { } ne)
+                cell.Push(ne);
+        }
+        return SetSlotValueCore(obj, cell.Sym, newval);
+    }
+
+    private static bool TryStoreSlot(LispInstance inst, ReaderCache.Entry e, LispObject newval)
+    {
+        var sv = System.Threading.Volatile.Read(ref inst._slots);
+        if ((uint)e.Idx < (uint)sv.Length
+            && ReferenceEquals(System.Threading.Volatile.Read(ref inst.Layout), e.Layout))
+        {
+            sv[e.Idx] = newval;
+            return ReferenceEquals(System.Threading.Volatile.Read(ref inst.Layout), e.Layout)
+                && ReferenceEquals(System.Threading.Volatile.Read(ref inst._slots), sv);
+        }
+        return false;
     }
 
     /// <summary>(slot-value obj 'name) with a per-call-site cache of the slot's
     /// index, keyed and invalidated like <see cref="ReaderIC"/>.</summary>
     public static LispObject SlotValueIC(LispObject obj, ReaderCache cell)
     {
+        if (obj is LispInstance hit)
+        {
+            var he = cell.E;
+            if (he != null && he.Epoch == GenericFunction.MethodEpoch && ReferenceEquals(System.Threading.Volatile.Read(ref hit.Layout), he.Layout)
+                && TryReadSlot(hit, he.Layout, he.Idx, out var hv) && hv != null)
+                return hv;
+        }
+        return SlotValueICSlow(obj, cell);
+    }
+
+    private static LispObject SlotValueICSlow(LispObject obj, ReaderCache cell)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+        try
+        {
         if (obj is LispInstance inst)
         {
             int epoch = GenericFunction.MethodEpoch;
             var e = cell.E;
-            if (e != null && e.Epoch == epoch && ReferenceEquals(inst.Layout, e.Layout))
+            if (e != null && e.Epoch == epoch && ReferenceEquals(System.Threading.Volatile.Read(ref inst.Layout), e.Layout))
             {
-                var v = inst.Slots[e.Idx];
-                if (v != null) return v;
-                return SlotValue(obj, cell.Sym);
+                if (TryReadSlot(inst, e.Layout, e.Idx, out var v) && v != null) return v;
+                return SlotValueCore(obj, cell.Sym);
             }
-            var e2 = cell.E2;
-            if (e2 != null && e2.Epoch == epoch && ReferenceEquals(inst.Layout, e2.Layout))
+            var e2 = cell.FindOlder(System.Threading.Volatile.Read(ref inst.Layout), epoch);
+            if (e2 != null)
             {
-                var v = inst.Slots[e2.Idx];
-                if (v != null) return v;
-                return SlotValue(obj, cell.Sym);
+                if (TryReadSlot(inst, e2.Layout, e2.Idx, out var v) && v != null) return v;
+                return SlotValueCore(obj, cell.Sym);
             }
             if (!UsesSlotProtocol(inst.Class) && inst.Class.TryGetSlotIndex(cell.Sym, out int idx))
             {
-                inst.EnsureCurrent();
-                if (!inst.Class.EffectiveSlots[idx].IsClassAllocation)
-                {
-                    cell.E2 = e;
-                    cell.E = inst.Layout.SlotEntry(idx, epoch);
-                }
-                return SlotValueDirect(inst, idx, cell.Sym, cell.Sym.Name);
+                if (MakeSlotEntry(inst, cell.Sym, epoch) is { } ne)
+                    cell.Push(ne);
+                return SlotValueOfInstance(inst, cell.Sym, cell.Sym.Name);
             }
         }
-        return SlotValue(obj, cell.Sym);
+        return SlotValueCore(obj, cell.Sym);
+        }
+        catch (IndexOutOfRangeException) when (attempt < 16 && obj is LispInstance si && !System.Threading.Monitor.IsEntered(si.Class.DefLock)) { System.Threading.Thread.Yield(); }
+        }
     }
 
     /// <summary>Item3c: the writer twin of <see cref="ReaderIC"/>: the compile-time-inlined
@@ -803,33 +1381,100 @@ public static partial class Runtime
     /// invocation, so semantics are identical to calling the GF.</summary>
     public static LispObject WriterIC(LispObject newval, LispObject obj, WriterCache cell)
     {
+        if (obj is LispInstance hit)
+        {
+            var he = cell.E;
+            if (he != null && he.Epoch == GenericFunction.MethodEpoch
+                && ReferenceEquals(System.Threading.Volatile.Read(ref hit.Layout), he.Layout))
+            {
+                var sv = System.Threading.Volatile.Read(ref hit._slots);
+                // The vector is read after the layout and the layout looked at again after the store: an instance
+                // brought up to date meanwhile took the old vector (the store may be lost, or the index belong to the old
+                // layout), and the store is made again through the slow path.
+                if ((uint)he.Idx < (uint)sv.Length
+                    && ReferenceEquals(System.Threading.Volatile.Read(ref hit.Layout), he.Layout))
+                {
+                    sv[he.Idx] = newval;
+                    if (ReferenceEquals(System.Threading.Volatile.Read(ref hit.Layout), he.Layout)
+                        && ReferenceEquals(System.Threading.Volatile.Read(ref hit._slots), sv)) return newval;
+                }
+            }
+        }
+        return WriterICSlow(newval, obj, cell);
+    }
+
+    private static LispObject WriterICSlow(LispObject newval, LispObject obj, WriterCache cell)
+    {
+        for (int attempt = 0; ; attempt++)
+        {
+        try
+        {
         if (obj is LispInstance inst)
         {
             var e = cell.E;
             if (e != null && e.Epoch == GenericFunction.MethodEpoch
-                && ReferenceEquals(inst.Layout, e.Layout))
+                && ReferenceEquals(System.Threading.Volatile.Read(ref inst.Layout), e.Layout))
             {
-                inst.Slots[e.Idx] = newval;   // instance-allocated by construction of the entry
-                return newval;
+                var sv = System.Threading.Volatile.Read(ref inst._slots);
+                if ((uint)e.Idx < (uint)sv.Length
+                    && ReferenceEquals(System.Threading.Volatile.Read(ref inst.Layout), e.Layout))
+                {
+                    sv[e.Idx] = newval;   // instance-allocated by construction of the entry
+                    if (ReferenceEquals(System.Threading.Volatile.Read(ref inst.Layout), e.Layout)
+                        && ReferenceEquals(System.Threading.Volatile.Read(ref inst._slots), sv)) return newval;
+                }
             }
+            if (cell.FindOlder(System.Threading.Volatile.Read(ref inst.Layout), GenericFunction.MethodEpoch) is { } oe
+                && TryStoreSlot(inst, oe, newval)) return newval;
             if (Emitter.CilAssembler.GetSetfFunctionBySymbol(cell.Sym) is GenericFunction gf
                 && gf.SimpleWriterSlot is { } s && !UsesSlotProtocol(inst.Class)
                 && inst.Class.TryGetSlotIndex(s, out int idx))
             {
                 // Only instance-allocated slots are cacheable as a direct Slots[idx] write;
                 // :class-allocation lives on the owner class, so serve it without caching.
-                inst.EnsureCurrent();
-                if (!inst.Class.EffectiveSlots[idx].IsClassAllocation)
-                    cell.E = inst.Layout.SlotEntry(idx, GenericFunction.MethodEpoch);
-                return SetSlotValueDirect(inst, idx, s.Name, newval);
+                if (MakeSlotEntry(inst, s, GenericFunction.MethodEpoch) is { } ne) cell.Push(ne);
+                return SetSlotValueOfInstance(inst, s, s.Name, newval);
             }
         }
         // INVOKE2 for the same reason as the reader's INVOKE1 above.
         return Emitter.CilAssembler.GetSetfFunctionBySymbol(cell.Sym)
                                    .Invoke2(newval, obj);
+        }
+        catch (IndexOutOfRangeException) when (attempt < 16 && obj is LispInstance wi && !System.Threading.Monitor.IsEntered(wi.Class.DefLock)) { System.Threading.Thread.Yield(); }
+        }
     }
 
-    public static LispObject SlotBoundp(LispObject obj, LispObject slotName)
+    /// <summary>(slot-boundp obj 'name) with the per-call-site cache of <see cref="SlotValueIC"/>: an unbound slot
+    /// reads as null in the slot vector.</summary>
+    public static LispObject SlotBoundpIC(LispObject obj, ReaderCache cell)
+    {
+        if (obj is LispInstance hit)
+        {
+            var he = cell.E;
+            if (he != null && he.Epoch == GenericFunction.MethodEpoch && ReferenceEquals(System.Threading.Volatile.Read(ref hit.Layout), he.Layout)
+                && TryReadSlot(hit, he.Layout, he.Idx, out var hv))
+                return hv != null ? T.Instance : Nil.Instance;
+        }
+        return SlotBoundpICSlow(obj, cell);
+    }
+
+    private static LispObject SlotBoundpICSlow(LispObject obj, ReaderCache cell)
+    {
+        if (obj is LispInstance inst)
+        {
+            int epoch = GenericFunction.MethodEpoch;
+            if (cell.FindOlder(System.Threading.Volatile.Read(ref inst.Layout), epoch) is { } oe)
+            {
+                if (TryReadSlot(inst, oe.Layout, oe.Idx, out var ov)) return ov != null ? T.Instance : Nil.Instance;
+            }
+            else if (!UsesSlotProtocol(inst.Class) && inst.Class.TryGetSlotIndex(cell.Sym, out _)
+                     && MakeSlotEntry(inst, cell.Sym, epoch) is { } ne)
+                cell.Push(ne);
+        }
+        return SlotBoundpCore(obj, cell.Sym);
+    }
+
+    internal static LispObject SlotBoundpCore(LispObject obj, LispObject slotName)
     {
         if (obj is LispInstanceCondition lic) obj = lic.Instance;
         string name = slotName switch { Symbol sym => sym.Name, _ => slotName.ToString() };
@@ -841,12 +1486,14 @@ public static partial class Runtime
                 return st.GetSlot(stIdx) != null ? T.Instance : Nil.Instance;
             return Nil.Instance;
         }
+        if (ViaSlotProtocol(obj, slotName, name, out var pMeta, out var pSlot)
+            && Startup.Sym("SLOT-BOUNDP-USING-CLASS").Function is LispFunction pSbuc)
+            return IsTruthy(CallForPrimary(pSbuc, pMeta, obj, pSlot)) ? T.Instance : Nil.Instance;
         if (obj is SlotDefinition slotd)
             return slotd.ExtraSlots != null && slotd.ExtraSlots.TryGetValue(name, out var bv) && bv != null
                 ? T.Instance : Nil.Instance;
         if (obj is LispClass klass && klass.Metaclass != null)
-            return klass.ExtraSlots != null && klass.ExtraSlots.TryGetValue(name, out var cbv) && cbv != null
-                ? T.Instance : Nil.Instance;
+            return GetMetaSlot(klass, name) != null ? T.Instance : Nil.Instance;
         // A funcallable instance (a generic function under a user-defined
         // funcallable class) keeps its slots in ExtraSlots, as SLOT-VALUE and
         // (SETF SLOT-VALUE) already read and write them.
@@ -887,7 +1534,23 @@ public static partial class Runtime
     // standard instance (a sealed class, one compare) before the other kinds.
     private static LispObject SlotBoundpOfInstance(LispInstance inst, LispObject slotName, string name)
     {
-        if (!inst.Class.TryGetSlotIndex(slotName, name, out int idx))
+        // A class redefined meanwhile (see LispClass.FinalizeSeq) can leave the slot index looked up
+        // below beyond the slot vector it is applied to: look it up again.
+        for (int attempt = 0; ; attempt++)
+        {
+            try { return SlotBoundpOfInstanceCore(inst, slotName, name); }
+            catch (IndexOutOfRangeException) when (attempt < 16 && !System.Threading.Monitor.IsEntered(inst.Class.DefLock))
+            {
+                System.Threading.Thread.Yield();
+            }
+        }
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static LispObject SlotBoundpOfInstanceCore(LispInstance inst, LispObject slotName, string name)
+    {
+        int idx;
+        if (!inst.Class.TryGetSlotIndex(slotName, name, out idx) && !TryGetSlotIndexStable(inst.Class, slotName, name, out idx))
         {
             if (Startup.Sym("SLOT-MISSING").Function is LispFunction slotMissing)
             {
@@ -915,13 +1578,18 @@ public static partial class Runtime
     internal static bool SlotBoundpDirect(LispInstance inst, int idx, string name)
     {
         var cls = inst.Class;
-        if (!ReferenceEquals(inst.Layout, cls.Layout)) UpdateObsoleteInstance(inst);
-        if (cls.EffectiveSlots[idx].IsClassAllocation)
+        for (int spin = 0; ; spin++)
         {
-            var ownerClass = FindClassSlotOwner(cls, name);
-            return ownerClass.ClassSlotValues.TryGetValue(name, out var cv) && cv != null;
+            int kind = StableSlotBegin(inst, ref idx, null, name, spin, out int seq, out var layout, out var slots);
+            if (kind == 0) continue;
+            if (kind == 2)
+            {
+                var ownerClass = FindClassSlotOwner(cls, name);
+                return ownerClass.ClassSlotValues.TryGetValue(name, out var cv) && cv != null;
+            }
+            bool bound = slots[idx] != null;
+            if (StableSlotEnd(inst, seq, layout, slots, spin)) return bound;
         }
-        return inst.Slots[idx] != null;
     }
 
     /// <summary>Raw slot-makunbound against the instance layout / class-allocation store,
@@ -929,11 +1597,19 @@ public static partial class Runtime
     /// SLOT-MAKUNBOUND-USING-CLASS method.</summary>
     internal static void SlotMakunboundDirect(LispInstance inst, int idx, string name)
     {
-        inst.EnsureCurrent();
-        if (inst.Class.EffectiveSlots[idx].IsClassAllocation)
-            FindClassSlotOwnerPublic(inst.Class, name).ClassSlotValues[name] = null;
-        else
-            inst.Slots[idx] = null!;
+        for (int spin = 0; ; spin++)
+        {
+            int kind = StableSlotBegin(inst, ref idx, null, name, spin, out int seq, out var layout, out var slots);
+            if (kind == 0) continue;
+            if (kind == 2)
+            {
+                FindClassSlotOwnerPublic(inst.Class, name).ClassSlotValues[name] = null;
+                return;
+            }
+            if (!StableSlotEnd(inst, seq, layout, slots, spin)) continue;
+            slots[idx] = null!;
+            if (StableSlotEnd(inst, seq, layout, slots, spin, afterStore: true)) return;
+        }
     }
 
     public static LispObject SlotMissingDefault(LispObject[] args)
@@ -979,7 +1655,28 @@ public static partial class Runtime
         return simple;
     }
 
+    /// <summary>(SLOT-EXISTS-P obj name) as the compiler calls it.</summary>
+    public static LispObject SlotExistsForm(LispObject obj, LispObject slotName)
+        => SlotExists(obj is LispInstanceCondition lic ? lic.Instance : obj, slotName);
+
     public static LispObject SlotExists(LispObject obj, LispObject slotName)
+    {
+        if (obj is LispInstance ei && slotName is Symbol es)
+        {
+            var cell = es.SlotCell ??= new ReaderCache(es);
+            var layout = System.Threading.Volatile.Read(ref ei.Layout);
+            int epoch = GenericFunction.MethodEpoch;
+            var e = cell.E;
+            if ((e != null && e.Epoch == epoch && ReferenceEquals(layout, e.Layout)) || cell.FindOlder(layout, epoch) != null)
+                return T.Instance;
+            if (!UsesSlotProtocol(ei.Class) && ei.Class.TryGetSlotIndex(es, out _)
+                && MakeSlotEntry(ei, es, epoch) is { } ne)
+                cell.Push(ne);
+        }
+        return SlotExistsCore(obj, slotName);
+    }
+
+    internal static LispObject SlotExistsCore(LispObject obj, LispObject slotName)
     {
         string name = slotName switch
         {
@@ -1031,5 +1728,58 @@ public static partial class Runtime
                 ? T.Instance : Nil.Instance;
 
         return Nil.Instance;
+    }
+}
+
+public static partial class Runtime
+{
+    /// <summary>An AMOP accessor generic function (SLOT-DEFINITION-NAME, CLASS-SLOTS, ...) that holds only the default
+    /// method it was made with: a call of it from compiled code runs that method's function directly.</summary>
+    internal sealed class ProtocolFastEntry
+    {
+        internal readonly Symbol Sym;
+        internal readonly GenericFunction Gf;
+        internal readonly LispMethod Default;
+        internal readonly Func<LispObject, LispObject> Fn;
+        internal volatile bool Plain;
+        internal volatile int Epoch = -1;
+        internal ProtocolFastEntry(Symbol sym, GenericFunction gf, LispMethod def, Func<LispObject, LispObject> fn)
+        { Sym = sym; Gf = gf; Default = def; Fn = fn; }
+    }
+
+    private static readonly List<ProtocolFastEntry> _protocolFast = new();
+    internal static long ProtocolSlowCount;
+
+    internal static void RegisterProtocolFast(Symbol sym, GenericFunction gf, LispMethod def, Func<LispObject, LispObject> fn)
+    {
+        lock (_protocolFast) _protocolFast.Add(new ProtocolFastEntry(sym, gf, def, fn));
+    }
+
+    /// <summary>The list of (symbol . id) the compiler turns into ProtocolCall1 calls.</summary>
+    internal static LispObject ProtocolFastNames()
+    {
+        var items = new List<LispObject>();
+        lock (_protocolFast)
+            for (int i = 0; i < _protocolFast.Count; i++)
+                items.Add(new Cons(_protocolFast[i].Sym, Fixnum.Make(i)));
+        return List(items.ToArray());
+    }
+
+    public static LispObject ProtocolCall1(LispObject id, LispObject a)
+    {
+        var e = _protocolFast[(int)((Fixnum)id).Value];
+        if (e.Epoch == GenericFunction.MethodEpoch && e.Plain && ReferenceEquals(e.Sym.Function, e.Gf))
+            return e.Fn(a);
+        return ProtocolCall1Slow(e, a);
+    }
+
+    private static LispObject ProtocolCall1Slow(ProtocolFastEntry e, LispObject a)
+    {
+        ProtocolSlowCount++;
+        int epoch = GenericFunction.MethodEpoch;
+        var fn = e.Sym.Function as LispFunction;
+        e.Plain = ReferenceEquals(fn, e.Gf) && e.Gf.Methods.Count == 1 && ReferenceEquals(e.Gf.Methods[0], e.Default);
+        e.Epoch = epoch;
+        return fn!.Invoke1(a);
     }
 }

@@ -125,8 +125,11 @@ public sealed class ByteTrackingReader : TextReader
     private readonly System.IO.Stream _stream;
     private readonly System.Text.Decoder _decoder;
     private readonly bool _utf8;
+    private readonly bool _latin1;            // ISO-8859-1 (code page 28591): every byte is the character of that code
+    private readonly bool _ascii;             // US-ASCII (code page 20127): lines of bytes below 0x80 are taken whole
+    private readonly bool _utf16le;               // UTF-16, little-endian (code page 1200)
     private bool _midSequence;            // the decoder holds the start of a multi-byte sequence
-    private readonly byte[] _bytes = new byte[4096];
+    private readonly byte[] _bytes;
     private int _byteLen;                 // bytes in _bytes
     private int _bytePos;                 // consumed within _bytes
     private readonly char[] _pending = new char[2];
@@ -140,14 +143,20 @@ public sealed class ByteTrackingReader : TextReader
 
     /// <summary>The line end of the external format. Anything but Lf makes the
     /// reader translate it to #\Newline (see NewlineStyle).</summary>
-    public NewlineStyle Newline { get; set; }
+    public NewlineStyle Newline { get => _newline; set { _newline = value; UpdatePlainText(); } }
+    private NewlineStyle _newline;
+    // _utf8 with a plain LF line end and no writer on the stream: the conditions of the ASCII fast paths that
+    // change only here, kept as one flag.
+    private bool _plainText;
+    private void UpdatePlainText() => _plainText = (_utf8 || _latin1) && _newline == NewlineStyle.Lf && !_sharesWithWriter;
     private long _fillEnd;                // where the underlying stream should be
                                           // if only this reader has moved it
 
     /// <summary>True when a writer shares the underlying stream (an :IO file
     /// stream). A write then moves the stream under this reader, and whatever
     /// the reader holds decoded belongs to the old position.</summary>
-    public bool SharesStreamWithWriter { get; set; }
+    public bool SharesStreamWithWriter { get => _sharesWithWriter; set { _sharesWithWriter = value; UpdatePlainText(); } }
+    private bool _sharesWithWriter;
 
     /// <summary>Byte offset of the next character. Bytes whose characters have been
     /// decoded but not yet handed out are not counted: a surrogate pair reports its
@@ -169,9 +178,16 @@ public sealed class ByteTrackingReader : TextReader
                               bool skipPreamble)
     {
         _stream = stream;
+        // A file is read in blocks of 64 KB (a system call per 4 KB made reading it cost mostly system calls);
+        // a pipe or a socket hands over what it has, whatever the size asked.
+        _bytes = new byte[stream.CanSeek ? 65536 : 4096];
         CurrentEncoding = encoding;
         _decoder = encoding.GetDecoder();
         _utf8 = encoding.CodePage == 65001;
+        _latin1 = encoding.CodePage == 28591;
+        _ascii = encoding.CodePage == 20127;
+        UpdatePlainText();
+        _utf16le = encoding.CodePage == 1200 && System.BitConverter.IsLittleEndian;
         // A stream opened for appending starts at its end, not at 0.
         if (_stream.CanSeek) BytePosition = _fillEnd = _stream.Position;
         if (skipPreamble) SkipPreamble();
@@ -283,6 +299,72 @@ public sealed class ByteTrackingReader : TextReader
         return true;
     }
 
+    // Sequences / units taken whole, counted here (a thread-static count per character costs a TLS lookup) and
+    // added to Runtime.Utf8DirectSequences / Utf16DirectUnits when the reader is disposed.
+    private long _u8Seqs, _u16Units;
+
+    private bool TryDecodeUtf16Unit(out int chars, out int unitBytes)
+    {
+        chars = 0; unitBytes = 0;
+        if (_bytePos + 1 >= _byteLen) return false;
+        char u = (char)(_bytes[_bytePos] | (_bytes[_bytePos + 1] << 8));
+        if (u < '\uD800' || u > '\uDFFF')
+        {
+            _pending[0] = u; chars = 1; unitBytes = 2;
+            _u16Units++;
+            return true;
+        }
+        if (u > '\uDBFF' || _bytePos + 3 >= _byteLen) return false;
+        char lo = (char)(_bytes[_bytePos + 2] | (_bytes[_bytePos + 3] << 8));
+        if (lo < '\uDC00' || lo > '\uDFFF') return false;
+        _pending[0] = u; _pending[1] = lo; chars = 2; unitBytes = 4;
+        _u16Units++;
+        return true;
+    }
+
+    /// <summary>The well-formed multi-byte UTF-8 sequence at the front of the buffer, when all of it is buffered:
+    /// its characters go to _pending (two for a sequence of four bytes) and the count of bytes is SEQBYTES.
+    /// False, with nothing changed, for anything else.</summary>
+    private bool TryDecodeUtf8Sequence(out int chars, out int seqBytes)
+    {
+        chars = 0; seqBytes = 0;
+        byte c = _bytes[_bytePos];
+        int need; int cp;
+        byte lo = 0x80, hi = 0xBF;
+        if (c >= 0xC2 && c <= 0xDF) { need = 1; cp = c & 0x1F; }
+        else if (c >= 0xE0 && c <= 0xEF)
+        {
+            need = 2; cp = c & 0x0F;
+            if (c == 0xE0) lo = 0xA0; else if (c == 0xED) hi = 0x9F;
+        }
+        else if (c >= 0xF0 && c <= 0xF4)
+        {
+            need = 3; cp = c & 0x07;
+            if (c == 0xF0) lo = 0x90; else if (c == 0xF4) hi = 0x8F;
+        }
+        else return false;
+        if (_bytePos + need >= _byteLen) return false;
+        byte c1 = _bytes[_bytePos + 1];
+        if (c1 < lo || c1 > hi) return false;
+        cp = (cp << 6) | (c1 & 0x3F);
+        for (int k = 2; k <= need; k++)
+        {
+            byte ck = _bytes[_bytePos + k];
+            if ((ck & 0xC0) != 0x80) return false;
+            cp = (cp << 6) | (ck & 0x3F);
+        }
+        seqBytes = need + 1;
+        if (cp < 0x10000) { _pending[0] = (char)cp; chars = 1; }
+        else
+        {
+            cp -= 0x10000;
+            _pending[0] = (char)(0xD800 + (cp >> 10));
+            _pending[1] = (char)(0xDC00 + (cp & 0x3FF));
+            chars = 2;
+        }
+        return true;
+    }
+
     /// <summary>Decode exactly one more character sequence into _pending.
     /// Returns false at end of input.</summary>
     private bool FillPending()
@@ -309,12 +391,36 @@ public sealed class ByteTrackingReader : TextReader
             // very nearly all such bytes, and taking them without going through the
             // decoder is what keeps this reader close to a StreamReader: the
             // per-byte Convert call cost about 40% on READ-LINE without it.
-            if (_utf8 && !_midSequence && _bytes[_bytePos] < 0x80)
+            if (_latin1 || (_utf8 && !_midSequence && _bytes[_bytePos] < 0x80))
             {
                 _pending[0] = (char)_bytes[_bytePos];
                 _bytePos++;
                 _pendingBytes += 1;
                 _pendingLen = 1;
+                _pendingPos = 0;
+                return true;
+            }
+            // A well-formed multi-byte UTF-8 sequence that lies whole in the buffer is decoded here, in one step
+            // (the decoder call below takes it a byte at a time). Anything else -- a sequence cut by the end of
+            // the buffer, a byte that cannot start or continue one -- goes to the decoder as before, which
+            // alone decides what a bad byte becomes.
+            if (_utf8 && !_midSequence && TryDecodeUtf8Sequence(out int seqChars, out int seqBytes))
+            {
+                _u8Seqs++;
+                _bytePos += seqBytes;
+                _pendingBytes += seqBytes;
+                _pendingLen = seqChars;
+                _pendingPos = 0;
+                return true;
+            }
+            // UTF-16LE: a unit that is not a surrogate, or a well-formed pair, that lies whole in the buffer is taken
+            // as it is; a surrogate left alone, a pair cut by the end of the buffer and an odd last byte go to the
+            // decoder as before (which alone decides what an unpaired surrogate becomes).
+            if (_utf16le && !_midSequence && TryDecodeUtf16Unit(out int u16Chars, out int u16Bytes))
+            {
+                _bytePos += u16Bytes;
+                _pendingBytes += u16Bytes;
+                _pendingLen = u16Chars;
                 _pendingPos = 0;
                 return true;
             }
@@ -333,6 +439,130 @@ public sealed class ByteTrackingReader : TextReader
                 return true;
             }
         }
+    }
+
+    /// <summary>Calls answered by TryReadAscii / TryPeekAscii; read by a test to see that the plain path is taken.</summary>
+    internal long AsciiFastHits;
+
+    /// <summary>READ-LINE calls that took the ASCII-prefix block path; read by a test.</summary>
+    internal long SpanLineHits;
+
+    /// <summary>The next character when the reader is between characters, its line end is LF, nothing is shared with
+    /// a writer and the next buffered byte is ASCII: that byte, taken without the pending-character machinery.
+    /// Anything else returns false with nothing consumed, and Read() takes it.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(
+        System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal bool TryReadAscii(out char c)
+    {
+        if (_plainText && !_midSequence
+            && _pendingPos >= _pendingLen && _carryLen == 0 && _bytePos < _byteLen)
+        {
+            byte b = _bytes[_bytePos];
+            if (b < 0x80)
+            {
+                _bytePos++;
+                BytePosition++;
+                AsciiFastHits++;
+                c = (char)b;
+                return true;
+            }
+        }
+        c = default;
+        return false;
+    }
+
+    /// <summary>Count of characters answered by TryReadMultibyte; read by a test.</summary>
+    internal long MultibyteFastHits;
+
+    /// <summary>The next character when TryReadAscii does not apply: the second half of a surrogate pair already
+    /// decoded, or a well-formed multi-byte UTF-8 sequence / UTF-16LE unit that lies whole in the buffer. The
+    /// bookkeeping (pending characters, byte position, file-position) is what Read() leaves after the same
+    /// character. Anything else returns false with nothing consumed, and Read() takes it.</summary>
+    internal bool TryReadMultibyte(out char c)
+    {
+        c = default;
+        if (!(_utf8 || _utf16le || _latin1) || Newline != NewlineStyle.Lf || SharesStreamWithWriter || _midSequence || _carryLen != 0)
+            return false;
+        if (_pendingPos < _pendingLen)
+        {
+            c = _pending[_pendingPos++];
+            if (_pendingPos >= _pendingLen)
+            {
+                BytePosition += _pendingBytes;
+                _pendingBytes = 0;
+            }
+            MultibyteFastHits++;
+            return true;
+        }
+        if (_bytePos >= _byteLen) return false;
+        if (_latin1)
+        {
+            c = (char)_bytes[_bytePos];
+            _bytePos++; BytePosition++; MultibyteFastHits++;
+            return true;
+        }
+        if (_utf8)
+        {
+            // The two- and three-byte sequences inline (the four-byte ones, and E0 / ED with their narrower
+            // ranges, take TryDecodeUtf8Sequence below).
+            byte b0 = _bytes[_bytePos];
+            if (b0 >= 0xC2 && b0 <= 0xDF)
+            {
+                if (_bytePos + 1 < _byteLen)
+                {
+                    byte b1 = _bytes[_bytePos + 1];
+                    if ((b1 & 0xC0) == 0x80)
+                    {
+                        c = (char)(((b0 & 0x1F) << 6) | (b1 & 0x3F));
+                        _bytePos += 2; BytePosition += 2; _u8Seqs++; MultibyteFastHits++;
+                        return true;
+                    }
+                }
+            }
+            else if (b0 >= 0xE1 && b0 <= 0xEF && b0 != 0xED && _bytePos + 2 < _byteLen)
+            {
+                byte b1 = _bytes[_bytePos + 1], b2 = _bytes[_bytePos + 2];
+                if ((b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80)
+                {
+                    c = (char)(((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F));
+                    _bytePos += 3; BytePosition += 3; _u8Seqs++; MultibyteFastHits++;
+                    return true;
+                }
+            }
+        }
+        int chars, nbytes;
+        if (_utf8)
+        {
+            if (!TryDecodeUtf8Sequence(out chars, out nbytes)) return false;
+            _u8Seqs++;
+        }
+        else if (!TryDecodeUtf16Unit(out chars, out nbytes)) return false;
+        _bytePos += nbytes;
+        c = _pending[0];
+        if (chars == 1) BytePosition += nbytes;
+        else { _pendingLen = 2; _pendingPos = 1; _pendingBytes = nbytes; }
+        MultibyteFastHits++;
+        return true;
+    }
+
+    /// <summary>TryReadAscii without consuming the byte.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(
+        System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal bool TryPeekAscii(out char c)
+    {
+        if (_plainText && !_midSequence
+            && _pendingPos >= _pendingLen && _carryLen == 0 && _bytePos < _byteLen)
+        {
+            byte b = _bytes[_bytePos];
+            if (b < 0x80)
+            {
+                AsciiFastHits++;
+                c = (char)b;
+                return true;
+            }
+        }
+        c = default;
+        return false;
     }
 
     public override int Read()
@@ -367,17 +597,39 @@ public sealed class ByteTrackingReader : TextReader
                 && _pendingPos >= _pendingLen && _carryLen == 0 && _bytePos < _byteLen)
             {
                 int avail = System.Math.Min(count - n, _byteLen - _bytePos);
-                int k = 0;
-                while (k < avail && _bytes[_bytePos + k] < 0x80)
-                {
-                    buffer[index + n + k] = (char)_bytes[_bytePos + k];
-                    k++;
-                }
+                int k = Compat.WidenAscii(_bytes, _bytePos, avail, buffer, index + n);
                 if (k > 0)
                 {
                     _bytePos += k;
                     BytePosition += k;
                     n += k;
+                    continue;
+                }
+                // A multi-byte character next: the whole characters of well-formed UTF-8 in the buffer, in one call.
+                if (!_midSequence)
+                {
+                    int w = Compat.DecodeUtf8Block(_bytes, _bytePos, _byteLen - _bytePos, buffer, index + n, count - n, out int used);
+                    if (w > 0)
+                    {
+                        Runtime.Utf8BlockChars += w;
+                        _bytePos += used;
+                        BytePosition += used;
+                        n += w;
+                        continue;
+                    }
+                }
+            }
+            // UTF-16LE between characters with whole units in the buffer: the units up to the next surrogate, copied.
+            if (_utf16le && Newline == NewlineStyle.Lf && !SharesStreamWithWriter && !_midSequence
+                && _pendingPos >= _pendingLen && _carryLen == 0 && _bytePos + 1 < _byteLen)
+            {
+                int w16 = Compat.CopyUtf16LeUnits(_bytes, _bytePos, _byteLen - _bytePos, buffer, index + n, count - n);
+                if (w16 > 0)
+                {
+                    _bytePos += 2 * w16;
+                    BytePosition += 2 * w16;
+                    n += w16;
+                    Runtime.Utf16BlockChars += w16;
                     continue;
                 }
             }
@@ -388,27 +640,144 @@ public sealed class ByteTrackingReader : TextReader
         return n;
     }
 
-    /// <summary>The rest of the current line, taken straight from the byte buffer, when
-    /// that is plain: the reader is between characters, its line end is LF, nothing is
-    /// shared with a writer, and the line (up to and including its LF) lies in the buffer
-    /// and is all ASCII. Anything else returns false with nothing consumed, and the
-    /// character-at-a-time path reads the line.</summary>
-    public bool TryReadLineAscii(out string line, out bool hadNewline)
+    /// <summary>The rest of the current line, when it lies wholly in the byte buffer.</summary>
+    public bool TryReadLineInBuffer(out string line, out bool hadNewline)
     {
         line = "";
         hadNewline = false;
-        if (Newline != NewlineStyle.Lf || !_utf8 || SharesStreamWithWriter) return false;
+        if (Newline != NewlineStyle.Lf || !(_utf8 || _latin1 || _ascii) || SharesStreamWithWriter) return false;
         if (_pendingPos < _pendingLen || _carryLen > 0 || _bytePos >= _byteLen) return false;
         int nl = System.Array.IndexOf(_bytes, (byte)'\n', _bytePos, _byteLen - _bytePos);
         if (nl < 0) return false;
         int n = nl - _bytePos;
-        for (int k = _bytePos; k < nl; k++)
-            if (_bytes[k] >= 0x80) return false;
-        line = n == 0 ? "" : System.Text.Encoding.ASCII.GetString(_bytes, _bytePos, n);
+        if (_ascii)
+        {
+            // Bytes below 0x80 only; a line with any other byte is the decoder's (it replaces them).
+            if (!Compat.IsAscii(_bytes, _bytePos, n)) return false;
+            line = n == 0 ? "" : System.Text.Encoding.ASCII.GetString(_bytes, _bytePos, n);
+            _bytePos = nl + 1;
+            BytePosition += n + 1;
+            hadNewline = true;
+            return true;
+        }
+        if (_latin1)
+        {
+            // Every byte is the character of that code: no validation, no decoder.
+            line = n == 0 ? "" : CurrentEncoding.GetString(_bytes, _bytePos, n);
+            _bytePos = nl + 1;
+            BytePosition += n + 1;
+            hadNewline = true;
+            return true;
+        }
+        bool ascii = Compat.IsAscii(_bytes, _bytePos, n);
+        if (ascii)
+            line = n == 0 ? "" : System.Text.Encoding.ASCII.GetString(_bytes, _bytePos, n);
+        else
+        {
+            // The same characters the decoder gives, for bytes that are well-formed; for anything
+            // else the decoder path handles the line.
+            if (!Compat.IsWellFormedUtf8(_bytes, _bytePos, nl)) return false;
+            line = System.Text.Encoding.UTF8.GetString(_bytes, _bytePos, n);
+        }
         _bytePos = nl + 1;
         BytePosition += n + 1;
         hadNewline = true;
         return true;
+    }
+
+#if !NETSTANDARD2_0
+    private char[]? _lineScratch;
+#endif
+
+    /// <summary>The rest of the current line as the characters of a new array, when it lies wholly in the byte buffer: the
+    /// same preconditions as <see cref="TryReadLineInBuffer"/>, but the bytes are validated and decoded in one pass
+    /// straight into the characters (no intermediate string, no second copy). False for a line that is not
+    /// well-formed UTF-8, which the decoder path handles.</summary>
+    public bool TryReadLineChars(out char[] chars, out bool hadNewline)
+    {
+        chars = System.Array.Empty<char>();
+        hadNewline = false;
+#if NETSTANDARD2_0
+        return false;
+#else
+        if (Newline != NewlineStyle.Lf || !(_utf8 || _latin1) || SharesStreamWithWriter) return false;
+        if (_pendingPos < _pendingLen || _carryLen > 0 || _bytePos >= _byteLen) return false;
+        int nl = System.Array.IndexOf(_bytes, (byte)'\n', _bytePos, _byteLen - _bytePos);
+        if (nl < 0) return false;
+        int n = nl - _bytePos;
+        if (_latin1)
+        {
+            if (n > 0)
+            {
+                var lbuf = n <= 4096 ? (_lineScratch ??= new char[4096]) : new char[n];
+                int w = CurrentEncoding.GetChars(_bytes, _bytePos, n, lbuf, 0);
+                chars = (ReferenceEquals(lbuf, _lineScratch) || w != lbuf.Length)
+                    ? new System.ReadOnlySpan<char>(lbuf, 0, w).ToArray()
+                    : lbuf;
+            }
+            _bytePos = nl + 1;
+            BytePosition += n + 1;
+            hadNewline = true;
+            return true;
+        }
+        if (n > 0)
+        {
+            var buf = n <= 4096 ? (_lineScratch ??= new char[4096]) : new char[n];
+            var status = System.Text.Unicode.Utf8.ToUtf16(new ReadOnlySpan<byte>(_bytes, _bytePos, n),
+                                                          new System.Span<char>(buf), out _, out int written,
+                                                          replaceInvalidSequences: false);
+            if (status != System.Buffers.OperationStatus.Done) return false;
+            chars = (ReferenceEquals(buf, _lineScratch) || written != buf.Length)
+                ? new System.ReadOnlySpan<char>(buf, 0, written).ToArray()
+                : buf;
+        }
+        _bytePos = nl + 1;
+        BytePosition += n + 1;
+        hadNewline = true;
+        return true;
+#endif
+    }
+
+    public enum SpanStatus { Complete, PrefixOnly, Eof, NotPlain }
+
+    /// <summary>Append the ASCII prefix of one LF-terminated line, through buffer refills.</summary>
+    public SpanStatus ReadAsciiLineInto(System.Text.StringBuilder sb, out bool hadNewline)
+    {
+        hadNewline = false;
+        if (Newline != NewlineStyle.Lf || !(_utf8 || _latin1 || _ascii) || SharesStreamWithWriter
+            || _pendingPos < _pendingLen || _carryLen > 0 || _midSequence)
+            return SpanStatus.NotPlain;
+        SpanLineHits++;
+        while (true)
+        {
+            if (_bytePos >= _byteLen)
+            {
+                int got = _stream.Read(_bytes, 0, _bytes.Length);
+                _bytePos = 0;
+                _byteLen = got;
+                if (got <= 0) return SpanStatus.Eof;
+                _fillEnd += got;
+            }
+            int avail = _byteLen - _bytePos;
+            int nl = System.Array.IndexOf(_bytes, (byte)'\n', _bytePos, avail);
+            int end = nl >= 0 ? nl : _byteLen;
+            int asciiEnd = _bytePos;
+            while (asciiEnd < end && _bytes[asciiEnd] < 0x80) asciiEnd++;
+            if (asciiEnd > _bytePos)
+            {
+                sb.Append(System.Text.Encoding.ASCII.GetString(_bytes, _bytePos, asciiEnd - _bytePos));
+                BytePosition += asciiEnd - _bytePos;
+                _bytePos = asciiEnd;
+            }
+            if (_bytePos < end) return SpanStatus.PrefixOnly;
+            if (nl >= 0)
+            {
+                _bytePos = nl + 1;
+                BytePosition += 1;
+                hadNewline = true;
+                return SpanStatus.Complete;
+            }
+        }
     }
 
     public override string? ReadLine()
@@ -440,6 +809,8 @@ public sealed class ByteTrackingReader : TextReader
 
     protected override void Dispose(bool disposing)
     {
+        Runtime.Utf8DirectSequences += _u8Seqs; Runtime.Utf16DirectUnits += _u16Units;
+        _u8Seqs = 0; _u16Units = 0;
         if (disposing) _stream.Dispose();
         base.Dispose(disposing);
     }
@@ -518,14 +889,14 @@ public sealed class ColumnStreamWriter : StreamWriter, IColumnWriter, IBlankTrim
     private string Translate(string text) =>
         text.IndexOf('\n') < 0 ? text : text.Replace("\n", _eol!);
 
-    private void Emit(ReadOnlySpan<char> text)
+    private void Emit(ReadOnlySpan<char> text, string? whole = null)
     {
         if (text.Length == 0) return;
         SharedReader?.PrepareForWrite();
         if (!Runtime.PprintHoldsBlanks)
         {
             Release();
-            base.Write(_eol != null ? Translate(text.ToString()) : text.ToString());
+            WriteText(text, whole);
             _col = ColumnCount.After(_col, text);
             return;
         }
@@ -549,6 +920,18 @@ public sealed class ColumnStreamWriter : StreamWriter, IColumnWriter, IBlankTrim
         if (_held != null) { base.Write(_held); _held = null; }
     }
 
+    private readonly char[] _one = new char[1];
+
+    // The text goes to the base writer as it is: WHOLE when the caller has it as a string, one character
+    // through a buffer that stays; before, every write made a string of its span (24 bytes for one char).
+    private void WriteText(ReadOnlySpan<char> text, string? whole)
+    {
+        if (_eol != null) { base.Write(Translate(whole ?? text.ToString())); return; }
+        if (whole != null) { base.Write(whole); return; }
+        if (text.Length == 1) { _one[0] = text[0]; base.Write(_one, 0, 1); return; }
+        base.Write(text.ToString());
+    }
+
     public int TrimTrailingBlanks()
     {
         int n = _held?.Length ?? 0;
@@ -557,8 +940,24 @@ public sealed class ColumnStreamWriter : StreamWriter, IColumnWriter, IBlankTrim
         return n;
     }
 
+    /// <summary>Calls answered by TryWriteCharPlain; read by a test to see that the plain path is taken.</summary>
+    internal long PlainHits;
+
+    /// <summary>One character, written as it is, when nothing special is in play: the line end is LF, no reader shares
+    /// the stream and no blanks are held back. The caller has checked that no pretty-printer block is open.
+    /// Otherwise false with nothing written, and Write(char) takes it.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal bool TryWriteCharPlain(char c)
+    {
+        if (_eol != null || SharedReader != null || _held != null) return false;
+        base.Write(c);
+        _col = c == '\n' ? 0 : _col + 1;
+        PlainHits++;
+        return true;
+    }
+
     public override void Write(char value) => Emit(stackalloc char[] { value });
-    public override void Write(string? value) { if (value != null) Emit(value.AsSpan()); }
+    public override void Write(string? value) { if (value != null) Emit(value.AsSpan(), value); }
     public override void Write(char[] buffer, int index, int count) => Emit(new ReadOnlySpan<char>(buffer, index, count));
     public override void Write(char[]? buffer)
     {
@@ -592,7 +991,9 @@ public sealed class ColumnStreamWriter : StreamWriter, IColumnWriter, IBlankTrim
         if (_eol != null) base.Write(_eol); else base.WriteLine();
         _col = 0;
     }
-    public override void Flush() { Release(); base.Flush(); }
+    /// <summary>Flush calls so far, read by a test to see that printing does not flush after every object.</summary>
+    internal long FlushCount;
+    public override void Flush() { FlushCount++; Release(); base.Flush(); }
     protected override void Dispose(bool disposing)
     {
         if (disposing) Release();
@@ -619,13 +1020,16 @@ public sealed class ColumnTrackingWriter : TextWriter, IColumnWriter, IBlankTrim
 
     public override System.Text.Encoding Encoding => _inner.Encoding;
 
-    private void Emit(ReadOnlySpan<char> text)
+    private void Emit(ReadOnlySpan<char> text, string? whole = null)
     {
         if (text.Length == 0) return;
         if (!Runtime.PprintHoldsBlanks)
         {
             Release();
-            _inner.Write(text.ToString());
+            // As the string it was, or as the one character, not a copy of the span (24 bytes a write).
+            if (whole != null) _inner.Write(whole);
+            else if (text.Length == 1) _inner.Write(text[0]);
+            else _inner.Write(text.ToString());
             _col = ColumnCount.After(_col, text);
             return;
         }
@@ -661,7 +1065,7 @@ public sealed class ColumnTrackingWriter : TextWriter, IColumnWriter, IBlankTrim
     }
 
     public override void Write(char value) => Emit(stackalloc char[] { value });
-    public override void Write(string? value) { if (value != null) Emit(value.AsSpan()); }
+    public override void Write(string? value) { if (value != null) Emit(value.AsSpan(), value); }
     public override void Write(char[] buffer, int index, int count) => Emit(new ReadOnlySpan<char>(buffer, index, count));
     public override void Write(char[]? buffer) { if (buffer != null) Emit(buffer.AsSpan()); }
 #if !NETSTANDARD2_0
@@ -689,7 +1093,27 @@ public abstract class LispStream : LispObject
     /// <summary>Pushback buffer for UNREAD-CHAR. -1 means empty.</summary>
     public int UnreadCharValue { get; set; } = -1;
     /// <summary>Element type of the stream. Default is CHARACTER (null means CHARACTER).</summary>
-    public LispObject? ElementType { get; set; }
+    public LispObject? ElementType { get => _elementType; set { _elementType = value; _charElementState = 0; } }
+    private LispObject? _elementType;
+    private byte _charElementState;      // 0 not worked out, 1 character, 2 anything else
+    /// <summary>True when the element type is a character type (null counts as CHARACTER). The answer is
+    /// kept until ElementType is set again, so the per-character READ-CHAR path does not compare names.</summary>
+    /// <summary>True when IsCharacterElement has already been worked out and is true: no call, for the per-character path.</summary>
+    internal bool IsCharacterElementKnown => _charElementState == 1;
+
+    internal bool IsCharacterElement
+    {
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        get => _charElementState == 1 || (_charElementState == 0 && WorkOutCharacterElement());
+    }
+
+    private bool WorkOutCharacterElement()
+    {
+        var et = _elementType;
+        bool character = et == null || (et is Symbol sym && sym.Name is "CHARACTER" or "BASE-CHAR" or "STANDARD-CHAR");
+        _charElementState = (byte)(character ? 1 : 2);
+        return character;
+    }
     /// <summary>External format the stream was opened with, as the designator the
     /// caller supplied; null means the implementation default (UTF-8). Reported by
     /// STREAM-EXTERNAL-FORMAT.</summary>
@@ -773,6 +1197,24 @@ public class LispFileStream : LispStream
     /// <summary>Keep BackupPath on normal close (:if-exists :rename).</summary>
     internal bool KeepBackup { get; set; }
 
+    private LispObject? _u8Verified;
+
+    /// <summary>True when the element type is exactly (UNSIGNED-BYTE 8): READ-BYTE then moves one byte of the
+    /// underlying stream per call. The type object last found to be so is kept, so asking is a comparison.</summary>
+    internal bool IsPlainU8()
+    {
+        var et = ElementType;
+        if (et == null) return false;
+        if (ReferenceEquals(et, _u8Verified)) return true;
+        if (et is Cons c && c.Car is Symbol s && s.Name == "UNSIGNED-BYTE"
+            && c.Cdr is Cons c2 && c2.Car is Fixnum f && f.Value == 8 && c2.Cdr is Nil)
+        {
+            _u8Verified = et;
+            return true;
+        }
+        return false;
+    }
+
     // Input file stream
     public LispFileStream(ByteTrackingReader reader, string path)
     {
@@ -803,10 +1245,16 @@ public class LispFileStream : LispStream
         FilePath = path;
     }
 
+    /// <summary>WRITE-BYTE calls this stream took the plain path; added to Runtime.WriteByteFastHits when the stream
+    /// closes (a thread-static count on every byte costs a TLS write).</summary>
+    internal long WriteByteHits;
+
     public void Close()
     {
         if (IsClosed) return;
         IsClosed = true;
+        Runtime.WriteByteFastHits += WriteByteHits;
+        WriteByteHits = 0;
         try { InputReader?.Close(); } catch (ObjectDisposedException) { }
         try { OutputWriter?.Close(); } catch (ObjectDisposedException) { }
     }
@@ -843,15 +1291,23 @@ internal sealed class BaseCharCheckingStringWriter : StringWriter
 #endif
 }
 
-public class LispStringOutputStream : LispOutputStream
+public sealed class LispStringOutputStream : LispOutputStream
 {
     // The writer is the base class's Writer; it is always a StringWriter.
     private StringWriter _sw => (StringWriter)Writer;
     public string? ElementTypeName { get; set; }
 
+    /// <summary>The StringBuilder behind the writer when the writer is exactly a StringWriter (the plain case), else
+    /// null: WRITE-CHAR appends to it directly. GET-OUTPUT-STREAM-STRING clears the same builder.</summary>
+    internal readonly System.Text.StringBuilder? PlainBuilder;
+
+    /// <summary>WRITE-CHAR calls that took the direct path (read by a test).</summary>
+    internal long DirectCharWrites;
+
     public LispStringOutputStream(StringWriter sw, string? elementTypeName = null) : base(sw)
     {
         ElementTypeName = elementTypeName;
+        if (sw.GetType() == typeof(StringWriter)) PlainBuilder = sw.GetStringBuilder();
     }
 
     public string GetString() => _sw.ToString();
@@ -1038,9 +1494,11 @@ public class LispStringInputStream : LispInputStream
         TrackingReader = newReader;
         StartOffset = absolutePosition;
         // A Lisp reader cached by an earlier READ wraps the old TextReader, which
-        // is now detached from the stream (and may sit at end of input). Drop it
-        // so the next READ builds one over the new position.
-        CachedReader = null;
+        // is now detached from the stream (and may sit at end of input). Point it at
+        // the new one: a READ that is still running (a reader macro that repositions
+        // the stream, as scribble's column tracking does) would otherwise carry on
+        // from the old position and read characters twice.
+        CachedReader?.Retarget(newReader);
         return true;
     }
 
@@ -1516,6 +1974,9 @@ public sealed class WriteBufferedStream : System.IO.Stream
 
     public WriteBufferedStream(System.IO.Stream s) => _s = s;
 
+    /// <summary>The stream this one buffers writes for.</summary>
+    internal System.IO.Stream Inner => _s;
+
     public override bool CanRead => _s.CanRead;
     public override bool CanWrite => _s.CanWrite;
     public override bool CanSeek => false;
@@ -1605,7 +2066,7 @@ public sealed class WriteBufferedStream : System.IO.Stream
 /// functions in between: a blocking Socket.Receive never sees Thread.Interrupt.</summary>
 public sealed class InterruptibleSocketStream : System.IO.Stream
 {
-    private const int SliceMicroseconds = 100_000;
+    private const int SliceMicroseconds = 10_000;
     private readonly System.Net.Sockets.NetworkStream _s;
 
     // Bytes received but not yet read. A byte-at-a-time reader (a request line or header read
@@ -1638,10 +2099,14 @@ public sealed class InterruptibleSocketStream : System.IO.Stream
     public override long Seek(long offset, System.IO.SeekOrigin origin) => throw new System.NotSupportedException();
     public override void SetLength(long value) => throw new System.NotSupportedException();
 
-    private void WaitReadable()
+    private void WaitReadable() => WaitReadable(_s.Socket);
+
+    /// <summary>Wait until SOCK can be read (data, a pending connection on a listening socket, or the
+    /// other end closing), in Poll slices that run the functions INTERRUPT-THREAD queued, so DESTROY-THREAD
+    /// and INTERRUPT-THREAD reach a thread waiting here. Honours the socket's ReceiveTimeout.</summary>
+    public static void WaitReadable(System.Net.Sockets.Socket sock)
     {
-        var sock = _s.Socket;
-        if (sock.Available > 0) return;
+        try { if (sock.Available > 0) return; } catch (System.Net.Sockets.SocketException) { }   // a listening socket has no byte count
         int timeoutMs = sock.ReceiveTimeout;
         long deadline = timeoutMs > 0 ? System.Environment.TickCount64 + timeoutMs : long.MaxValue;
         while (true)
@@ -1658,6 +2123,40 @@ public sealed class InterruptibleSocketStream : System.IO.Stream
                     new System.Net.Sockets.SocketException((int)System.Net.Sockets.SocketError.TimedOut));
             int slice = left >= SliceMicroseconds / 1000 ? SliceMicroseconds : (int)left * 1000;
             if (sock.Poll(slice, System.Net.Sockets.SelectMode.SelectRead)) return;
+        }
+    }
+
+    /// <summary>Socket.Select on READ for TIMEOUTMICROSECONDS (negative: no limit), in the same slices as WaitReadable,
+    /// running the functions INTERRUPT-THREAD queued between them. Leaves only the readable sockets in READ, as
+    /// Socket.Select does.</summary>
+    public static void SelectReadable(System.Collections.Generic.List<System.Net.Sockets.Socket> read, long timeoutMicroseconds)
+    {
+        var all = new System.Collections.Generic.List<System.Net.Sockets.Socket>(read);
+        long start = System.Diagnostics.Stopwatch.GetTimestamp();
+        while (true)
+        {
+            if (System.Threading.Volatile.Read(ref Runtime.SafepointInterruptsPending) != 0)
+            {
+                int mvCount = CallTls.MvCount;
+                Runtime.RunPendingInterruptsAtSafepoint();
+                CallTls.MvCount = mvCount;
+            }
+            long left = long.MaxValue;
+            if (timeoutMicroseconds >= 0)
+            {
+                long elapsed = (System.Diagnostics.Stopwatch.GetTimestamp() - start) * 1000000L
+                               / System.Diagnostics.Stopwatch.Frequency;
+                left = System.Math.Max(0L, timeoutMicroseconds - elapsed);
+            }
+            int slice = (int)System.Math.Min(left, (long)SliceMicroseconds);
+            var probe = new System.Collections.Generic.List<System.Net.Sockets.Socket>(all);
+            System.Net.Sockets.Socket.Select(probe, null, null, slice);
+            if (probe.Count > 0 || left <= slice)
+            {
+                read.Clear();
+                read.AddRange(probe);
+                return;
+            }
         }
     }
 
@@ -1699,4 +2198,127 @@ public sealed class InterruptibleSocketStream : System.IO.Stream
         base.Dispose(disposing);
     }
 }
+#endif
+
+#if !NETSTANDARD2_0
+/// <summary>Standard output when it is a file or a pipe: line buffered, as SBCL's is. A line goes out in one
+/// write when its newline is written; a partial line waits for FINISH-OUTPUT / FORCE-OUTPUT, for the process to
+/// wait on standard input, to start a child or to write to standard error (FlushPending), and for exit.
+/// This was a StreamWriter with AutoFlush, one system call per Write call, and WRITE-LINE is two.</summary>
+public sealed class StdoutLineWriter : TextWriter
+{
+    private static StdoutLineWriter? s_current;
+    private readonly StreamWriter _w;
+    private readonly object _lock = new();
+    // Something was written since the last flush.
+    private volatile bool _dirty;
+
+    public StdoutLineWriter(StreamWriter w) { _w = w; s_current = this; }
+
+    public override System.Text.Encoding Encoding => _w.Encoding;
+    [System.Diagnostics.CodeAnalysis.AllowNull]
+    public override string NewLine { get => _w.NewLine; set => _w.NewLine = value ?? "\n"; }
+
+    /// <summary>Send what is waiting, if anything. Cheap when nothing is.</summary>
+    public static void FlushPending()
+    {
+        var c = s_current;
+        if (c == null || !c._dirty) return;
+        try { lock (c._lock) c.FlushLocked(); } catch (Exception) { }
+    }
+
+    private void FlushLocked() { _w.Flush(); _dirty = false; }
+
+    public override void Write(char value)
+    {
+        lock (_lock)
+        {
+            _w.Write(value);
+            if (value == '\n') FlushLocked(); else _dirty = true;
+        }
+    }
+
+    public override void Write(string? value)
+    {
+        if (value == null) return;
+        lock (_lock)
+        {
+            _w.Write(value);
+            if (value.Contains('\n')) FlushLocked(); else _dirty = true;
+        }
+    }
+
+    public override void Write(char[] buffer, int index, int count)
+    {
+        lock (_lock)
+        {
+            _w.Write(buffer, index, count);
+            if (Array.IndexOf(buffer, '\n', index, count) >= 0) FlushLocked(); else _dirty = true;
+        }
+    }
+
+    public override void Write(char[]? buffer)
+    {
+        if (buffer != null) Write(buffer, 0, buffer.Length);
+    }
+
+    public override void Write(ReadOnlySpan<char> buffer)
+    {
+        lock (_lock)
+        {
+            _w.Write(buffer);
+            if (buffer.IndexOf('\n') >= 0) FlushLocked(); else _dirty = true;
+        }
+    }
+
+    public override void WriteLine(string? value)
+    {
+        lock (_lock)
+        {
+            _w.WriteLine(value);
+            FlushLocked();
+        }
+    }
+
+    public override void WriteLine()
+    {
+        lock (_lock)
+        {
+            _w.WriteLine();
+            FlushLocked();
+        }
+    }
+
+    public override void Flush()
+    {
+        lock (_lock) FlushLocked();
+    }
+
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing) { try { Flush(); } catch (Exception) { } }
+        base.Dispose(disposing);
+    }
+}
+
+/// <summary>Standard error when standard output is a StdoutLineWriter: what is waiting on standard output goes
+/// first, so the two reach a shared file or pipe in the order they were written.</summary>
+public sealed class FlushStdoutFirstWriter : TextWriter
+{
+    private readonly TextWriter _inner;
+    public FlushStdoutFirstWriter(TextWriter inner) { _inner = inner; }
+
+    public override System.Text.Encoding Encoding => _inner.Encoding;
+    [System.Diagnostics.CodeAnalysis.AllowNull]
+    public override string NewLine { get => _inner.NewLine; set => _inner.NewLine = value ?? "\n"; }
+
+    public override void Write(char value) { StdoutLineWriter.FlushPending(); _inner.Write(value); }
+    public override void Write(string? value) { StdoutLineWriter.FlushPending(); _inner.Write(value); }
+    public override void Write(char[] buffer, int index, int count) { StdoutLineWriter.FlushPending(); _inner.Write(buffer, index, count); }
+    public override void Write(ReadOnlySpan<char> buffer) { StdoutLineWriter.FlushPending(); _inner.Write(buffer); }
+    public override void WriteLine(string? value) { StdoutLineWriter.FlushPending(); _inner.WriteLine(value); }
+    public override void WriteLine() { StdoutLineWriter.FlushPending(); _inner.WriteLine(); }
+    public override void Flush() { StdoutLineWriter.FlushPending(); _inner.Flush(); }
+}
+
 #endif

@@ -527,7 +527,7 @@ public static partial class Runtime
 
     /// <summary>Signal a PACKAGE-ERROR with a CONTINUE restart. Returns true when
     /// CONTINUE was taken; any other way out unwinds past the caller.</summary>
-    private static bool PackageCerror(Package pkg, string restartDescription,
+    internal static bool PackageCerror(Package pkg, string restartDescription,
                                       string control, params LispObject[] formatArgs)
     {
         var restart = new LispRestart("CONTINUE", _ => Nil.Instance,
@@ -673,6 +673,11 @@ public static partial class Runtime
     public static LispObject Intern2(LispObject name, LispObject pkg) => MultipleValues.Boxed(InternDirect(name, pkg));
     public static LispObject Intern1Primary(LispObject name) => MultipleValues.PrimaryAlone(InternDirect(name, null));
     public static LispObject Intern2Primary(LispObject name, LispObject pkg) => MultipleValues.PrimaryAlone(InternDirect(name, pkg));
+    /// <summary>INTERN at the tail of a body whose caller passed a value mode: the symbol alone for PRIMARY, both values published for a capture.</summary>
+    public static LispObject Intern1Mode(LispObject name, int mode) =>
+        MultipleValues.PairMode(InternDirect(name, null), mode);
+    public static LispObject Intern2Mode(LispObject name, LispObject pkg, int mode) =>
+        MultipleValues.PairMode(InternDirect(name, pkg), mode);
     public static LispObject Intern1Pair(LispObject name) => InternDirect(name, null);
     public static LispObject Intern2Pair(LispObject name, LispObject pkg) => InternDirect(name, pkg);
 
@@ -784,6 +789,23 @@ public static partial class Runtime
             string kName = kSym.Name;
             if (!allowOtherKeys && kName != "NICKNAMES" && kName != "USE" && kName != "ALLOW-OTHER-KEYS")
                 throw new LispErrorException(new LispProgramError($"MAKE-PACKAGE: unrecognized keyword argument: :{kName}"));
+        }
+
+        // :NICKNAMES and :USE are lists (the first occurrence of each counts).
+        bool listNick = false, listUse = false;
+        for (int i = kwStart; i < args.Length; i += 2)
+        {
+            var kw = ((Symbol)args[i]).Name;
+            if ((kw == "NICKNAMES" && !listNick) || (kw == "USE" && !listUse))
+            {
+                if (kw == "NICKNAMES") listNick = true; else listUse = true;
+                var v = args[i + 1];
+                var tail = v;
+                while (tail is Cons tc) tail = tc.Cdr;
+                if (tail is not Nil)
+                    throw new LispErrorException(new LispTypeError(
+                        $"MAKE-PACKAGE: :{kw} is not a list: {v}", v, Startup.Sym("LIST")));
+            }
         }
 
         // Check if package already exists - signal continuable package-error with CONTINUE restart
@@ -1048,6 +1070,12 @@ public static partial class Runtime
     public static LispObject FindSymbol2Primary(LispObject name, LispObject pkg) => MultipleValues.PrimaryAlone(FindSymbolIn(name, pkg));
     public static LispObject FindSymbol1Pair(LispObject name) => FindSymbolIn(name, null);
     public static LispObject FindSymbol2Pair(LispObject name, LispObject pkg) => FindSymbolIn(name, pkg);
+    /// <summary>FIND-SYMBOL at the tail of a body whose caller passed a value mode: the symbol alone for PRIMARY,
+    /// both values published for a capture.</summary>
+    public static LispObject FindSymbol1Mode(LispObject name, int mode) =>
+        mode == MultipleValues.ModePrimary ? FindSymbol1Primary(name) : MultipleValues.PairMode(FindSymbolIn(name, null), mode);
+    public static LispObject FindSymbol2Mode(LispObject name, LispObject pkg, int mode) =>
+        mode == MultipleValues.ModePrimary ? FindSymbol2Primary(name, pkg) : MultipleValues.PairMode(FindSymbolIn(name, pkg), mode);
 
     /// <summary>FIND-SYMBOL proper. PKG null means *PACKAGE*.</summary>
     private static LispObject FindSymbolIn(LispObject nameArg, LispObject? pkgArg)

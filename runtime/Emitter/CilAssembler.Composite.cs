@@ -1222,63 +1222,25 @@ public partial class CilAssembler
         innerAsm._il = nativeDm.GetILGenerator().ForLibrary();
         innerAsm.Assemble(bodyInstrs);
 
-        // Create LispFunction with wrapper lambdas (unbox args; native returns LispObject
-        // directly). Wrappers pass `fn` as the leading self argument. fnRef is assigned
-        // after construction so the array-arg lambda can capture it before any call runs.
-        LispFunction fn;
-        LispFunction fnRef = null!;
+        // The boxed entry is a shell method of its own (checks and unboxes the arguments, links a frame of its own as a
+        // typed shell does, calls the native body), bound to the function as the other direct entries are, so InvokeN reaches
+        // it by its entry pointer. The native delegate stays for the self-calls of the body (InvokeNativeN).
+        bool selfFramed = CanSelfFrame(name, paramCount, noFrame);
+        var shellTypes = new Type[paramCount + 1];
+        shellTypes[0] = typeof(LispFunction);
+        for (int i = 0; i < paramCount; i++) shellTypes[i + 1] = typeof(LispObject);
+        var shellDm = NewDm(name + "_nshell", typeof(LispObject), shellTypes);
+        EmitNativeShell(shellDm.GetILGenerator().ForLibrary(), name, paramCount, nativeDm, selfFramed, unit: true);
+        var fn = BuildSelfDirectFunction(shellDm, name, paramCount);
         switch (paramCount)
         {
-            case 1:
-            {
-                var d = (Func<LispFunction, long, LispObject>)nativeDm.CreateDelegate(typeof(Func<LispFunction, long, LispObject>));
-                var n = name;
-                fn = new LispFunction(
-                    args => { Runtime.CheckArityExact(n, args, 1); return d(fnRef, Runtime.TypedArgL(args[0])); },
-                    name, 1);
-                fnRef = fn;
-                fn._func1 = a => d(fn, Runtime.TypedArgL(a));
-                fn.SetNativeDelegate(d);
-                break;
-            }
-            case 2:
-            {
-                var d = (Func<LispFunction, long, long, LispObject>)nativeDm.CreateDelegate(typeof(Func<LispFunction, long, long, LispObject>));
-                var n = name;
-                fn = new LispFunction(
-                    args => { Runtime.CheckArityExact(n, args, 2); return d(fnRef, Runtime.TypedArgL(args[0]), Runtime.TypedArgL(args[1])); },
-                    name, 2);
-                fnRef = fn;
-                fn._func2 = (a, b) => d(fn, Runtime.TypedArgL(a), Runtime.TypedArgL(b));
-                fn.SetNativeDelegate(d);
-                break;
-            }
-            case 3:
-            {
-                var d = (Func<LispFunction, long, long, long, LispObject>)nativeDm.CreateDelegate(typeof(Func<LispFunction, long, long, long, LispObject>));
-                var n = name;
-                fn = new LispFunction(
-                    args => { Runtime.CheckArityExact(n, args, 3); return d(fnRef, Runtime.TypedArgL(args[0]), Runtime.TypedArgL(args[1]), Runtime.TypedArgL(args[2])); },
-                    name, 3);
-                fnRef = fn;
-                fn._func3 = (a, b, c) => d(fn, Runtime.TypedArgL(a), Runtime.TypedArgL(b), Runtime.TypedArgL(c));
-                fn.SetNativeDelegate(d);
-                break;
-            }
-            case 4:
-            {
-                var d = (Func<LispFunction, long, long, long, long, LispObject>)nativeDm.CreateDelegate(typeof(Func<LispFunction, long, long, long, long, LispObject>));
-                var n = name;
-                fn = new LispFunction(
-                    args => { Runtime.CheckArityExact(n, args, 4); return d(fnRef, Runtime.TypedArgL(args[0]), Runtime.TypedArgL(args[1]), Runtime.TypedArgL(args[2]), Runtime.TypedArgL(args[3])); },
-                    name, 4);
-                fnRef = fn;
-                fn._func4 = (a, b, c, dd) => d(fn, Runtime.TypedArgL(a), Runtime.TypedArgL(b), Runtime.TypedArgL(c), Runtime.TypedArgL(dd));
-                fn.SetNativeDelegate(d);
-                break;
-            }
+            case 1: fn.SetNativeDelegate(nativeDm.CreateDelegate(typeof(Func<LispFunction, long, LispObject>))); break;
+            case 2: fn.SetNativeDelegate(nativeDm.CreateDelegate(typeof(Func<LispFunction, long, long, LispObject>))); break;
+            case 3: fn.SetNativeDelegate(nativeDm.CreateDelegate(typeof(Func<LispFunction, long, long, long, LispObject>))); break;
+            case 4: fn.SetNativeDelegate(nativeDm.CreateDelegate(typeof(Func<LispFunction, long, long, long, long, LispObject>))); break;
             default: throw new Exception("unreachable");
         }
+        if (selfFramed) fn.SetSelfFramedEntry(DynamicMethodEntry(shellDm), paramCount);
 
         FinishInMemoryDefmethod(fn, name, defPkg, lambdaList, noFrame, bodyInstrs);
     }

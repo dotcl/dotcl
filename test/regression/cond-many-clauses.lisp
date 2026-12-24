@@ -33,16 +33,17 @@
         (let ((dt (- (get-internal-real-time) t0)))
           (when (or (null best) (< dt best)) (setf best dt)))))))
 
-;;; Twice the clauses should take about twice as long (a quadratic walk makes it four times).
+;;; Four times the clauses should take about four times as long (a quadratic walk makes it sixteen, so the
+;;; threshold 9 is far from both).
 ;;; Wall time is noisy when other processes share the machine, so a run is judged by up to
 ;;; three attempts: a quadratic walk gives a ratio near 4 on every attempt, while a stall in one
 ;;; measurement only spoils that attempt.
 (defun %cmc-growth-ok-p ()
   (%cmc-compile-time 500)               ; the first compile pays for loading the compiler paths
   (dotimes (attempt 3 nil)
-    (let* ((small (max 1 (%cmc-compile-time 5000)))
-           (large (%cmc-compile-time 10000)))
-      (when (< (/ large small) 3.2) (return t)))))
+    (let* ((small (max 1 (%cmc-compile-time 3000)))
+           (large (%cmc-compile-time 12000)))
+      (when (< (/ large small) 9) (return t)))))
 
 (deftest-emitting-only cond-many-clauses.growth
   (%cmc-growth-ok-p)

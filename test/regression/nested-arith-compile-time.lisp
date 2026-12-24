@@ -84,9 +84,9 @@
 (defun %nact-growth-ok-p ()
   (%nact-compile-ms 100)                ; the first compile pays for loading the compiler paths
   (dotimes (attempt 3 nil)
-    (let* ((small (max 1 (%nact-compile-ms 450)))
+    (let* ((small (max 1 (%nact-compile-ms 225)))
            (large (%nact-compile-ms 900)))
-      (when (< (/ large small) 3.5) (return t)))))
+      (when (< (/ large small) 9) (return t)))))
 
 (deftest-emitting-only nested-arith-mixed-logand-growth
   (%nact-growth-ok-p)

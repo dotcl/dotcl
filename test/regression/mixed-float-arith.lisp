@@ -41,8 +41,10 @@
         (%mfa-sil-count #'%mfa-d-nest "Runtime.Add")
         (%mfa-sil-count #'%mfa-d-nest "Runtime.Multiply")
         (%mfa-sil-count #'%mfa-d-let "Runtime.Multiply"))
-  ;; Runtime.CheckArg* for the two arguments only.
-  ((2 2 2 2 2 2 2 2 2) 0 0 0))
+  ;; Runtime.CheckArg* for the two arguments only. The single-float functions have no typed entry
+  ;; and check them in the body. A double function has one (its shell checks): none in the body
+  ;; but the fixnum argument of the quotient, which is read generically (an object slot).
+  ((2 2 2 2 2 0 0 0 1) 0 0 0))
 
 (deftest mixed-float-arith.same-as-generic
   (let ((ints (list 0 1 -1 3 7 (expt 2 24) (1+ (expt 2 24)) (- (1+ (expt 2 24)))

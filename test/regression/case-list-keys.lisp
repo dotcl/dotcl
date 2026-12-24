@@ -27,8 +27,9 @@
   (labels ((has-member (f) (cond ((eq f 'member) t)
                                  ((consp f) (or (has-member (car f)) (has-member (cdr f)))))))
     (list (has-member (macroexpand-1 '(case x ((0) a) ((1 2) b))))
+          (has-member (macroexpand-1 '(case x ((1.5d0 2.5d0 3.5d0 4.5d0 5.5d0 6.5d0 7.5d0) a))))
           (has-member (macroexpand-1 '(case x ((1 2 3 4 5 6 7) a))))))
-  (nil t))
+  (nil t nil))
 
 (deftest case-list-keys.ecase
   (list (ecase 2 ((1 2) :ok)) (handler-case (ecase 9 ((1 2) :ok)) (type-error () :type-error)))

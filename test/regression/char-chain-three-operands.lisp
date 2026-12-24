@@ -1,0 +1,35 @@
+;;; CHAR=, CHAR<, CHAR>, CHAR<= and CHAR>= of three operands that are not literals (the range test (char<= from c to) of a
+;;; character class): the answers on a grid of characters across the one-byte, two-byte and top of the BMP, the same in a test
+;;; position, and a type-error for a non-character in any of the three places; values objects count by their first value. The
+;;; answers are those of SBCL.
+
+(declaim (notinline %c3-eq %c3-lt %c3-gt %c3-le %c3-ge %c3-mv))
+(defun %c3-eq (a b c) (char= a b c))
+(defun %c3-lt (a b c) (char< a b c))
+(defun %c3-gt (a b c) (char> a b c))
+(defun %c3-le (a b c) (char<= a b c))
+(defun %c3-ge (a b c) (char>= a b c))
+(defun %c3-test (f a b c) (if (funcall f a b c) t nil))
+(defun %c3-branch (a b c) (if (char<= a b c) :in :out))
+(defun %c3-mv (a b c) (char<= (values a 1) (values b 2) (values c 3)))
+(defun %c3-grid ()
+  (let ((cs (list #\a #\b #\c #\A #\z #\0 #\9 (code-char 0) (code-char 255) (code-char 256) (code-char 65535))) (out nil))
+    (dolist (f (list #'%c3-eq #'%c3-lt #'%c3-gt #'%c3-le #'%c3-ge))
+      (let ((h 0))
+        (dolist (a cs) (dolist (b cs) (dolist (c cs)
+          (setq h (mod (+ (* h 31) (if (funcall f a b c) 1 0)) 1000003)))))
+        (push h out)))
+    (let ((h 0)) (dolist (a cs) (dolist (b cs) (dolist (c cs) (setq h (mod (+ (* h 7) (if (eq (%c3-branch a b c) :in) 1 0)) 1000003))))) (push h out))
+    (nreverse out)))
+(defun %c3-errors ()
+  (flet ((try (f &rest args) (handler-case (apply f args) (type-error () :type-error))))
+    (list (try #'%c3-le #\a 1 #\c) (try #'%c3-le 1 #\b #\c) (try #'%c3-le #\a #\b "c")
+          (try #'%c3-eq #\a #\a nil) (try #'%c3-lt 'a #\b #\c) (try #'%c3-ge #\c #\b 2.0)
+          (%c3-mv #\a #\b #\c) (%c3-mv #\c #\b #\a))))
+
+(deftest char-chain-three-operands.grid (%c3-grid)
+  (763416 922015 76614 722074 62936 567340)
+)
+(deftest char-chain-three-operands.errors (%c3-errors)
+  (:TYPE-ERROR :TYPE-ERROR :TYPE-ERROR :TYPE-ERROR :TYPE-ERROR :TYPE-ERROR T NIL)
+)

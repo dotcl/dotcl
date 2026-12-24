@@ -2,10 +2,9 @@
 ;;; (LENGTH X) carries its range into EXPR-INT-RANGE, not only into
 ;;; FIXNUM-TYPED-P.
 ;;;
-;;; The sibling of the structure-slot gap, and the cleaner test of what a leaf
-;;; range actually buys: COMPILE-AS-LONG has no LENGTH clause at all, so the
-;;; generic Runtime.Length call stays exactly where it was and every effect
-;;; here is downstream of the range -- 1+ and 1- going native, and the
+;;; The sibling of the structure-slot gap. COMPILE-AS-LONG reads a LENGTH as a raw
+;;; count (Runtime.LengthL), so no Fixnum is built and unboxed again; what these
+;;; tests still pin is downstream of the range -- 1+ and 1- going native, and the
 ;;; arithmetic operators reaching their fixnum entries instead of the generic
 ;;; ones.
 ;;;
@@ -97,14 +96,16 @@
   (let ((s (%flrl-sil #'%flrl-dec)))
     (list (%flrl-count "Runtime.Decrement)" s)
           (%flrl-count "UNBOX-FIXNUM" s)
-          (%flrl-count "Runtime.Length)" s)))
-  (0 1 1))
+          (%flrl-count "Runtime.Length)" s)
+          (%flrl-count "Runtime.LengthL)" s)))
+  (0 0 0 1))
 
 (deftest-emitting-only fixnum-leaf-range-length.increment-is-native
   (let ((s (%flrl-sil #'%flrl-inc)))
     (list (%flrl-count "Runtime.Increment)" s)
-          (%flrl-count "UNBOX-FIXNUM" s)))
-  (0 1))
+          (%flrl-count "UNBOX-FIXNUM" s)
+          (%flrl-count "Runtime.LengthL)" s)))
+  (0 0 1))
 
 (deftest-emitting-only fixnum-leaf-range-length.multiply-is-fixnum-typed
   (let ((s (%flrl-sil #'%flrl-mul)))
@@ -116,8 +117,9 @@
   (let ((s (%flrl-sil #'%flrl-add)))
     (list (%flrl-count "Runtime.AddFixnum)" s)
           (%flrl-count "Runtime.Add)" s)
-          (%flrl-count "UNBOX-FIXNUM" s)))
-  (1 0 2))
+          (%flrl-count "UNBOX-FIXNUM" s)
+          (%flrl-count "Runtime.LengthL)" s)))
+  (1 0 0 2))
 
 ;; The declared form is the control, and it goes the OTHER way: (THE FIXNUM
 ;; ...) gives the full int64 range, 1- widens it out of int64, and the proof

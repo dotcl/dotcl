@@ -90,7 +90,7 @@ The children are started with `:lisp` followed by the script to load. Their
 dependencies must be installed. In the `:plan` and `:reverse` orders each
 compile starts with `*gensym-counter*` at 0 (against `:parallel`, dotcl's
 comparison ignores the digits in gensym names instead). On SBCL the fasls are compared byte for byte. dotcl's fasls differ in
-every build, so they are compared with `bench/parallel-compile/fasl-digest.cs`
+every build, so they are compared with `fasl-digest.cs` (next to this file)
 (`asdf-extra-deps-audit:*fasl-digest*`, needs the .NET SDK); `:compare nil`
 skips the comparison.
 

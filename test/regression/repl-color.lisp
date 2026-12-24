@@ -196,8 +196,8 @@ the suite was started from."
   t)
 
 (deftest rcl-always-printed-output-plain
-  (and (search "<ESC>[0m plain<ESC>[36m\"plain\"<ESC>[0m"
-               (rcl-show *rcl-always-out*))
+  (and (search (format nil "<ESC>[0m plain~%<ESC>[36m\"plain\"<ESC>[0m")
+               (remove #\Return (rcl-show *rcl-always-out*)))
        t)
   t)
 

@@ -17,7 +17,7 @@
         (%fpac-type-error-p (make-pathname :device #\a))
         (%fpac-type-error-p (make-pathname :directory 5))
         (%fpac-type-error-p (make-pathname :version "x")))
-  (t t t t t nil))
+  (t t t t t t))
 
 (deftest float-pathname-argument-checks.make-pathname-valid
   (list (namestring (make-pathname :name "a" :type "b"))

@@ -37,6 +37,31 @@
 (defun %set-mini-memo (key value)
   (setf (gethash key *mini-memo*) value))
 
+;; A snapshot of a form's elements, to tell later that the form was changed in place: the runtime
+;; makes a fingerprint (MiniFingerprint in Runtime.Eval.cs, no second copy of every memoized list),
+;; the host keeps a copy.
+(defun %mini-fingerprint (list) (copy-list list))
+(defun %mini-fingerprint-p (snapshot list)
+  (do ((s snapshot (cdr s)) (l list (cdr l))) (nil)
+    (cond ((atom s) (return (eq s l)))
+          ((atom l) (return nil))
+          ((not (eq (car s) (car l))) (return nil)))))
+
+;; Forms whose shape the evaluator has checked and found sound (the runtime keeps a weak table).
+(defvar *mini-load-time-values* (make-hash-table :test 'eq))
+(defun %mini-load-time-value (form) (values (gethash form *mini-load-time-values*)))
+(defun %set-mini-load-time-value (form kept)
+  (setf (gethash form *mini-load-time-values*) kept))
+
+(defvar *mini-form-ok* (make-hash-table :test 'eq))
+(defun %mini-form-ok-p (form) (values (gethash form *mini-form-ok*)))
+(defun %set-mini-form-ok (form snapshot) (setf (gethash form *mini-form-ok*) snapshot))
+;; The host keeps every form's memory (it does not evaluate one form twice cheaply or not).
+(defun %mini-form-seen-p (form) (declare (ignore form)) t)
+;; The host evaluates few forms: no plain-operator memory.
+(defun %mini-plain-op-p (op) (declare (ignore op)) nil)
+(defun %set-mini-plain-op (op) op)
+
 ;; The tree-walk evaluator's expansion cache (see %MINI-MACROEXPAND-1-CACHED in
 ;; the runtime). The host keeps nothing: it expands every time, here, or, with
 ;; a global symbol macro defined, in the caller's environment.

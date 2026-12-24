@@ -69,14 +69,15 @@ $TOOL "$OUT/core.dll" limits || rc=1
 
 ASDF_FASL="$ROOT/contrib/asdf/asdf.fasl"
 if [ ! -f "$ASDF_FASL" ]; then
-  echo "note: contrib/asdf/asdf.fasl absent; skipping the real-library check"
-  echo "      (make setup-asdf && make compile-asdf-fasl)"
+  echo "SKIPPED: contrib/asdf/asdf.fasl absent; the real-library check did not run"
+  echo "         (make setup-asdf && make compile-asdf-fasl)"
+  echo "::warning title=fasl shape: real-library check skipped::contrib/asdf/asdf.fasl is absent"
 elif [ "$ASDF_FASL" -ot "$ROOT/compiler/cil-out.sil" ]; then
   # A fasl carries the code generation of the compiler that built it, so an old
   # one reports on old codegen. Skip rather than judge. (CI builds it fresh.)
-  echo "note: contrib/asdf/asdf.fasl is older than compiler/cil-out.sil; "
-  echo "      skipping the real-library check (it would measure stale codegen)."
-  echo "      Refresh it with: rm contrib/asdf/asdf.fasl && make compile-asdf-fasl"
+  echo "SKIPPED: contrib/asdf/asdf.fasl is older than compiler/cil-out.sil; the real-library check did not run"
+  echo "         (it would measure stale codegen). Refresh it with: rm contrib/asdf/asdf.fasl && make compile-asdf-fasl"
+  echo "::warning title=fasl shape: real-library check skipped::contrib/asdf/asdf.fasl is older than compiler/cil-out.sil"
 else
   cp "$ASDF_FASL" "$OUT/asdf.dll"
   $TOOL "$OUT/asdf.dll" limits || rc=1

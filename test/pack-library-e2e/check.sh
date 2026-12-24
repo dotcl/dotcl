@@ -61,15 +61,14 @@ export XDG_CONFIG_HOME="$WORK/xdg/config" XDG_CONFIG_DIRS="$WORK/xdg/config-dirs
 export XDG_DATA_HOME="$WORK/xdg/data" XDG_DATA_DIRS="$WORK/xdg/data-dirs"
 
 # --- which dotcl -------------------------------------------------------------
+. "$(dirname "$0")/tool-package.sh"
 ver=""
-for p in "$FROM"/dotcl.*.nupkg; do
-  [ -e "$p" ] || continue
-  # dotcl.<version>.nupkg is the pointer; dotcl.<rid>.<version>.nupkg starts the
-  # middle segment with the rid (the same rule PackRestamp.InferDotclVersion uses).
-  b="${p##*/}"; b="${b#dotcl.}"; b="${b%.nupkg}"
-  case "$b" in [0-9]*) ;; *) continue ;; esac
-  ver="$b"
-done
+if ver=$(tool_pick_version "$FROM" "$ROOT"); then :; else
+  rc=$?
+  # 2: no tool package at all (the build tree is used below); 1: stale ones only
+  [ "$rc" = 1 ] && exit 1
+  ver=""
+fi
 
 if [ -n "$ver" ]; then
   echo "=== dotcl: installing the tool $ver from $FROM ==="
@@ -88,6 +87,18 @@ EOF
   exe="$WORK/tool/dotcl"
   [ -f "$exe" ] || exe="$WORK/tool/dotcl.cmd"
   dotcl() { "$exe" "$@"; }
+  # The installed tool has to be this tree's: packages left from another commit
+  # carry an old runtime and fail further down for reasons that are not the
+  # library package's. DOTCL_PACK_ALLOW_STALE_TOOL=1 skips the comparison.
+  tool_line=$("$exe" --version 2>/dev/null | head -1) || tool_line=""
+  tool_string=${tool_line#dotcl }
+  if [ -z "$tool_string" ]; then
+    echo "FAIL: the installed tool did not print a version (dotcl --version)"; exit 1
+  fi
+  echo "=== dotcl: installed tool is $tool_string ==="
+  if [ "${DOTCL_PACK_ALLOW_STALE_TOOL:-}" != 1 ]; then
+    tool_identity "$tool_string" "$ROOT" || exit 1
+  fi
 else
   if [ "${DOTCL_CI:-}" = "1" ]; then
     echo "FAIL: no dotcl.<version>.nupkg in $FROM (run 'make pack' first)"

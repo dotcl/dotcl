@@ -48,6 +48,11 @@ public class LispReadtable : LispObject
     // Used by GET-DISPATCH-MACRO-CHARACTER to return the function the user passed to SET-DISPATCH-MACRO-CHARACTER
     private readonly CharMap<CharMap<LispObject>> _lispDispatchFunctions = new();
 
+    // The inner tables of _dispatchTables / _lispDispatchFunctions are objects shared with the readtable
+    // this one was cloned from (or that was cloned from this one): a write to one of them first replaces
+    // them all with copies of this readtable's own (OwnInnerTables).
+    private bool _innerShared;
+
     // The reader macro function of every dispatching macro character, in every
     // readtable. One object rather than one per readtable: the dispatcher is the
     // same in all of them and resolves the dispatch table from the readtable in
@@ -151,6 +156,7 @@ public class LispReadtable : LispObject
     /// <summary>Set a dispatch sub-character function.</summary>
     public void SetDispatchMacroCharacter(char dispChar, char subChar, Func<Reader, char, int, LispObject?> fn, LispObject? lispFn = null)
     {
+        OwnInnerTables();
         if (!_dispatchTables.TryGetValue(dispChar, out var table))
             // PROGRAM-ERROR is the right class here (calling this on a character
             // that was never made dispatching is a program bug), but a raw
@@ -173,6 +179,19 @@ public class LispReadtable : LispObject
         {
             lispTable2.Remove(upper);
         }
+    }
+
+    /// <summary>Remove the function of a dispatch sub-character.</summary>
+    public void ClearDispatchMacroCharacter(char dispChar, char subChar)
+    {
+        OwnInnerTables();
+        if (!_dispatchTables.TryGetValue(dispChar, out var table))
+            throw new LispErrorException(new LispProgramError(
+                $"SET-DISPATCH-MACRO-CHARACTER: {dispChar} is not a dispatching macro character"));
+        var upper = CharCase.SimpleUpper(subChar);
+        table.Remove(upper);
+        if (_lispDispatchFunctions.TryGetValue(dispChar, out var lispTable))
+            lispTable.Remove(upper);
     }
 
     /// <summary>Get a dispatch sub-character C# function, or null.</summary>
@@ -262,6 +281,35 @@ public class LispReadtable : LispObject
         // dispatch tables above are what had to be copied.
     }
 
+    /// <summary>Gives this readtable inner dispatch tables of its own when it shares them (see _innerShared).</summary>
+    private void OwnInnerTables()
+    {
+        if (!_innerShared) return;
+        _innerShared = false;
+        // Parallel lists, not a list of (char, table) tuples: a value-type tuple over a
+        // reference type is generic code the runtime has to compile at every start-up.
+        var ownKeys = new List<char>();
+        var own = new List<CharMap<Func<Reader, char, int, LispObject?>>>();
+        _dispatchTables.ForEach((k, v) =>
+        {
+            var t = new CharMap<Func<Reader, char, int, LispObject?>>();
+            t.CopyFrom(v);
+            ownKeys.Add(k);
+            own.Add(t);
+        });
+        for (int i = 0; i < own.Count; i++) _dispatchTables[ownKeys[i]] = own[i];
+        var ownLispKeys = new List<char>();
+        var ownLisp = new List<CharMap<LispObject>>();
+        _lispDispatchFunctions.ForEach((k, v) =>
+        {
+            var t = new CharMap<LispObject>();
+            t.CopyFrom(v);
+            ownLispKeys.Add(k);
+            ownLisp.Add(t);
+        });
+        for (int i = 0; i < ownLisp.Count; i++) _lispDispatchFunctions[ownLispKeys[i]] = ownLisp[i];
+    }
+
     /// <summary>Create a deep copy of this readtable.</summary>
     public LispReadtable Clone()
     {
@@ -271,20 +319,12 @@ public class LispReadtable : LispObject
         copy._macroFunctions.CopyFrom(_macroFunctions);
         copy._lispMacroFunctions.CopyFrom(_lispMacroFunctions);
         copy._nonTerminating.CopyFrom(_nonTerminating);
-        _dispatchTables.ForEach((k, v) =>
-        {
-            var t = new CharMap<Func<Reader, char, int, LispObject?>>();
-            t.CopyFrom(v);
-            copy._dispatchTables[k] = t;
-        });
-        _lispDispatchFunctions.ForEach((k, v) =>
-        {
-            var t = new CharMap<LispObject>();
-            t.CopyFrom(v);
-            copy._lispDispatchFunctions[k] = t;
-        });
-        // The dispatcher is shared, so the copied entries already point at it;
-        // the dispatch tables above are what had to be copied.
+        // The tables of the dispatching characters are shared until either readtable writes to one.
+        copy._dispatchTables.CopyFrom(_dispatchTables);
+        copy._lispDispatchFunctions.CopyFrom(_lispDispatchFunctions);
+        if (copy._dispatchTables.HasEntries || copy._lispDispatchFunctions.HasEntries)
+            copy._innerShared = _innerShared = true;
+        // The dispatcher is shared, so the copied entries already point at it.
         return copy;
     }
 

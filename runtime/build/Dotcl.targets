@@ -190,7 +190,7 @@
           DependsOnTargets="DotclLoadItems"
           BeforeTargets="GetCopyToOutputDirectoryItems;_CollectAssetPackFiles;_GenerateAndroidAssetsDir;_CollectMauiAssetsTargetFramework;BeforeBuild"
           Condition="'$(DotclProjectAsd)' != ''"
-          Inputs="@(_DotclRootSource);@(_DotclDepFasl);$(DotclProjectAsd);@(DotclBuildInit);$(MSBuildProjectFullPath)"
+          Inputs="@(_DotclRootSource);@(_DotclDepFasl);$(DotclProjectAsd);@(DotclBuildInit);$(MSBuildProjectFullPath);$(DotclBundleDir)dotcl-root-state.txt"
           Outputs="$(DotclRootFasl);$(DotclTrimDescriptor)">
 
     <Message Importance="high" Text="DotclCompileRoot: Inputs=@(_DotclRootSource);$(DotclProjectAsd) Outputs=$(DotclRootFasl)" />

@@ -104,6 +104,9 @@ public class LispStruct : LispObject
     /// only carries the count.</summary>
     internal const int MaxInlineSlots = 4;
 
+    /// <summary>The empty slot array every structure of no slots shares.</summary>
+    internal static LispObject[] NoSlots => s_inlineCounts[0];
+
     private static readonly LispObject[][] s_inlineCounts =
         { new LispObject[0], new LispObject[1], new LispObject[2], new LispObject[3], new LispObject[4] };
 
@@ -121,7 +124,16 @@ public class LispStruct : LispObject
 
     /// <summary>Whether this is a LispStructRB (raw slots and boxed slots in fields).</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private bool IsRB() => GetType() == typeof(LispStructRB);
+    // `this is LispStructRB`, not `GetType() == typeof(LispStructRB)`: with the GetType() form the JIT
+    // answered true for a plain LispStructR in struct accessors inlined into compiled code (ironclad
+    // MD5 after SHA1: RBGet(4) on a 5-slot structure, IndexOutOfRangeException).
+    // THIS FORM IS A MITIGATION THAT DEPENDS ON THE SHAPE OF THE NEIGHBOURING TESTS (IsInline above,
+    // IsRawInline, TryAs, IsKnown): changing any of them, or this one, can bring the failure back
+    // (a `this is not LispStructRB` in IsInline did). Their GetType() chains are also what the JIT folds
+    // into one method-table load, so replacing them by a method-table read or a kind field costs 40-70%
+    // on struct slot reads or 8 bytes per structure (measured). After any change here run
+    // test/regression/struct-slot-jit-second-digest.lisp (needs ironclad) and struct-slot-kinds.lisp.
+    private bool IsRB() => this is LispStructRB;
 
     private LispObject RBGet(int index) => index switch
     {
@@ -205,6 +217,24 @@ public class LispStruct : LispObject
     }
 
     private const int SlotPosMaskIndex = 0xFFFF;
+
+    /// <summary>The value, boxed, of a raw fixnum or double slot of OBJ when MASK says it keeps its raw slots in fields and PACKED's
+    /// version matches the layout (one look at the layout entry, for either kind); null for anything else (a boxed slot, a single or
+    /// u64 slot, another version, another representation).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static LispObject? TryReadRawInlineBoxed(LispObject? obj, int mask, int packed)
+    {
+        if (!IsRawInline(obj, mask)) return null;
+        var layout = Unsafe.As<LispStruct>(obj)!._layout!;
+        int idx = packed & SlotPosMaskIndex;
+        if ((uint)idx >= (uint)layout.Length) return null;
+        int e = layout[idx];
+        if (((e ^ packed) & 0x7FFF0000) != 0) return null;
+        int pos = e & SlotPosMask;
+        if ((uint)pos >= (uint)MaxInlineRawSlots || (e & SlotKindU64) == SlotKindU64 || e < 0) return null;
+        long bits = RawInlineCell(obj!, pos);
+        return (e & SlotKindDouble) != 0 ? new DoubleFloat(BitConverter.Int64BitsToDouble(bits)) : Fixnum.Make(bits);
+    }
 
     /// <summary>The storage of raw slot POS, wherever this instance keeps it.</summary>
     private ref long RawCell(int pos)
@@ -487,6 +517,16 @@ public class LispStruct : LispObject
             return new LispStructR(source.TypeName, boxed, map)
                 { _r0 = r._r0, _r1 = r._r1, _r2 = r._r2, _r3 = r._r3 };
         }
+        // A structure whose raw slots live in a long[]: copy the boxed slots and the raw words as
+        // they are. Going through SlotsSnapshot would box every raw slot and split them again.
+        if (source._longs is { } rawWords && source._layout is { } rawMap)
+        {
+            var boxedCopy = new LispObject[source._slots.Length];
+            Array.Copy(source._slots, boxedCopy, boxedCopy.Length);
+            var wordsCopy = new long[rawWords.Length];
+            Array.Copy(rawWords, wordsCopy, wordsCopy.Length);
+            return new LispStruct(source.TypeName, boxedCopy, rawMap, wordsCopy);
+        }
         // Array.Clone goes through MemberwiseClone, a runtime call that reads the
         // array's type at run time; allocating and copying is the same work.
         var src = source.SlotsSnapshot();
@@ -507,6 +547,99 @@ public class LispStruct : LispObject
     /// (no layout entry), for the compiled constructors.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static bool BuildsInline(Symbol typeName) => typeName.StructLayout == null;
+
+    // ---- lock-free compare-and-swap and atomic add of one slot, for DOTCL:COMPARE-AND-SWAP / ATOMIC-INCF on an accessor ----
+
+    private static LispObject BoxRawSlot(int entry, long bits)
+        => (entry & SlotKindU64) == SlotKindU64 ? Runtime.BoxU64(bits)
+            : (entry & SlotKindDouble) != 0 ? new DoubleFloat(BitConverter.Int64BitsToDouble(bits))
+            : entry < 0 ? new SingleFloat(Compat.Int32BitsToSingle((int)bits))
+            : Fixnum.Make(bits);
+
+    /// <summary>The field or array element that holds boxed slot INDEX.</summary>
+    private ref LispObject BoxedSlotRef(int index)
+    {
+        var slots = _slots;
+        if ((uint)index >= (uint)slots.Length) throw new IndexOutOfRangeException();
+        if (IsInline())
+        {
+            if (index == 0) return ref Unsafe.As<LispStruct1>(this)._s0;
+            if (index == 1) return ref Unsafe.As<LispStruct2>(this)._s1;
+            if (index == 2) return ref Unsafe.As<LispStruct3>(this)._s2;
+            return ref Unsafe.As<LispStruct4>(this)._s3;
+        }
+        if (IsRB())
+        {
+            var rb = Unsafe.As<LispStructRB>(this);
+            if (index == 0) return ref rb._b0!;
+            if (index == 1) return ref rb._b1!;
+            if (index == 2) return ref rb._b2!;
+            return ref rb._b3!;
+        }
+        return ref slots[index];
+    }
+
+    private static LispErrorException RawSlotTypeError(LispObject value)
+        => new LispErrorException(new LispTypeError("COMPARE-AND-SWAP: the value does not fit the raw slot", value, Startup.Sym("FIXNUM")));
+
+    /// <summary>COMPARE-AND-SWAP of slot INDEX: the prior value. The comparison is EQL, and the swap is made against the very
+    /// object read, so a boxed number that is EQL to OLD but not EQ to it still swaps.</summary>
+    internal LispObject CasSlot(int index, LispObject old, LispObject @new)
+    {
+        if (_layout != null)
+        {
+            int entry = _layout[index];
+            int pos = entry & SlotPosMask;
+            if (pos != SlotBoxed)
+            {
+                ref long cell = ref RawCell(pos);
+                while (true)
+                {
+                    long curBits = System.Threading.Volatile.Read(ref cell);
+                    var cur = BoxRawSlot(entry, curBits);
+                    if (!Runtime.IsTrueEql(cur, old)) return cur;
+                    if (!RawFits(entry, @new)) throw RawSlotTypeError(@new);
+                    if (System.Threading.Interlocked.CompareExchange(ref cell, RawBitsOf(entry, @new), curBits) == curBits) return cur;
+                }
+            }
+        }
+        ref LispObject slot = ref BoxedSlotRef(index);
+        while (true)
+        {
+            var cur = System.Threading.Volatile.Read(ref slot);
+            if (!Runtime.IsTrueEql(cur, old)) return cur;
+            if (ReferenceEquals(System.Threading.Interlocked.CompareExchange(ref slot, @new, cur), cur)) return cur;
+        }
+    }
+
+    /// <summary>ATOMIC-INCF / ATOMIC-DECF of slot INDEX: the new value.</summary>
+    internal LispObject AtomicDeltaSlot(int index, LispObject delta, bool subtract)
+    {
+        if (_layout != null)
+        {
+            int entry = _layout[index];
+            int pos = entry & SlotPosMask;
+            if (pos != SlotBoxed)
+            {
+                ref long cell = ref RawCell(pos);
+                while (true)
+                {
+                    long curBits = System.Threading.Volatile.Read(ref cell);
+                    var cur = BoxRawSlot(entry, curBits);
+                    var r = subtract ? Runtime.Subtract(cur, delta) : Runtime.Add(cur, delta);
+                    if (!RawFits(entry, r)) throw RawSlotTypeError(r);
+                    if (System.Threading.Interlocked.CompareExchange(ref cell, RawBitsOf(entry, r), curBits) == curBits) return r;
+                }
+            }
+        }
+        ref LispObject slot = ref BoxedSlotRef(index);
+        while (true)
+        {
+            var cur = System.Threading.Volatile.Read(ref slot);
+            var r = subtract ? Runtime.Subtract(cur, delta) : Runtime.Add(cur, delta);
+            if (ReferenceEquals(System.Threading.Interlocked.CompareExchange(ref slot, r, cur), cur)) return r;
+        }
+    }
 
     public LispObject GetSlot(int index)
     {
@@ -586,7 +719,7 @@ public class LispStruct : LispObject
         if (!IsInline())
         {
             if (IsRB()) { if ((uint)index >= (uint)slots.Length) throw new IndexOutOfRangeException(); RBSet(index, value); }
-            else slots[index] = value;
+            else LispVector.StoreElement(slots, index, value);
         }
         else if ((uint)index >= (uint)slots.Length) throw new IndexOutOfRangeException();
         else InlineSet(index, value);
@@ -623,6 +756,63 @@ public class LispStruct : LispObject
         if ((uint)idx >= (uint)slots.Length) return null;
         return IsRB() ? RBGet(idx) : slots[idx];
     }
+
+    // The slot readers and writers for a structure found by a mask that names ONE of the array-backed
+    // representations (LispStructR, or LispStructRB): the representation is known from the mask, which is a
+    // constant at the inlined call, so no GetType() test of the instance is made again. (Asking IsRB() of an
+    // instance the caller has just found to be exactly a LispStructR let the JIT answer "yes" in a method
+    // compiled after the code had been warmed up: RBGet(4) on a 5-slot structure.)
+
+    /// <summary>BoxedSlotOrNull for an instance known to be a LispStructR (RB false) or a LispStructRB (RB true).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private LispObject? BoxedSlotOrNullOfKnown(int packed, bool rb)
+    {
+        int idx = packed & 0xFFFF;
+        var layout = _layout;
+        if (layout != null)
+        {
+            if ((uint)idx >= (uint)layout.Length) return null;
+            int entry = layout[idx];
+            if (((entry ^ packed) & 0x7FFF0000) != 0 || (entry & SlotPosMask) != SlotBoxed) return null;
+        }
+        else if ((packed & 0x7FFF0000) != 0) return null;
+        var slots = _slots;
+        if ((uint)idx >= (uint)slots.Length) return null;
+        return rb ? RBGet(idx) : slots[idx];
+    }
+
+    /// <summary>BoxedSlotOrNull for an instance found by MASK: the representation the mask names, when it names one.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal LispObject? BoxedSlotOrNullMasked(int packed, int mask)
+        => mask == RawInlineMask ? BoxedSlotOrNullOfKnown(packed, false)
+         : mask == RawBoxedInlineMask ? BoxedSlotOrNullOfKnown(packed, true)
+         : BoxedSlotOrNull(packed);
+
+    /// <summary>TrySetBoxedSlot for an instance known to be a LispStructR (RB false) or a LispStructRB (RB true).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool TrySetBoxedSlotOfKnown(int packed, LispObject value, bool rb)
+    {
+        int idx = packed & 0xFFFF;
+        var layout = _layout;
+        if (layout != null)
+        {
+            if ((uint)idx >= (uint)layout.Length) return false;
+            int entry = layout[idx];
+            if (((entry ^ packed) & 0x7FFF0000) != 0 || (entry & SlotPosMask) != SlotBoxed) return false;
+        }
+        else if ((packed & 0x7FFF0000) != 0) return false;
+        var slots = _slots;
+        if ((uint)idx >= (uint)slots.Length) return false;
+        if (rb) RBSet(idx, value); else LispVector.StoreElement(slots, idx, value);
+        return true;
+    }
+
+    /// <summary>TrySetBoxedSlot for an instance found by MASK.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal bool TrySetBoxedSlotMasked(int packed, LispObject value, int mask)
+        => mask == RawInlineMask ? TrySetBoxedSlotOfKnown(packed, value, false)
+         : mask == RawBoxedInlineMask ? TrySetBoxedSlotOfKnown(packed, value, true)
+         : TrySetBoxedSlot(packed, value);
 
     /// <summary>The value of a raw slot (a fixnum, double, single or u64 slot kept unboxed),
     /// boxed, when PACKED's version matches this instance's layout; else null. The raw
@@ -711,7 +901,7 @@ public class LispStruct : LispObject
         else if ((packed & 0x7FFF0000) != 0) return false;
         var slots = _slots;
         if ((uint)idx >= (uint)slots.Length) return false;
-        if (IsRB()) RBSet(idx, value); else slots[idx] = value;
+        if (IsRB()) RBSet(idx, value); else LispVector.StoreElement(slots, idx, value);
         return true;
     }
 
@@ -939,7 +1129,8 @@ public class LispStruct : LispObject
     private LispStruct(Symbol typeName, LispObject[] slots, int[]? map)
     {
         TypeName = typeName;
-        _slots = slots;
+        // A structure of no slots shares one empty array: it has nothing to hold.
+        _slots = slots.Length == 0 ? s_inlineCounts[0] : slots;
         if (map != null)
         {
             _layout = map;
@@ -1145,6 +1336,7 @@ public sealed class LispVector : LispObject
 #if !NETSTANDARD2_0
         if (items.GetType() == typeof(LispObject[]))
         {
+            if ((uint)index >= (uint)items.Length) throw new IndexOutOfRangeException();
             System.Runtime.CompilerServices.Unsafe.Add(
                 ref System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(items), (nint)index) = value;
             return;
@@ -1155,6 +1347,9 @@ public sealed class LispVector : LispObject
 
     /// <summary>True when the elements are the LispObject[] itself: not displaced, and not kept in a bit
     /// or numeric backing. A piece of such a vector can be copied as a block.</summary>
+    /// <summary>The elements array when this is a plain object vector (see IsPlainObjectVector), else null.</summary>
+    internal LispObject[]? PlainElements => IsPlainObjectVector ? _elements : null;
+
     internal bool IsPlainObjectVector => _displacedTo == null && _bitData == null && _numData == null && _elements != null;
 
     internal LispObject[] _elements;
@@ -1479,7 +1674,8 @@ public sealed class LispVector : LispObject
     {
         if (_numKind == 7)
         {
-            if (val is LispChar lc) { CharSet(i, lc.Value); return true; }
+            // A base string holds only base characters (CLHS 15.1.2.2: the store of any other is an error).
+            if (val is LispChar lc && (lc.Value < Runtime.BaseCharCodeLimit || !IsBaseCharVector)) { CharSet(i, lc.Value); return true; }
             return false;
         }
         if (IsFloatNumKind)
@@ -1606,9 +1802,8 @@ public sealed class LispVector : LispObject
                     if (!TryNumStore(0, initialElement))
                         throw new LispErrorException(new LispTypeError(
                             $"array of element-type {elementType}: cannot store", initialElement, Runtime.ElementTypeNameToType(elementType)));
-                    double d = NumGetF(0);
-                    if (d != 0.0)
-                        for (int i = 1; i < size; i++) NumSetF(i, d);
+                    // A zero of either sign is kept as stored; only +0.0 is what the zeroed storage already holds.
+                    if (BitConverter.DoubleToInt64Bits(NumGetF(0)) != 0) InitRest(size, initialElement, elementType);
                 }
             }
             else if (_numKind == 11)
@@ -1618,15 +1813,16 @@ public sealed class LispVector : LispObject
                     if (!TryNumStore(0, initialElement))
                         throw new LispErrorException(new LispTypeError(
                             $"array of element-type {elementType}: cannot store", initialElement, Runtime.ElementTypeNameToType(elementType)));
-                    long bits = U64Get(0);
-                    if (bits != 0)
-                        for (int i = 1; i < size; i++) U64Set(i, bits);
+                    if (U64Get(0) != 0) InitRest(size, initialElement, elementType);
                 }
             }
             else if (initialElement is Fixnum nf)
             {
-                if (nf.Value != 0)
-                    for (int i = 0; i < size; i++) NumSet(i, nf.Value);
+                if (nf.Value != 0 && size > 0)
+                {
+                    NumSet(0, nf.Value);      // the checked store: an out-of-range value signals here
+                    InitRest(size, initialElement, elementType);
+                }
             }
             else if (initialElement is not Nil)
                 throw new LispErrorException(new LispTypeError(
@@ -1641,6 +1837,17 @@ public sealed class LispVector : LispObject
         _declaredSize = size;
         _hasFillPointer = false;
         DotCL.Diagnostics.AllocCounter.Inc("LispVector");
+    }
+
+    /// <summary>Elements 1.. of a new numeric vector, given its :initial-element ITEM (element 0 is stored and
+    /// checked already): one block fill of what element 0 holds.</summary>
+    private void InitRest(int size, LispObject item, string elementType)
+    {
+        if (size <= 1) return;
+        if (!TryFillNumeric(1, size, item))
+            throw new LispErrorException(new LispTypeError(
+                $"array of element-type {elementType}: cannot store", item, Runtime.ElementTypeNameToType(elementType)));
+        Runtime.InitialElementBlockFills++;
     }
 
     /// <summary>A simple vector of SIZE zero elements with LIKE's element type and
@@ -1662,12 +1869,22 @@ public sealed class LispVector : LispObject
     // This exact signature (one parameter) is required by CilAssembler's hardcoded constructor lookup
     public LispVector(LispObject[] elements)
     {
+        // A general vector: the field defaults are already its element type "T" (name,
+        // flags, no narrow width), so nothing parses the name.
         _elements = elements;
         _fillPointer = elements.Length;
         _declaredSize = elements.Length;
         _hasFillPointer = false;
-        ElementTypeName = "T";
         DotCL.Diagnostics.AllocCounter.Inc("LispVector");
+    }
+
+    /// <summary>A simple general vector of SIZE elements, each INITIALELEMENT.</summary>
+    internal static LispVector NewGeneral(int size, LispObject initialElement)
+    {
+        var e = new LispObject[size];
+        if (size <= 16) for (int i = 0; i < e.Length; i++) e[i] = initialElement;
+        else Compat.Fill(e, initialElement);
+        return new LispVector(e);
     }
 
     public LispVector(LispObject[] elements, string elementType)
@@ -1853,6 +2070,23 @@ public sealed class LispVector : LispObject
     // definition; if two of them disagree, TYPEP rejects what TYPE-OF returned.
     public bool IsSimple => !_hasFillPointer && !_isAdjustable && _displacedTo == null;
 
+    /// <summary>Copy COUNT elements starting at START into DST at DSTPOS, as boxed objects. A vector
+    /// (or a vector displaced, through any chain, to one) that keeps its elements in one object array is
+    /// copied as a block; anything else element by element.</summary>
+    internal void CopyElementsTo(LispObject[] dst, int dstPos, int start, int count)
+    {
+        LispVector root = this;
+        long off = start;
+        while (root._displacedTo != null) { off += root._displacedOffset; root = root._displacedTo; }
+        if (root.IsPlainObjectVector && off >= 0 && off + count <= root._elements!.Length)
+        {
+            Array.Copy(root._elements, (int)off, dst, dstPos, count);
+            if (!ReferenceEquals(root, this)) Runtime.SeqBlockCopyHits++;
+            return;
+        }
+        for (int i = 0; i < count; i++) dst[dstPos + i] = RawGet(start + i);
+    }
+
     // Raw element get/set: handles displacement transparently
     private LispObject RawGet(int index)
     {
@@ -1941,6 +2175,176 @@ public sealed class LispVector : LispObject
         return true;
     }
 
+    /// <summary>Store ITEM into elements [START, END) of a vector backed by an unboxed numeric array
+    /// (not displaced); false when the vector is not one or ITEM is not an element of it, so the caller's
+    /// element-at-a-time loop reports the error. The first element goes through the checked store, the
+    /// rest are a block fill of what it stored.</summary>
+    internal bool TryFillNumeric(int start, int end, LispObject item)
+    {
+        if (_displacedTo != null || _numData == null || _bitData != null) return false;
+        if (end <= start) return true;
+        if (!TryNumStore(start, item)) return false;
+        int from = start + 1;
+        switch (_numKind)
+        {
+            case 1: { var a = ArrayCast<byte>(_numData); BlockFill(a, from, end, a[start]); break; }
+            case 2: { var a = ArrayCast<ushort>(_numData); BlockFill(a, from, end, a[start]); break; }
+            case 3: { var a = ArrayCast<int>(_numData); BlockFill(a, from, end, a[start]); break; }
+            case 4: { var a = ArrayCast<long>(_numData); BlockFill(a, from, end, a[start]); break; }
+            case 5: { var a = ArrayCast<float>(_numData); BlockFill(a, from, end, a[start]); break; }
+            case 6: { var a = ArrayCast<double>(_numData); BlockFill(a, from, end, a[start]); break; }
+            case 7: { var a = ArrayCast<char>(_numData); BlockFill(a, from, end, a[start]); break; }
+            case 8: { var a = ArrayCast<uint>(_numData); BlockFill(a, from, end, a[start]); break; }
+            case 9: { var a = ArrayCast<sbyte>(_numData); BlockFill(a, from, end, a[start]); break; }
+            case 10: { var a = ArrayCast<short>(_numData); BlockFill(a, from, end, a[start]); break; }
+            case 11: { var a = ArrayCast<ulong>(_numData); BlockFill(a, from, end, a[start]); break; }
+            default:
+                for (int i = from; i < end; i++) NumStoreOrThrow(i, item);
+                break;
+        }
+        return true;
+    }
+
+    private static void BlockFill<T>(T[] a, int from, int end, T v)
+    {
+        if (end <= from) return;
+#if NETSTANDARD2_0
+        for (int i = from; i < end; i++) a[i] = v;
+#else
+        System.Array.Fill(a, v, from, end - from);
+#endif
+    }
+
+    /// <summary>Store the bit ITEM into elements [START, END) of a bit vector that owns its storage (not
+    /// displaced); false when the vector is not one or ITEM is not 0 or 1, so the caller's element loop
+    /// reports the error. Whole words are one block fill; the two partial words at the ends are masked.</summary>
+    internal bool TryFillBits(int start, int end, LispObject item)
+    {
+        if (_displacedTo != null || _bitData == null) return false;
+        if (item is not Fixnum f || (ulong)f.Value > 1UL) return false;
+        if (end > start) BitFillRange(_bitData, start, end, f.Value != 0);
+        return true;
+    }
+
+    internal static void BitFillRange(ulong[] d, int start, int end, bool one)
+    {
+        int w0 = start >> 6, w1 = (end - 1) >> 6;
+        ulong first = ulong.MaxValue << (start & 63);
+        ulong last = ulong.MaxValue >> (63 - ((end - 1) & 63));
+        if (w0 == w1)
+        {
+            ulong m = first & last;
+            if (one) d[w0] |= m; else d[w0] &= ~m;
+            return;
+        }
+        if (one) { d[w0] |= first; d[w1] |= last; } else { d[w0] &= ~first; d[w1] &= ~last; }
+        int n = w1 - w0 - 1;
+        if (n > 0)
+        {
+#if NETSTANDARD2_0
+            for (int i = w0 + 1; i < w1; i++) d[i] = one ? ulong.MaxValue : 0UL;
+#else
+            System.Array.Fill(d, one ? ulong.MaxValue : 0UL, w0 + 1, n);
+#endif
+        }
+    }
+
+    /// <summary>How many bits of [START, END) of a bit vector that owns its storage equal BIT (0 or 1);
+    /// -1 when this is not such a vector.</summary>
+    internal int BitCountOf(long bit, int start, int end)
+    {
+        if (_displacedTo != null || _bitData == null || (ulong)bit > 1UL) return -1;
+        int ones = 0;
+        if (end > start)
+        {
+            var d = _bitData;
+            int w0 = start >> 6, w1 = (end - 1) >> 6;
+            ulong first = ulong.MaxValue << (start & 63);
+            ulong last = ulong.MaxValue >> (63 - ((end - 1) & 63));
+            if (w0 == w1) ones = BitPop(d[w0] & first & last);
+            else
+            {
+                ones = BitPop(d[w0] & first) + BitPop(d[w1] & last);
+                for (int i = w0 + 1; i < w1; i++) ones += BitPop(d[i]);
+            }
+        }
+        return bit == 1 ? ones : (end - start) - ones;
+    }
+
+    private static int BitPop(ulong x)
+    {
+#if NETSTANDARD2_0
+        int n = 0;
+        while (x != 0) { x &= x - 1; n++; }
+        return n;
+#else
+        return System.Numerics.BitOperations.PopCount(x);
+#endif
+    }
+
+    /// <summary>Copy N bits from bit offset S of SRC to bit offset D of DST in chunks of 64 bits. The two
+    /// may be the same array with the ranges overlapping: the chunks then go in the direction that never
+    /// reads a bit already overwritten (memmove semantics).</summary>
+    internal static void BitCopyRange(ulong[] src, int s, ulong[] dst, int d, int n)
+    {
+        if (n <= 0) return;
+        bool backward = ReferenceEquals(src, dst) && d > s;
+        if (((s ^ d) & 63) == 0 && n >= 192)
+        {
+            // Same alignment in both: the whole words in between are one block move, the two partial
+            // ends chunks. The ends go in the direction that keeps overlapping ranges safe.
+            int head = (64 - (s & 63)) & 63;
+            int words = (n - head) >> 6;
+            int tailStart = head + (words << 6);
+            if (!backward)
+            {
+                if (head > 0) BitSetChunk(dst, d, head, BitGetChunk(src, s, head));
+                Array.Copy(src, (s + head) >> 6, dst, (d + head) >> 6, words);
+                if (tailStart < n) BitSetChunk(dst, d + tailStart, n - tailStart, BitGetChunk(src, s + tailStart, n - tailStart));
+            }
+            else
+            {
+                if (tailStart < n) BitSetChunk(dst, d + tailStart, n - tailStart, BitGetChunk(src, s + tailStart, n - tailStart));
+                Array.Copy(src, (s + head) >> 6, dst, (d + head) >> 6, words);
+                if (head > 0) BitSetChunk(dst, d, head, BitGetChunk(src, s, head));
+            }
+            return;
+        }
+        if (!backward)
+        {
+            for (int i = 0; i < n; i += 64)
+            {
+                int k = Math.Min(64, n - i);
+                BitSetChunk(dst, d + i, k, BitGetChunk(src, s + i, k));
+            }
+        }
+        else
+        {
+            for (int i = n; i > 0; i -= 64)
+            {
+                int k = Math.Min(64, i);
+                BitSetChunk(dst, d + i - k, k, BitGetChunk(src, s + i - k, k));
+            }
+        }
+    }
+
+    private static ulong BitGetChunk(ulong[] a, int pos, int k)
+    {
+        int w = pos >> 6, o = pos & 63;
+        ulong v = a[w] >> o;
+        if (o + k > 64) v |= a[w + 1] << (64 - o);
+        return k == 64 ? v : v & ((1UL << k) - 1);
+    }
+
+    private static void BitSetChunk(ulong[] a, int pos, int k, ulong v)
+    {
+        int w = pos >> 6, o = pos & 63;
+        ulong m = k == 64 ? ulong.MaxValue : (1UL << k) - 1;
+        a[w] = (a[w] & ~(m << o)) | (v << o);
+        if (o + k > 64)
+            a[w + 1] = (a[w + 1] & ~(m >> (64 - o))) | (v >> (64 - o));
+    }
+
     private void RawSet(int index, LispObject val)
     {
         if (_displacedTo != null) { _displacedTo.RawSet(_displacedOffset + index, val); return; }
@@ -1964,7 +2368,7 @@ public sealed class LispVector : LispObject
                     $"array of element-type {ElementTypeName}: cannot store", val, Runtime.ElementTypeNameToType(ElementTypeName)));
             return;
         }
-        _elements[index] = val;
+        StoreElement(_elements, index, val);
     }
 
     // Read-only characters without materializing a System.String when packed.
@@ -2265,7 +2669,8 @@ public sealed class LispVector : LispObject
     public int VectorPushExtend(LispObject element, int extension)
     {
         if (!_hasFillPointer)
-            throw new LispErrorException(new LispError("VECTOR-PUSH-EXTEND: no fill pointer"));
+            throw new LispErrorException(new LispTypeError("VECTOR-PUSH-EXTEND: the vector has no fill pointer", this,
+                Runtime.FillPointerVectorType()));
         int fp = _fillPointer;
         if (fp >= _declaredSize)
         {
@@ -2305,7 +2710,7 @@ public sealed class LispVector : LispObject
         }
         // Fast path: direct element write for non-displaced, non-bit, non-numeric arrays
         if (_displacedTo == null && _bitData == null && _numData == null)
-            _elements[fp] = element;
+            StoreElement(_elements, fp, element);
         else
             RawSet(fp, element);
         _fillPointer = fp + 1;
@@ -2334,7 +2739,7 @@ public sealed class LispVector : LispObject
             Array.Copy(_elements, newElements, _elements.Length);
             _elements = newElements;
         }
-        _elements[_fillPointer++] = element;
+        StoreElement(_elements, _fillPointer++, element);
         _hasFillPointer = true;
     }
 
@@ -2449,11 +2854,14 @@ public sealed class LispHashTable : LispObject
     /// <summary>The :rehash-size and :rehash-threshold the table was made with, as
     /// given (HASH-TABLE-REHASH-SIZE and HASH-TABLE-REHASH-THRESHOLD return them).
     /// The table does not use them to size itself.</summary>
-    public LispObject RehashSize { get; set; } = new SingleFloat(1.5f);
+    public LispObject RehashSize { get; set; } = DefaultRehashSize;
     /// <summary>The :size the table was made with, which HASH-TABLE-SIZE reports until the
     /// table holds more entries than that; -1 when none was given.</summary>
     public int DeclaredSize { get; set; } = -1;
-    public LispObject RehashThreshold { get; set; } = new SingleFloat(1.0f);
+    public LispObject RehashThreshold { get; set; } = DefaultRehashThreshold;
+    // SingleFloat is immutable: the defaults of every table are these two objects, not two new ones per table.
+    private static readonly SingleFloat DefaultRehashSize = new SingleFloat(1.5f);
+    private static readonly SingleFloat DefaultRehashThreshold = new SingleFloat(1.0f);
 
     // Bumped after every store, removal and clear. Something that remembers what
     // it read from a table (the tree-walk evaluator's expansion cache reads the
@@ -2539,7 +2947,7 @@ public sealed class LispHashTable : LispObject
         // the test. Strong/value-only tables key on the LispObject directly.
         var inner = new LispEqualityComparer(_test, _testName, userHash);
         _dict = new Dictionary<object, object>(
-            _weakKey ? new WeakKeyComparer(inner) : (IEqualityComparer<object>)new BoxedObjectComparer(inner));
+            _weakKey ? new WeakKeyComparer(inner) : (IEqualityComparer<object>)inner);
         DotCL.Diagnostics.AllocCounter.Inc("LispHashTable");
     }
 
@@ -2553,15 +2961,6 @@ public sealed class LispHashTable : LispObject
         public readonly int Hash;
         public WeakKeyBox(LispObject key, int hash) { Ref = new WeakReference<LispObject>(key); Hash = hash; }
         public LispObject? Live => Ref.TryGetTarget(out var v) ? v : null;
-    }
-
-    // Comparer for strong/value-only tables: dict key is a bare LispObject.
-    private sealed class BoxedObjectComparer : IEqualityComparer<object>
-    {
-        private readonly LispEqualityComparer _inner;
-        public BoxedObjectComparer(LispEqualityComparer inner) => _inner = inner;
-        public new bool Equals(object? x, object? y) => _inner.Equals((LispObject?)x, (LispObject?)y);
-        public int GetHashCode(object obj) => _inner.GetHashCode((LispObject)obj);
     }
 
     // Comparer for key-weak tables: stored keys are WeakKeyBox, lookup keys are
@@ -2590,7 +2989,11 @@ public sealed class LispHashTable : LispObject
 
     // Box a value for storage (weak when the value side is weak).
     private object WrapValue(LispObject value)
-        => _weakValue ? new WeakReference<LispObject>(value) : value;
+        => _weakValue && !IsImmediate(value) ? new WeakReference<LispObject>(value) : value;
+
+    // A fixnum, a character and a single float are not objects in SBCL: no collection removes an entry for them,
+    // while here each is a box that could be collected once nothing else holds it. They are held strongly.
+    private static bool IsImmediate(LispObject o) => o is Fixnum || o is LispChar || o is SingleFloat;
 
     private LispObject? ResolveValue(object stored)
         => stored is WeakReference<LispObject> wr ? (wr.TryGetTarget(out var v) ? v : null) : (LispObject)stored;
@@ -2624,9 +3027,11 @@ public sealed class LispHashTable : LispObject
     }
     private LispObject GetImpl(LispObject key, LispObject defaultValue)
     {
+        if (_fixnumIndexed && key is Fixnum f)
+            return TryGetFixnumImpl(f.Value, out var fv) ? fv : defaultValue;
         if (_dict.TryGetValue(key, out var stored))
         {
-            var live = ResolveValue(stored);
+            var live = _weakValue ? ResolveValue(stored) : (LispObject)stored;
             // entry-level liveness also depends on key side for key-weak modes,
             // but if we found it by live key, the key is necessarily alive.
             if (live != null) return live;
@@ -2642,9 +3047,11 @@ public sealed class LispHashTable : LispObject
     }
     private bool TryGetImpl(LispObject key, out LispObject value)
     {
+        if (_fixnumIndexed && key is Fixnum f)
+            return TryGetFixnumImpl(f.Value, out value);
         if (_dict.TryGetValue(key, out var s))
         {
-            var live = ResolveValue(s);
+            var live = _weakValue ? ResolveValue(s) : (LispObject)s;
             if (live != null) { value = live; return true; }
             RemoveByLookup(key);
         }
@@ -2686,8 +3093,16 @@ public sealed class LispHashTable : LispObject
 
     public void Set(LispObject key, LispObject value)
     {
-        if (Synchronized) { lock (_lock) SetImpl(key, value); }
-        else SetImpl(key, value);
+        if (Synchronized) { lock (_lock) SetImpl(key, value); return; }
+        // The plain table (no weak side), the commonest: stored here without the layers SetImpl goes through for the weak modes.
+        if (!_weakKey && !_weakValue)
+        {
+            _dict[key] = value;
+            if (_fixnumsBuilt && key is Fixnum f) (_fixnums ??= new Dictionary<long, object>())[f.Value] = value;
+            _version++;
+            return;
+        }
+        SetImpl(key, value);
     }
     /// <summary>(INCF (GETHASH KEY TABLE DEF) DELTA) / DECF: the value of KEY, or DEF when there
     /// is none, plus (minus) DELTA, stored under KEY and returned. A key that is already in a
@@ -2701,7 +3116,27 @@ public sealed class LispHashTable : LispObject
     private LispObject AddToValueImpl(LispObject key, LispObject def, LispObject delta, bool subtract)
     {
 #if !NETSTANDARD2_0
-        if (!_weakKey && !_weakValue && key is not Fixnum)
+        if (!_weakKey && !_weakValue && key is Fixnum fixKey && _fixnumsBuilt && _fixnums != null)
+        {
+            // A fixnum key of a table with the fixnum index: the value is read from the index and written to both the
+            // index and the dictionary in place, two lookups where find, store and re-store took three. A key not in
+            // both (the index keeps exactly the dictionary's fixnum keys) takes the general path below.
+            ref var islot = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrNullRef(_fixnums, fixKey.Value);
+            if (!System.Runtime.CompilerServices.Unsafe.IsNullRef(ref islot))
+            {
+                ref var dslot = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrNullRef(_dict, key);
+                if (!System.Runtime.CompilerServices.Unsafe.IsNullRef(ref dslot))
+                {
+                    var fsum = subtract ? Runtime.Subtract((LispObject)islot, delta) : Runtime.Add((LispObject)islot, delta);
+                    islot = fsum;
+                    dslot = fsum;
+                    FixnumIncfInPlace++;
+                    _version++;
+                    return fsum;
+                }
+            }
+        }
+        else if (!_weakKey && !_weakValue && (key is not Fixnum || !_fixnumsBuilt))
         {
             ref var slot = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrNullRef(_dict, key);
             if (!System.Runtime.CompilerServices.Unsafe.IsNullRef(ref slot))
@@ -2729,7 +3164,8 @@ public sealed class LispHashTable : LispObject
         {
             if (_dict.ContainsKey(key)) { _dict[key] = WrapValue(value); _version++; return; }
             PruneBeforeInsert();
-            _dict[new WeakKeyBox(key, ((WeakKeyComparer)_dict.Comparer).HashOf(key))] = WrapValue(value);
+            object stored = IsImmediate(key) ? key : new WeakKeyBox(key, ((WeakKeyComparer)_dict.Comparer).HashOf(key));
+            _dict[stored] = WrapValue(value);
             _version++;
             return;
         }
@@ -2872,18 +3308,28 @@ public sealed class LispHashTable : LispObject
 
     /// <summary>The live entries as one array, key then value, in the order of Entries
     /// (the order MAPHASH walks), for the hash-table iterators: no pair objects.</summary>
+    /// <summary>Snapshots FlatSnapshot built by a bulk copy of the entries (tests read it).</summary>
+    [ThreadStatic] public static long FlatBulkCopies;
+
     public LispObject[] FlatSnapshot()
     {
         if (Weakness == null && !Synchronized)
         {
-            var arr = new LispObject[_dict.Count * 2];
-            int i = 0;
-            foreach (var kv in _dict)
+            // The entries are copied out in bulk (the buffer MAPHASH walks) and then spread into the
+            // vector: the keys and values are LispObjects by construction, so no cast per element.
+            FlatBulkCopies++;
+            var buf = RentEntries(out int n, out bool pooled);
+            try
             {
-                arr[i++] = (LispObject)kv.Key;
-                arr[i++] = (LispObject)kv.Value;
+                var arr = new LispObject[n * 2];
+                for (int e = 0; e < n; e++)
+                {
+                    arr[2 * e] = System.Runtime.CompilerServices.Unsafe.As<LispObject>(buf[e].Key);
+                    arr[2 * e + 1] = System.Runtime.CompilerServices.Unsafe.As<LispObject>(buf[e].Value);
+                }
+                return arr;
             }
-            return arr;
+            finally { ReturnEntries(buf, n, pooled); }
         }
         var snap = Entries is KeyValuePair<LispObject, LispObject>[] a ? a : new List<KeyValuePair<LispObject, LispObject>>(Entries).ToArray();
         var flat = new LispObject[snap.Length * 2];
@@ -2918,8 +3364,39 @@ public sealed class LispHashTable : LispObject
 
     /// <summary>MAPHASH's entry: takes the Lisp function itself, so walking a
     /// table does not build a closure over it on every call.</summary>
+    /// <summary>Counts the walks <see cref="ForEachLisp"/> made on its direct path (an ordinary table, no
+    /// weakness, not synchronized); a test reads it.</summary>
+    [ThreadStatic] public static long DirectWalkHits;
+
     public void ForEachLisp(LispFunction fn)
-        => ForEachCore(fn, static (f, k, v) => f.Invoke2(k, v));
+    {
+        if (Synchronized || Weakness != null)
+        {
+            ForEachCore(fn, static (f, k, v) => f.Invoke2(k, v));
+            return;
+        }
+        // The common table: the same walk as ForEachCore, with the call to FN made directly (no generic
+        // method over a reference type, no delegate per entry).
+        DirectWalkHits++;
+        var buf = RentEntries(out int n, out bool pooled);
+        try
+        {
+            int count = _dict.Count;
+            bool changed = false;
+            for (int i = 0; i < n; i++)
+            {
+                var k = (LispObject)buf[i].Key;
+                var v = (LispObject)buf[i].Value;
+                if (changed && !TryGet(k, out v)) continue;
+                fn.Invoke2(k, v);
+                if (!changed && _dict.Count != count) changed = true;
+            }
+        }
+        finally
+        {
+            ReturnEntries(buf, n, pooled);
+        }
+    }
 
     private void ForEachCore<TState>(TState state, Action<TState, LispObject, LispObject> action)
     {
@@ -3026,15 +3503,24 @@ public sealed class LispHashTable : LispObject
 
     private static bool LispEqual(LispObject a, LispObject b)
     {
+        EqualTestCalls++;
+        // The two shapes a list key is made of, before the general chain of type tests below (which asks
+        // EQL of every cons and every element): two fixnums, and two conses, element by element.
+        if (a is Fixnum fxa0 && b is Fixnum fxb0) return fxa0.Value == fxb0.Value;
+        if (a is Cons cons0 && b is Cons cons1)
+            return ReferenceEquals(a, b) || (LispEqual(cons0.Car, cons1.Car) && LispEqual(cons0.Cdr, cons1.Cdr));
+        // Two strings first (the key of an EQUAL table is mostly one): the characters where they are.
+        if (a is LispString ls0 && b is LispString ls00)
+            return ReferenceEquals(ls0, ls00) || ls0.Chars.SequenceEqual(ls00.Chars);
         if (Eql(a, b)) return true;
         // String comparison: LispString and char-vector are interchangeable per EQUAL
         bool aStr = a is LispString || (a is LispVector av && av.IsCharVector);
         bool bStr = b is LispString || (b is LispVector bv && bv.IsCharVector);
         if (aStr && bStr)
         {
-            string sa = a is LispString ls1 ? ls1.Value : ((LispVector)a).ToCharString();
-            string sb = b is LispString ls2 ? ls2.Value : ((LispVector)b).ToCharString();
-            return sa == sb;
+            var sa = a is LispString ls1 ? ls1.Chars : ((LispVector)a).CharSpan;
+            var sb = b is LispString ls2 ? ls2.Chars : ((LispVector)b).CharSpan;
+            return sa.SequenceEqual(sb);
         }
         if (a is Cons ca && b is Cons cb)
             return LispEqual(ca.Car, cb.Car) && LispEqual(ca.Cdr, cb.Cdr);
@@ -3060,6 +3546,7 @@ public sealed class LispHashTable : LispObject
 
     public static bool Equalp(LispObject a, LispObject b)
     {
+        EqualpTestCalls++;
         a = Runtime.Primary(a); b = Runtime.Primary(b);
         while (true)
         {
@@ -3093,6 +3580,7 @@ public sealed class LispHashTable : LispObject
             {
                 var xs = las0.Chars; var ys = lbs0.Chars;
                 if (xs.Length != ys.Length) return false;
+                if (xs.SequenceEqual(ys)) return true;
                 for (int i = 0; i < xs.Length; i++)
                     if (!CharEqualp(xs[i], ys[i])) return false;
                 return true;
@@ -3152,6 +3640,7 @@ public sealed class LispHashTable : LispObject
             for (int i = 0; i < ra; i++) if (da[i] != db[i]) return false;
             len = va.Length;
         }
+        if (va != null && vb != null && TryArraysEqualpBulk(va, vb, len, out bool bulk)) return bulk;
         for (int i = 0; i < len; i++)
         {
             var x = va != null ? va.ElementAt(i) : LispChar.Make(((LispString)a)[i]);
@@ -3163,6 +3652,81 @@ public sealed class LispHashTable : LispObject
             else if (!Equalp(x, y)) return false;
         }
         return true;
+    }
+
+    /// <summary>EQUALP of two vectors' first LEN elements read straight from their storage: the same numeric kind
+    /// compares as spans (a float kind element by element, a character kind folding case), a fixnum array
+    /// against a double array without a box, and a general vector without ElementAt. False in the out
+    /// result and true as the return value when decided; the return value false leaves the generic loop.</summary>
+    private static bool TryArraysEqualpBulk(LispVector va, LispVector vb, int len, out bool equal)
+    {
+        equal = false;
+        if (va._displacedTo != null || vb._displacedTo != null || va._bitData != null || vb._bitData != null) return false;
+        if (va._numData == null && vb._numData == null)
+        {
+            var ea = va._elements; var eb = vb._elements;
+            if (ea == null || eb == null || ea.Length < len || eb.Length < len) return false;
+            for (int i = 0; i < len; i++)
+            {
+                var x = ea[i] ?? Nil.Instance; var y = eb[i] ?? Nil.Instance;
+                if (ReferenceEquals(x, y)) continue;
+                if (x is Fixnum fx && y is Fixnum fy) { if (fx.Value != fy.Value) { equal = false; return true; } continue; }
+                if (!Equalp(x, y)) { equal = false; return true; }
+            }
+            equal = true; return true;
+        }
+        if (va._numData == null || vb._numData == null || len > va._numLen || len > vb._numLen) return false;
+        var da = va._numData; var db = vb._numData;
+        if (da is double[] fda && db is double[] fdb)
+        {
+            for (int i = 0; i < len; i++)
+            {
+                double p = fda[i], q = fdb[i];
+                if (p == q || BitConverter.DoubleToInt64Bits(p) == BitConverter.DoubleToInt64Bits(q)) continue;
+                equal = false; return true;
+            }
+            equal = true; return true;
+        }
+        if (da is long[] lda && db is double[] ddb2)
+        {
+            for (int i = 0; i < len; i++)
+            {
+                long l = lda[i]; double d = ddb2[i];
+                if (l < -(1L << 53) || l > (1L << 53)) return false;
+                if ((double)l != d) { equal = false; return true; }
+            }
+            equal = true; return true;
+        }
+        if (da is double[] dda3 && db is long[] ldb3)
+        {
+            for (int i = 0; i < len; i++)
+            {
+                long l = ldb3[i]; double d = dda3[i];
+                if (l < -(1L << 53) || l > (1L << 53)) return false;
+                if ((double)l != d) { equal = false; return true; }
+            }
+            equal = true; return true;
+        }
+        if (da is char[] ca && db is char[] cb)
+        {
+            if (ca.AsSpan(0, len).SequenceEqual(cb.AsSpan(0, len))) { equal = true; return true; }
+            for (int i = 0; i < len; i++)
+                if (!CharEqualp(ca[i], cb[i])) { equal = false; return true; }
+            equal = true; return true;
+        }
+        if (da.GetType() != db.GetType()) return false;
+        switch (da)
+        {
+            case byte[] a1 when db is byte[] b1: equal = a1.AsSpan(0, len).SequenceEqual(b1.AsSpan(0, len)); return true;
+            case ushort[] a2 when db is ushort[] b2: equal = a2.AsSpan(0, len).SequenceEqual(b2.AsSpan(0, len)); return true;
+            case int[] a3 when db is int[] b3: equal = a3.AsSpan(0, len).SequenceEqual(b3.AsSpan(0, len)); return true;
+            case long[] a4 when db is long[] b4: equal = a4.AsSpan(0, len).SequenceEqual(b4.AsSpan(0, len)); return true;
+            case uint[] a5 when db is uint[] b5: equal = a5.AsSpan(0, len).SequenceEqual(b5.AsSpan(0, len)); return true;
+            case sbyte[] a6 when db is sbyte[] b6: equal = a6.AsSpan(0, len).SequenceEqual(b6.AsSpan(0, len)); return true;
+            case short[] a7 when db is short[] b7: equal = a7.AsSpan(0, len).SequenceEqual(b7.AsSpan(0, len)); return true;
+            case ulong[] a8 when db is ulong[] b8: equal = a8.AsSpan(0, len).SequenceEqual(b8.AsSpan(0, len)); return true;
+        }
+        return false;
     }
 
     private static bool CharEqualp(char x, char y)
@@ -3179,8 +3743,49 @@ public sealed class LispHashTable : LispObject
 
     public override string ToString() => $"#<HASH-TABLE :{_testName}{(Synchronized ? " :SYNCHRONIZED" : "")} {_dict.Count}/{_dict.Count}>";
 
-    private class LispEqualityComparer : IEqualityComparer<LispObject>
+    /// <summary>The hash the EQUALP hash tables use: objects that are EQUALP hash alike.</summary>
+    public static int EqualpHashCode(LispObject obj) => LispEqualityComparer.EqualpHashOf(obj);
+
+    /// <summary>The comparer a hash table of TEST (EQL, EQUAL or EQUALP) keys with.</summary>
+    internal static IEqualityComparer<LispObject> SetComparer(string test)
     {
+        Func<LispObject, LispObject, bool> t = test switch
+        {
+            "EQL" => Eql,
+            "EQUAL" => LispEqual,
+            _ => Equalp,
+        };
+        return new LispEqualityComparer(t, test);
+    }
+
+    /// <summary>The class name of the comparer the table's dictionary calls for every hash and comparison. A diagnostic
+    /// for tests: a strong table calls the standard comparer directly, with no wrapper in between.</summary>
+    public static string DictComparerTypeName(LispHashTable table) => table._dict.Comparer.GetType().Name;
+
+    /// <summary>EQL-table hashes of a number, character or SIMD-pack key that took the general numeric hash (a fixnum
+    /// key takes a faster path and is not counted). A diagnostic for tests.</summary>
+    /// <summary>INCF / DECF of an existing fixnum key done in place through the fixnum index (two lookups). A diagnostic for tests.</summary>
+    public static long FixnumIncfInPlace;
+    public static long GetFixnumIncfInPlace() => FixnumIncfInPlace;
+    public static long NumericKeyHashes;
+    /// <summary>Calls of the general EQUAL hash and of the general EQUAL test delegate (a key that is neither a fixnum nor a
+    /// string, or a nested one). A diagnostic for tests.</summary>
+    public static long GeneralEqualHashes, EqualTestCalls;
+    public static long GetGeneralEqualHashes() => GeneralEqualHashes;
+    public static long GetEqualTestCalls() => EqualTestCalls;
+    public static long EqualpTestCalls;
+    public static long GetEqualpTestCalls() => EqualpTestCalls;
+    public static long GetNumericKeyHashes() => NumericKeyHashes;
+
+    private sealed class LispEqualityComparer : IEqualityComparer<LispObject>, IEqualityComparer<object>
+    {
+        // The strong-table dictionary keys on a bare LispObject stored as object: this entry takes the key without
+        // a wrapper comparer in between (one interface call per hash or comparison, not two).
+        bool IEqualityComparer<object>.Equals(object? x, object? y)
+            => Equals(System.Runtime.CompilerServices.Unsafe.As<LispObject?>(x), System.Runtime.CompilerServices.Unsafe.As<LispObject?>(y));
+        int IEqualityComparer<object>.GetHashCode(object obj)
+            => GetHashCode(System.Runtime.CompilerServices.Unsafe.As<LispObject>(obj));
+
         private readonly Func<LispObject, LispObject, bool> _test;
         private readonly LispFunction? _hash;
         // The test as a small integer, so hashing a key does not compare the
@@ -3217,29 +3822,54 @@ public sealed class LispHashTable : LispObject
             };
         }
 
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         public bool Equals(LispObject? x, LispObject? y)
         {
             if (x == null && y == null) return true;
             if (x == null || y == null) return false;
             // All four standard tests hold for an object and itself.
             if (_kind != KindOther && ReferenceEquals(x, y)) return true;
-            return _test(x, y);
+            // Two fixnums are the same key when their values are (EQ, EQL and EQUAL).
+            if (_kind <= KindEqual && x is Fixnum fxa && y is Fixnum fxb) return fxa.Value == fxb.Value;
+            // Two strings under EQUAL: the characters, without going through the test delegate.
+            if (_kind == KindEqual && x is LispString sa && y is LispString sb) return sa.Chars.SequenceEqual(sb.Chars);
+            return Test(x, y);
         }
 
+        // The standard tests are called directly: a delegate for each of them put an indirect call on every probe.
+        private bool Test(LispObject x, LispObject y) => _kind switch
+        {
+            KindEq => Runtime.IsEqRef(x, y),
+            KindEql => Eql(x, y),
+            KindEqual => LispEqual(x, y),
+            KindEqualp => Equalp(x, y),
+            _ => _test(x, y)
+        };
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
         public int GetHashCode(LispObject obj)
         {
             if (_hash != null) return UserHash(obj);
+            // A fixnum key (the commonest) hashes by value under EQ, EQL and EQUAL alike, before the type tests below.
+            if (obj is Fixnum fxh && _kind <= KindEqual) return fxh.Value.GetHashCode();
+            // A string key (the other common one) under EQUAL: hashed from its characters at once.
+            if (_kind == KindEqual && obj is LispString strh) return Compat.StringHash(strh.Chars);
             switch (_kind)
             {
                 case KindEq:
                     if (obj is Fixnum fxk) return fxk.Value.GetHashCode();
+                    if (obj is Symbol syk) return syk.IdHash;
                     return System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(obj);
                 case KindEql:
+                    if (obj is Symbol sye) return sye.IdHash;
                     // Only numbers and characters hash by value; test for them
                     // with two type checks before trying each number type.
                     if (obj is Number || obj is LispChar || obj is LispSimdPack)
+                    {
+                        NumericKeyHashes++;
                         return NumericOrCharHash(obj)
                                ?? System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(obj);
+                    }
                     return System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(obj);
                 case KindEqual: return GetEqualHash(obj);
                 case KindEqualp: return GetEqualpHash(obj);
@@ -3285,7 +3915,7 @@ public sealed class LispHashTable : LispObject
             LispObject cur = c;
             for (int i = 0; i < EqualHashMaxDepth && cur is Cons cc; i++, cur = cc.Cdr)
                 h = unchecked(h * 31 + GetEqualHash(cc.Car, depth - 1));
-            return h;
+            return unchecked(h * 31 + (cur is Nil ? 0 : GetEqualHash(cur, depth - 1)));
         }
 
         private static int ConsEqualpHash(Cons c, int depth)
@@ -3294,19 +3924,24 @@ public sealed class LispHashTable : LispObject
             LispObject cur = c;
             for (int i = 0; i < EqualHashMaxDepth && cur is Cons cc; i++, cur = cc.Cdr)
                 h = unchecked(h * 31 + GetEqualpHash(cc.Car, depth - 1));
-            return h;
+            return unchecked(h * 31 + (cur is Nil ? 0 : GetEqualpHash(cur, depth - 1)));
         }
 
         private static int GetEqualHash(LispObject obj, int depth)
         {
+            GeneralEqualHashes++;
             if (depth == 0) return 0;
+            // The commonest parts of a key first: a fixnum (hashed by value, as NumericOrCharHash does) and a
+            // cons, before the chain of type tests of the switch below.
+            if (obj is Fixnum fxh) return fxh.Value.GetHashCode();
+            if (obj is Cons consh) return ConsEqualHash(consh, depth);
             return obj switch
             {
                 // From the characters: a string written into (SETF CHAR) is
                 // char-array backed, and VALUE would build a System.String of
                 // it on every lookup.
                 LispString s => Compat.StringHash(s.Chars),
-                LispVector v when v.IsCharVector => Compat.StringHash(v.ToCharString()),
+                LispVector v when v.IsCharVector => Compat.StringHash(v.CharSpan),
                 Cons c => ConsEqualHash(c, depth),
                 LispVector bv when bv.IsBitVector => HashBitVector(bv),
                 LispPathname pn => PathnameHash(pn, depth),
@@ -3355,6 +3990,8 @@ public sealed class LispHashTable : LispObject
         }
 
         private static int GetEqualpHash(LispObject obj) => GetEqualpHash(obj, EqualHashMaxDepth);
+
+        internal static int EqualpHashOf(LispObject obj) => GetEqualpHash(obj, EqualHashMaxDepth);
 
         private static int UpcaseHash(ReadOnlySpan<char> cs)
         {
@@ -3625,16 +4262,23 @@ public class LispPprintDispatchTable : LispObject
     /// <summary>True for the initial table and copies of it.</summary>
     public bool Standard { get; }
 
+    /// <summary>Operators whose standard entry (a list headed by the operator) was removed
+    /// by (SET-PPRINT-DISPATCH (CONS (EQL op)) NIL ...) on a copy of the standard table:
+    /// such a list is printed as an ordinary function call.</summary>
+    public HashSet<LispObject> RemovedHeads { get; }
+
     public LispPprintDispatchTable(bool standard = false)
     {
         Entries = new Dictionary<string, (LispObject, LispObject, double)>();
         Standard = standard;
+        RemovedHeads = new HashSet<LispObject>();
     }
 
     public LispPprintDispatchTable(LispPprintDispatchTable other)
     {
         Entries = new Dictionary<string, (LispObject, LispObject, double)>(other.Entries);
         Standard = other.Standard;
+        RemovedHeads = new HashSet<LispObject>(other.RemovedHeads);
     }
 
     public override string ToString() => "#<PPRINT-DISPATCH-TABLE>";
@@ -3710,19 +4354,20 @@ public sealed class HashTableWalk : LispObject
         while (++_i < _n)
         {
             if (!_changed && (_raw ? _table.RawCount : _table.Count) != _count0) _changed = true;
-            ref var e = ref buf[_i];
-            if (!_changed) { _key = Unsafe.As<LispObject>(e.Key); _cur = Unsafe.As<LispObject>(e.Value); return true; }
-            var k = (LispObject)e.Key;
+            if (!_changed) return true;
+            var k = (LispObject)buf[_i].Key;
             if (_table.TryGet(k, out var v)) { _key = k; _cur = v; return true; }
         }
         return false;
     }
 
+    // Once the table has changed the entry is looked up again, and Key / Value are what that found;
+    // until then they are read from the snapshot, so a step stores nothing.
     private LispObject? _key;
 
-    public LispObject Key => _key!;
+    public LispObject Key => _changed ? _key! : Unsafe.As<LispObject>(_buf![_i].Key);
 
-    public LispObject Value => _cur!;
+    public LispObject Value => _changed ? _cur! : Unsafe.As<LispObject>(_buf![_i].Value);
 
     public void End()
     {

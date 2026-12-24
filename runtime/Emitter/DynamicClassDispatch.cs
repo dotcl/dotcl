@@ -19,8 +19,8 @@ public static partial class DynamicClassBuilder
     // whatever threads .NET code runs on (a web server's request threads) while
     // another thread may define or register a type, and a plain Dictionary read
     // during a resize missed keys that were there.
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(string, string), LispObject>
-        _methodHandlers = new();
+    private static System.Collections.Concurrent.ConcurrentDictionary<(string, string), LispObject>? _lz__methodHandlers;
+    private static System.Collections.Concurrent.ConcurrentDictionary<(string, string), LispObject> _methodHandlers => System.Threading.Volatile.Read(ref _lz__methodHandlers) ?? System.Threading.Interlocked.CompareExchange(ref _lz__methodHandlers, new(), null) ?? _lz__methodHandlers!;
 
     // Reserved method-table key for the ctor body dispatch. Chosen so it can
     // never collide with a user-defined method (.ctor isn't a valid CLR method

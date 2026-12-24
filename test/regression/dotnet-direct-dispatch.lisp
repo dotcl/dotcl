@@ -190,10 +190,9 @@
   (let ((l (dotnet:new "System.Collections.ArrayList")))
     (dotnet:invoke l "Add" "a")
     (%ddd-count l)
-    (let ((b0 (dotnet:static "System.GC" "GetAllocatedBytesForCurrentThread")))
-      (dotimes (i 1000) (%ddd-count l))
+    (< (min-allocated-bytes-logged (lambda () (dotimes (i 1000) (%ddd-count l))
       ;; The reflective path allocates over 250 bytes a call.
-      (< (- (dotnet:static "System.GC" "GetAllocatedBytesForCurrentThread") b0) 100000)))
+      )) 100000))
   t)
 
 ;;; --- typed dotnet:static: (dotnet:static "T" "M" (the (dotnet "P") a) ...) ---
@@ -256,10 +255,9 @@
 (deftest-compiled-only static-direct-no-reflection
   (progn
     (%dsd-max 1 2) (%dsd-utf8)
-    (let ((b0 (dotnet:static "System.GC" "GetAllocatedBytesForCurrentThread")))
-      (dotimes (i 1000) (%dsd-max 1 2) (%dsd-utf8))
+    (< (min-allocated-bytes-logged (lambda () (dotimes (i 1000) (%dsd-max 1 2) (%dsd-utf8))
       ;; The reflective path allocates over 1700 bytes for the pair.
-      (< (- (dotnet:static "System.GC" "GetAllocatedBytesForCurrentThread") b0) 300000)))
+      )) 300000))
   t)
 
 ;;; A typed receiver or argument goes through the same marshalling as the

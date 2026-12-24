@@ -203,7 +203,12 @@ else
   elif echo "$r2rout" | grep -q 'no ReadyToRun image'; then
     # The package is still correct without it, only slower to start, so say what
     # is untested rather than passing quietly.
-    skip_or_fail "SKIP: crossgen2 produced nothing here: $(echo "$r2rout" | grep 'no ReadyToRun image')"
+    # Section [4] needs crossgen2 for this RID (a runtime pack for it on this machine). Without it the
+    # section is NOT checked: a local run says so; CI (DOTCL_CI=1, ci.yml) runs it where crossgen2 is
+    # available and turns this skip into a failure.
+    cg=absent
+    ls "${NUGET_PACKAGES:-$HOME/.nuget/packages}" 2>/dev/null | grep -qi "^microsoft.netcore.app.crossgen2" && cg=present
+    skip_or_fail "SKIP: section [4] (--r2r) not checked: crossgen2 produced nothing for $rid on this machine (crossgen2 package: $cg; $(echo "$r2rout" | grep 'no ReadyToRun image')). Sections [1]-[3] ran. DOTCL_CI=1 makes this a failure."
     unzip -Z1 "$pkg" | grep -q "/dotcl.user.fasl$" \
       || note "a pack without a ReadyToRun image dropped the fasl too"
   else
@@ -331,11 +336,9 @@ EOF
     --system packrep --id packrep --command packrep --version 0.0.1 \
     --dotcl-version "$ver" --from "$FROM" --rids any -o "$WORK/out-$d" >/dev/null 2>&1 \
     || note "packing packrep from $d failed"
-  python3 -c "
-import sys, zipfile
-z = zipfile.ZipFile(sys.argv[1])
-n = [x for x in z.namelist() if x.endswith('dotcl.user.fasl')][0]
-open(sys.argv[2], 'wb').write(z.read(n))" "$WORK/out-$d/packrep.any.0.0.1.nupkg" "$WORK/$d.fasl" 2>/dev/null \
+  pkg="$WORK/out-$d/packrep.any.0.0.1.nupkg"
+  member=$(unzip -Z1 "$pkg" 2>/dev/null | grep 'dotcl\.user\.fasl$' | head -n 1)
+  { [ -n "$member" ] && unzip -p "$pkg" "$member" > "$WORK/$d.fasl" 2>/dev/null; } \
     || note "no dotcl.user.fasl in the package packed from $d"
 done
 if [ -f "$WORK/rep-a.fasl" ] && [ -f "$WORK/rep-b.fasl" ]; then

@@ -114,7 +114,7 @@
            ((block)
             (and (consp args) (symbolp (first args))
                  (consp (cdr args)) (null (cddr args))
-                 (not (%block-returns-to-p (first args) (cdr args)))
+                 (not (%may-exit-block-p (first args) (cdr args)))
                  (ev (second args))))
            ((progn)
             (and (= (length args) 1) (ev (first args))))
@@ -546,7 +546,11 @@
   (flet ((nonneg (x) (let ((r (expr-int-range x)))
                        (and r (>= (car r) 0) (range-fits-int64-p r)
                             (fixnum-exact-p x)))))
-    (cond ((nonneg b) b)
+    ;; Both operands non-negative: the result is below the smaller maximum, so a mask given
+    ;; first -- (logand 31 i) -- gets the same range as (logand i 31).
+    (cond ((and (nonneg a) (nonneg b))
+           (if (< (cdr (expr-int-range a)) (cdr (expr-int-range b))) a b))
+          ((nonneg b) b)
           ((nonneg a) a)
           (t nil))))
 
@@ -575,6 +579,18 @@
                      ,@(compile-as-long arg) (:stloc ,tb)
                      (:ldloc ,ta) (:ldloc ,tb) (:call ,entry)))))))
 
+(defun %checked-long-form-p (expr)
+  "True for (%CHECKED-LONG X), the form COMPILE-%AREF-SET-FORM wraps around a BLOCK stored into an
+   integer array: X compiled for a raw int64, a value that is no fixnum signalling the type error."
+  (and (consp expr) (eq (car expr) '%checked-long) (consp (cdr expr)) (null (cddr expr))))
+
+(defun %masked-long-form-p (expr)
+  "True for (%MASKED-LONG X MASK), the form COMPILE-%AREF-SET-FORM makes of a store of (LOGAND X MASK) into an
+   integer array whose elements hold every value of [0, MASK]: X is read as an object, whatever it is, and its
+   LOGAND with the literal MASK is the raw int64 stored (Runtime.LogandMaskL). X is never read as a long."
+  (and (consp expr) (eq (car expr) '%masked-long) (consp (cdr expr)) (consp (cddr expr)) (null (cdddr expr))
+       (integerp (caddr expr)) (<= 0 (caddr expr)) (< (caddr expr) (ash 1 62))))
+
 (defun %never-returns-form-p (form)
   "True for a call of ERROR: it leaves by a non-local exit, so an IF whose other arm
    has a type has that type."
@@ -586,8 +602,29 @@
   (and (consp expr) (eq (car expr) 'block)
        (consp (cdr expr)) (cadr expr) (symbolp (cadr expr))
        (consp (cddr expr)) (null (cdddr expr))
-       (not (%block-returns-to-p (cadr expr) (cddr expr)))
+       (not (%block-opaque-p expr))
+       (not (%may-exit-block-p (cadr expr) (cddr expr)))
        (caddr expr)))
+
+;; Defined in cil-forms.lisp, which is compiled after this file.
+(declaim (special *transparent-blocks*))
+
+(defun %compile-plain-block-as-long (expr)
+  "EXPR is (BLOCK NAME FORM) with no RETURN-FROM NAME in sight: FORM as a raw int64, without
+   the block. A macro in FORM can still expand into a RETURN-FROM to NAME; that is found while
+   FORM is compiled (the same *TRANSPARENT-BLOCKS* check the ordinary BLOCK uses), and the block is
+   then compiled with its binding."
+  (let* ((name (cadr expr))
+         (tag (list (quote #:transparent-block)))
+         (result (let ((*lexical-decl-frames* (%push-decl-frame :block (list name) nil))
+                       (*transparent-blocks*
+                         (cons (list* name tag (%block-identity name))
+                               *transparent-blocks*)))
+                   (catch tag (compile-as-long (caddr expr))))))
+    (if (eq result :transparent-block-aborted)
+        (progn (%note-block-opaque expr)
+               `(,@(compile-expr expr) (:unbox-fixnum)))
+        result)))
 
 (defun %char-code-of-form-p (expr)
   "T for (CHAR-CODE X), the CL function: its value is a fixnum in [0, 65535]
@@ -602,7 +639,7 @@
   (and (consp expr) (member (car expr) '(sbit bit)) (= (length expr) 3)
        (not (local-function-entry (car expr)))
        (not (macrolet-shadowed-p (car expr)))
-       (fixnum-typed-p (caddr expr))))
+       (fixnum-long-lowerable-p (caddr expr))))
 
 (defun %long-assignment-parts (expr)
   "For EXPR = (SETQ V E), (INCF V [N]) or (DECF V [N]) on a variable V held in an Int64 slot:
@@ -622,10 +659,62 @@
                    (values v `(,(if (eq (car expr) 'incf) '+ '-) ,v
                                ,(if (cddr expr) (caddr expr) 1)))))))))
 
+(defvar *int-assumed* nil
+  "Variables a LET being asked about as a float (%FLOAT-LET-VALUE-P) declares FIXNUM: the LET is
+   not compiled yet, so they are not locals, but they will be.")
+
+(defun %int-arith-tree-p (expr &optional (depth 0))
+  "True when EXPR is a +, - or * tree (at most 6 deep) whose every leaf is an exact fixnum or an int64 literal:
+   its value is an integer, though not necessarily a fixnum (the sum or product may leave int64)."
+  (and (< depth 6)
+       (let ((e (%spec-strip expr)))
+         (cond ((integerp e) (<= +int64-min+ e +int64-max+))
+               ((%spec-op e) (let ((op (%spec-op e)))
+                               (and (%int-arith-tree-p (second op) (1+ depth))
+                                    (%int-arith-tree-p (third op) (1+ depth)))))
+               (t (fixnum-exact-p e))))))
+
+(defun %mod-of-int-tree-p (expr)
+  "EXPR = (MOD|REM TREE B) with TREE a + / - / * tree of exact fixnums (not itself a fixnum) and B an exact fixnum: the
+   result is a fixnum (|r| < |B|) whatever TREE's size, so it is computed as TRY-COMPILE-SPEC-MOD-LONG does."
+  (and (consp expr) (= (length expr) 3) (member (car expr) '(mod rem))
+       (not (local-function-entry (car expr))) (not (macrolet-shadowed-p (car expr)))
+       (fixnum-exact-p (caddr expr))
+       (%spec-op (cadr expr))
+       (not (fixnum-exact-p (cadr expr)))
+       (%int-arith-tree-p (cadr expr))))
+
 (defun fixnum-typed-p (expr)
   "Return T if EXPR is statically known to produce a Fixnum value; see
    %FIXNUM-TYPED-P."
   (%int-type-memoized :fixnum expr #'%fixnum-typed-p))
+
+(defun %long-gcd-form-p (expr)
+  "EXPR is (gcd X Y) of two exact fixnums, neither of which can be the most negative int64."
+  (and (consp expr) (= (length expr) 3) (eq (car expr) 'gcd)
+       (not (local-function-entry 'gcd))
+       (fixnum-exact-p (cadr expr)) (fixnum-exact-p (caddr expr))
+       (let ((ra (expr-int-range (cadr expr))) (rb (expr-int-range (caddr expr))))
+         (and ra rb (> (car ra) +int64-min+) (> (car rb) +int64-min+)))))
+
+(defun %integer-length-of-bounded-p (expr)
+  "EXPR is (INTEGER-LENGTH X) or (LOGCOUNT X) where X is not an exact fixnum but has a proven range that
+   keeps it within 200 bits: the answer is a small non-negative fixnum, and the second value is the most it
+   can be (the larger bit length of the range's ends)."
+  (and (consp expr) (= (length expr) 2)
+       (member (car expr) '(logcount integer-length))
+       (not (local-function-entry (car expr)))
+       (not (fixnum-exact-p (cadr expr)))
+       (not (%u64-bits-operand-p (cadr expr)))
+       (let ((r (or (expr-int-range (cadr expr))
+                    ;; a variable declared an integer type of its own (an (unsigned-byte 64) parameter)
+                    (let ((x (cadr expr)))
+                      (and (symbolp x) x (not (keywordp x)) (boundp '*cstate*) (lookup-local x)
+                           (not (special-var-p x))
+                           (let ((ty (%lexical-declared-type x)))
+                             (and ty (declared-integer-range ty))))))))
+         (and r (<= (integer-length (car r)) 200) (<= (integer-length (cdr r)) 200)
+              (values t (max (integer-length (car r)) (integer-length (cdr r))))))))
 
 (defun %fixnum-typed-p (expr)
   "Return T if EXPR is statically known to produce a Fixnum value.
@@ -639,6 +728,14 @@
   (setf expr (fold-typed-operand expr))
   (cond
     ((integerp expr) (<= +int64-min+ expr +int64-max+))
+    ((and *int-assumed* (symbolp expr) expr (member expr *int-assumed* :test #'eq)) t)
+    ((%shiftf-fixnum-step-p expr) t)
+    ;; (PROG1 X E...) and (PROGN E... X) with X a fixnum: the value is X's, the other forms run for effect.
+    ((%effect-value-form expr) t)
+    ;; (%CHECKED-LONG X): X leaves as a raw int64 whose non-fixnum values signal the type error
+    ;; (see COMPILE-%AREF-SET-FORM).
+    ((%checked-long-form-p expr) t)
+    ((%masked-long-form-p expr) t)
     ((%rotate-byte-32-long-p expr) t)
     ((%u64-local-field expr) t)
     ;; Direct Int64 local in native function body: already long, no unbox needed
@@ -738,13 +835,14 @@
     ((and (consp expr) (= (length expr) 2)
           (eq (car expr) 'abs)
           (not (local-function-entry 'abs))
-          (fixnum-typed-p (cadr expr))
+          ;; ABS and SIGNUM read the sign: the operand has to be its exact value, not its low 64 bits.
+          (fixnum-exact-p (cadr expr))
           (or *fixnum-wrap-licensed* (expr-int-range expr)))
      t)
     ((and (consp expr) (= (length expr) 2)
           (eq (car expr) 'signum)
           (not (local-function-entry 'signum))
-          (fixnum-typed-p (cadr expr)))
+          (fixnum-exact-p (cadr expr)))
      t)
     ((and (consp expr) (= (length expr) 2)
           (eq (car expr) 'isqrt)
@@ -752,6 +850,18 @@
           (fixnum-exact-p (cadr expr))
           (let ((r (expr-int-range (cadr expr)))) (and r (>= (car r) 0))))
      t)
+    ;; (logcount X) and (integer-length X) of a fixnum are small non-negative integers.
+    ((and (consp expr) (= (length expr) 2)
+          (member (car expr) '(logcount integer-length))
+          (not (local-function-entry (car expr)))
+          (or (fixnum-exact-p (cadr expr)) (%u64-bits-operand-p (cadr expr))))
+     t)
+    ;; So are those of an integer whose range is proven to be narrow (an (unsigned-byte 64) held as an object).
+    ((%integer-length-of-bounded-p expr)
+     t)
+    ;; (gcd X Y) of two fixnums is a fixnum unless it is 2^63, which needs the most negative
+    ;; int64 as an operand; the ranges rule that out.
+    ((%long-gcd-form-p expr) t)
     ;; %dotimes-1+: dotimes-emitted increment whose result is asserted to fit
     ;; int64 (counter < limit at the increment site), fixnum-typed like 1+.
     ((and (consp expr) (= (length expr) 2)
@@ -795,6 +905,8 @@
           (fixnum-exact-p (cadr expr))
           (fixnum-exact-p (caddr expr)))
      t)
+    ;; (mod|rem TREE B), TREE a sum, difference or product of fixnums that may leave int64.
+    ((%mod-of-int-tree-p expr) t)
     ;; (floor X d) / (truncate X d) with a constant divisor whose quotient the
     ;; range proof keeps in int64: the first value, computed raw (COMPILE-AS-
     ;; LONG). The FLOOR handler still builds both values where both are wanted.
@@ -905,6 +1017,7 @@
     ;; A call to a function whose ftype promises an integer result that fits
     ;; int64: FIXNUM, or a narrower integer type such as (UNSIGNED-BYTE 32).
     ((call-int-return-range expr) t)
+    ((%typed-call-raw-result-p expr :long) t)
     (t nil)))
 
 (defvar *long-simple-memo* nil
@@ -1029,14 +1142,57 @@
                      (member (car (cadr spec)) '(32 64)) (eql (cdr (cadr spec)) 0))
                 (car (cadr spec)))))))
 
+(defun %rotate-idiom-32-parts (expr)
+  "(COUNT VALUE) when EXPR is the portable 32-bit left rotate
+   (LOGIOR (LDB (BYTE 32 0) (ASH V S)) (ASH V (- S 32))): V a local, S a local or
+   an integer. The count's range is checked by the caller. Else NIL."
+  (flet ((plain (s) (and (symbolp s) (not (local-function-entry s)) (not (macrolet-shadowed-p s))))
+         (masked (x)
+           ;; (ldb (byte 32 0) X) or (logand X #xFFFFFFFF), X or the mask first: X.
+           (cond ((and (consp x) (eq (car x) 'ldb) (= (length x) 3)
+                       (not (local-function-entry 'ldb)) (not (local-function-entry 'byte))
+                       (consp (cadr x)) (eq (car (cadr x)) 'byte) (= (length (cadr x)) 3)
+                       (eql (second (cadr x)) 32) (eql (third (cadr x)) 0))
+                  (caddr x))
+                 ((and (consp x) (eq (car x) 'logand) (= (length x) 3)
+                       (not (local-function-entry 'logand)))
+                  (cond ((eql (caddr x) #xFFFFFFFF) (cadr x))
+                        ((eql (cadr x) #xFFFFFFFF) (caddr x)))))))
+    (and (consp expr) (eq (car expr) 'logior) (= (length expr) 3)
+         (not (local-function-entry 'logior)) (not (local-function-entry 'ash))
+         (not (macrolet-shadowed-p 'logior)) (not (macrolet-shadowed-p 'ash))
+         (loop for (a b) in (list (list (cadr expr) (caddr expr)) (list (caddr expr) (cadr expr)))
+               do (let ((l (masked a)))
+                    (when (and (consp l) (eq (car l) 'ash) (= (length l) 3)
+                               (consp b) (eq (car b) 'ash) (= (length b) 3)
+                               (symbolp (cadr l)) (cadr l) (eq (cadr l) (cadr b))
+                               (not (keywordp (cadr l))))
+                      (let ((s (caddr l)) (r (caddr b)))
+                        (when (or (and (integerp s) (integerp r) (<= 0 s 32) (= r (- s 32)))
+                                  (and (plain s) (consp r) (eq (car r) '-) (= (length r) 3)
+                                       (eq (cadr r) s) (eql (caddr r) 32)
+                                       (not (local-function-entry '-))))
+                          (return (list s (cadr l)))))))))))
+
+(defun %rotate-32-parts (expr)
+  "(COUNT VALUE) for a rotate of a 32-bit word by an exact count: the contrib's
+   ROTATE-BYTE of (BYTE 32 0), or the portable LOGIOR / LDB / ASH spelling of it."
+  (cond ((eql (%rotate-byte-width expr) 32) (list (second expr) (fourth expr)))
+        (t (let ((p (%rotate-idiom-32-parts expr)))
+             (and p
+                  (let ((r (expr-int-range (first p))))
+                    (and r (>= (car r) 0) (<= (cdr r) 32)))
+                  p)))))
+
 (defun %rotate-byte-32-long-p (expr)
   "True when EXPR rotates a 32-bit field holding a value proven to lie in
    [0, 2^32) by an exact integer count: an int64 computation."
-  (and (eql (%rotate-byte-width expr) 32)
-       (fixnum-exact-p (second expr))
-       (fixnum-exact-p (fourth expr))
-       (let ((r (expr-int-range (fourth expr))))
-         (and r (>= (car r) 0) (<= (cdr r) #xFFFFFFFF)))))
+  (let ((parts (%rotate-32-parts expr)))
+    (and parts
+         (fixnum-exact-p (first parts))
+         (fixnum-exact-p (second parts))
+         (let ((r (expr-int-range (second parts))))
+           (and r (>= (car r) 0) (<= (cdr r) #xFFFFFFFF))))))
 
 (defun %u64-local-field (expr)
   "(KEY SHIFT . MASK) when EXPR is (LDB (BYTE S P) X), or the LOGAND / ASH form
@@ -1058,10 +1214,11 @@
 
 (defun compile-rotate-byte-32-long (expr)
   (let ((tc (gen-local "ROTC")) (tx (gen-local "ROTX"))
+        (parts (%rotate-32-parts expr))
         (*in-tail-position* nil) (*in-mv-context* nil))
     `((:declare-local ,tc "Int64") (:declare-local ,tx "Int64")
-      ,@(compile-as-long (second expr)) (:stloc ,tc)
-      ,@(compile-as-long (fourth expr)) (:stloc ,tx)
+      ,@(compile-as-long (first parts)) (:stloc ,tc)
+      ,@(compile-as-long (second parts)) (:stloc ,tx)
       (:ldloc ,tx) (:ldloc ,tc) (:call "Runtime.RotateLeft32"))))
 
 ;;; ------------------------------------------------------------
@@ -1226,7 +1383,7 @@
                        (consp blk) (eq (car blk) 'block)
                        (consp (cdr blk)) (symbolp (cadr blk))
                        (consp (cddr blk)) (null (cdddr blk))
-                       (not (%block-returns-to-p (cadr blk) (cddr blk))))
+                       (not (%may-exit-block-p (cadr blk) (cddr blk))))
               (list bindings (cadr blk) (caddr blk) (butlast forms)))))))))
 
 (defun %u64-checked-params (decls)
@@ -1555,6 +1712,13 @@
          (and ty (%u64-value-type-p ty)))
        (struct-slot-ref expr)))
 
+(defun %u64-plan-word-leaf-p (node)
+  "True when NODE is an element of an (unsigned-byte 64) array or a local
+   holding such a word."
+  (and (eq (car node) :leaf)
+       (let ((e (assoc (second node) *u64-leaves*)))
+         (and e (eq (second e) :bits) (not (fifth e))))))
+
 (defun %u64-plan-bound (node)
   "An upper bound on the value of NODE, a plan asked for :exact, known to lie
    in [0, bound]; NIL when none is known beyond [0, 2^64)."
@@ -1575,8 +1739,13 @@
                        (1- (ash 1 (max (integer-length ba) (integer-length bb)))))))
     (:shl (let ((ba (%u64-plan-bound (second node))))
             (and ba (ash ba (third node)))))
-    (:shr (ash (or (%u64-plan-bound (second node)) +u64-mask+)
-               (- (min 64 (third node)))))
+    ;; The operand of a right shift is exact only where its guard holds: an
+    ;; operand that turns out not to be a word takes the generic path, whose
+    ;; result can be any size. Only an operand that is always a word may be
+    ;; assumed one.
+    (:shr (let ((b (or (%u64-plan-bound (second node))
+                       (and (%u64-plan-word-leaf-p (second node)) +u64-mask+))))
+            (and b (ash b (- (min 64 (third node)))))))
     (:mod (1- (ash 1 (third node))))
     ((:add :sub :mul :not :shlv :shrv :rotl :sext32 :mulhi :mulhis :mfield) nil)))
 
@@ -1902,11 +2071,14 @@
 (defun %u64-plan-mfield (expr)
   (multiple-value-bind (v size) (%mfield-parts expr)
     (when v
-      (let* ((saved *u64-leaves*)
-             (a (u64-plan v :mod)))
-        (if (and a (not *u64-in-inline-body*))
-            (list :mfield a (%u64-leaf size :long nil))
-            (progn (setf *u64-leaves* saved) nil))))))
+      (unless *u64-in-inline-body*
+        ;; The operands are evaluated in the order of the leaves: SIZE is written first.
+        (let* ((saved *u64-leaves*)
+               (s (%u64-leaf size :long nil))
+               (a (u64-plan v :mod)))
+          (if a
+              (list :mfield a s)
+              (progn (setf *u64-leaves* saved) nil)))))))
 
 (defun try-compile-mfield (expr)
   "EXPR, a variable-size MASK-FIELD (see %MFIELD-PARTS), computed in the 64-bit lane: the
@@ -2020,6 +2192,15 @@
       (and (symbolp expr) expr (not (keywordp expr))
            (not (nth-value 1 (lookup-symbol-macro expr))))))
 
+(defun %spec-total-fixnum-p (expr &optional (depth 0))
+  "True when EXPR is bit or arithmetic on variables and integers that the compiler proves a fixnum: evaluating it
+   signals nothing and assigns nothing, so it may be evaluated before an operation written in front of it."
+  (and (consp expr) (< depth 4)
+       (member (car expr) '(logand logior logxor lognot ash 1+ 1- + - * min max abs))
+       (not (local-function-entry (car expr))) (not (macrolet-shadowed-p (car expr)))
+       (fixnum-typed-p expr)
+       (every (lambda (a) (or (integerp a) (%spec-pure-p a) (%spec-total-fixnum-p a (1+ depth)))) (cdr expr))))
+
 (defun %spec-plan (expr after-op root)
   "The tree of EXPR, or NIL. AFTER-OP: an operation precedes EXPR in evaluation
    order, so EXPR must not have side effects (the generic path would have
@@ -2039,7 +2220,7 @@
                 ;; front of it. That could only change which error is signalled first,
                 ;; and an operation whose operands are all raw int64 (fixnum-typed) signals
                 ;; none: an overflow makes a bignum, as the generic path does.
-                ((and after-op (not (%spec-pure-p x))
+                ((and after-op (not (%spec-pure-p x)) (not (%spec-total-fixnum-p x))
                       (notevery (lambda (l) (eq (second l) :long)) *spec-leaves*))
                  nil)
                 ((> (length *spec-leaves*) 8) nil)
@@ -2079,6 +2260,23 @@
                           (:stloc ,tmp) (:ldloc ,tmp) (:ldc-i8 ,+int64-min+) (:beq ,slow))
                         `((:ldloc ,tmp)))))))))
 
+(defun %spec-plain-bound (node)
+  "An upper bound of the magnitude of NODE's value when every leaf is an integer in [0, 2^31), or NIL
+   when a constant is not small."
+  (ecase (car node)
+    (:const (and (< (abs (second node)) (ash 1 31)) (abs (second node))))
+    (:leaf (ash 1 31))
+    (:node (let ((a (%spec-plain-bound (third node))) (b (%spec-plain-bound (fourth node))))
+             (and a b (ecase (second node) ((:add :sub) (+ a b)) (:mul (* a b))))))))
+
+(defun %spec-plain (node)
+  "NODE computed with plain int64 instructions, for leaves the caller has shown small."
+  (ecase (car node)
+    (:const `((:ldc-i8 ,(second node))))
+    (:leaf `((:ldloc ,(second node))))
+    (:node `(,@(%spec-plain (third node)) ,@(%spec-plain (fourth node))
+             (,(ecase (second node) (:add :add) (:sub :sub) (:mul :mul)))))))
+
 (defun %spec-generic (node)
   (ecase (car node)
     (:const `((:ldc-i8 ,(second node)) (:call "Fixnum.Make")))
@@ -2090,6 +2288,7 @@
                        (:add "Runtime.Add") (:sub "Runtime.Subtract")
                        (:mul "Runtime.Multiply")))))))
 
+(defvar *slot-init-checked*)
 (defvar *spec-slow-unbox* '(:unbox-fixnum)
   "The instruction that turns the generic slow path's boxed result into the raw int64
    TRY-COMPILE-SPEC-ARITH leaves under WANT-LONG. An array subscript binds it to
@@ -2106,11 +2305,11 @@
   (let* ((*spec-leaves* nil)
          (op (%spec-op expr))
          (plan (and op
-                    (or divisor (%spec-op (second op)) (%spec-op (third op)))
+                    (or divisor want-long (%spec-op (second op)) (%spec-op (third op)))
                     (let ((*int-type-memo* (or *int-type-memo* (make-hash-table :test 'eq))))
                       (%spec-plan expr nil t)))))
     (when (and plan (eq (car plan) :node)
-               (or divisor (eq (car (third plan)) :node) (eq (car (fourth plan)) :node))
+               (or divisor want-long (eq (car (third plan)) :node) (eq (car (fourth plan)) :node))
                (<= (length *spec-leaves*) 8)
                (not (fixnum-typed-p expr)))
       (let ((leaves (reverse *spec-leaves*))
@@ -2124,11 +2323,27 @@
                                  (let ((*in-tail-position* nil) (*in-mv-context* nil))
                                    (compile-expr x)))
                            (:stloc ,l)))
+          ;; The divisor is evaluated (after the dividend's leaves, as CL orders it) and stored before
+          ;; any jump to SLOW: the slow path reads it.
+          ,@(when divisor
+              `((:declare-local ,divl "Int64") ,@(compile-as-long (second divisor)) (:stloc ,divl)))
           ,@(loop for (l kind) in leaves
                   unless (eq kind :long)
                     append `((:ldloc ,l) (:call "Runtime.IsFixnumObject") (:brfalse ,slow)))
-          ,@(when divisor
-              `((:declare-local ,divl "Int64") ,@(compile-as-long (second divisor)) (:stloc ,divl)))
+          ;; Every leaf a raw int64 and the whole tree, for leaves in [0, 2^31), inside int64: one test of the
+          ;; leaves together and the plain instructions, with none of the overflow checks (an array subscript
+          ;; such as (+ (* i n) k) in a loop).
+          ,@(when (and want-long (not divisor)
+                       (every (lambda (l) (eq (second l) :long)) leaves)
+                       (let ((b (%spec-plain-bound plan))) (and b (< b (ash 1 63)))))
+              (let ((mid (gen-label "SPMID")))
+                `(,@(loop for (l) in leaves
+                          for first = t then nil
+                          append `((:ldloc ,l) ,@(unless first '((:or)))))
+                  (:ldc-i4 31) (:shr-un) (:brtrue ,mid)
+                  ,@(%spec-plain plan)
+                  (:br ,done)
+                  (:label ,mid))))
           ,@(cond (divisor
                    (multiple-value-bind (code load) (%spec-fast plan slow nil)
                      `(,@code ,@load (:ldloc ,divl)
@@ -2143,8 +2358,198 @@
           ,@(when divisor
               `((:ldloc ,divl) (:call "Fixnum.Make")
                 (:call ,(if (eq (first divisor) 'mod) "Runtime.Mod" "Runtime.Rem"))))
-          ,@(when (or want-long divisor) (list *spec-slow-unbox*))
+          ,@(when (or want-long divisor)
+              (list (if (and *slot-init-checked* (equal *spec-slow-unbox* (quote (:unbox-fixnum))))
+                        (quote (:call "Runtime.UnboxFixnumChecked"))
+                        *spec-slow-unbox*)))
           (:label ,done))))))
+
+;;; (MAX A B) / (MIN A B) of integer expressions: each of A and B is a fixnum or a +, -, * tree over
+;;; fixnums (the spec plan above); the intermediates are int64 with an overflow check and the result
+;;; is the larger / smaller as an int64. An intermediate that overflows takes the generic path for the
+;;; whole form, so a bignum operand that MAX / MIN would have dropped is dropped as before; a bignum
+;;; result is then no fixnum, and the unbox reports it (the store into a fixnum array would).
+
+(defun %spec-minmax-parts (expr)
+  "(OP A B) for EXPR a two-operand MAX or MIN (not shadowed), else NIL."
+  (let ((e (%spec-strip expr)))
+    (when (and (consp e) (member (car e) '(max min)) (consp (cdr e)) (consp (cddr e)) (null (cdddr e))
+               (not (local-function-entry (car e)))
+               (not (macrolet-shadowed-p (car e))))
+      (list (car e) (cadr e) (caddr e)))))
+
+(defun %spec-minmax-operand-ok-p (x)
+  (or (fixnum-typed-p x) (checked-long-arith-p x)))
+
+(defun %spec-minmax-lowerable-p (expr)
+  "EXPR is a MAX / MIN of two operands the spec plan computes on int64 (each a fixnum or a checked-arithmetic tree)."
+  (let ((p (%spec-minmax-parts expr)))
+    (and p (%spec-minmax-operand-ok-p (second p)) (%spec-minmax-operand-ok-p (third p))
+         (not (and (fixnum-typed-p (second p)) (fixnum-typed-p (third p)))))))
+
+(defun try-compile-spec-minmax (expr)
+  "EXPR, a MAX / MIN of two integer operands (%SPEC-MINMAX-LOWERABLE-P), as a raw int64: the operands on int64
+   with an overflow check, Math.Max / Min of the two; the generic path when an intermediate overflows,
+   whose result is unboxed with the type error of a fixnum declaration. NIL when the form is not of that shape."
+  (let ((p (and (%spec-minmax-lowerable-p expr) (%spec-minmax-parts expr))))
+    (when p
+      (let* ((*spec-leaves* nil)
+             (plan-a (let ((*int-type-memo* (or *int-type-memo* (make-hash-table :test 'eq))))
+                       (%spec-plan (second p) nil t)))
+             (plan-b (and plan-a
+                          (let ((*int-type-memo* (or *int-type-memo* (make-hash-table :test 'eq))))
+                            (%spec-plan (third p) (eq (car plan-a) :node) t)))))
+        (when (and plan-a plan-b (<= (length *spec-leaves*) 8))
+          (let ((leaves (reverse *spec-leaves*))
+                (slow (gen-label "SMSLOW"))
+                (done (gen-label "SMDONE")))
+            `(,@(loop for (l kind x) in leaves
+                      append `((:declare-local ,l ,(if (eq kind :long) "Int64" "LispObject"))
+                               ,@(if (eq kind :long)
+                                     (compile-as-long x)
+                                     (let ((*in-tail-position* nil) (*in-mv-context* nil))
+                                       (compile-expr x)))
+                               (:stloc ,l)))
+              ,@(loop for (l kind) in leaves
+                      unless (eq kind :long)
+                        append `((:ldloc ,l) (:call "Runtime.IsFixnumObject") (:brfalse ,slow)))
+              ,@(multiple-value-bind (ca la) (%spec-fast plan-a slow nil)
+                  (multiple-value-bind (cb lb) (%spec-fast plan-b slow nil)
+                    `(,@ca ,@cb ,@la ,@lb
+                      (:call ,(if (eq (first p) 'max) "Math.MaxLong" "Math.MinLong")))))
+              (:br ,done)
+              (:label ,slow)
+              ,@(%spec-generic plan-a)
+              ,@(%spec-generic plan-b)
+              (:call ,(if (eq (first p) 'max) "Runtime.Max" "Runtime.Min"))
+              (:call "Runtime.UnboxFixnumChecked")
+              (:label ,done))))))))
+
+(defun %spec-int-operand-p (x)
+  "X, a tree of +, - and * over fixnum-typed operands that is not itself provably a fixnum: an
+   integer (a bignum when the int64 overflows) which a double-float operation converts, as the
+   contagion rule does. Such an operand is typed by what it makes, a double after the conversion."
+  (and (consp x)
+       (not (%mentions-assumed-p x *int-assumed*))
+       (let ((*spec-leaves* nil)
+             (*int-type-memo* (or *int-type-memo* (make-hash-table :test 'eq))))
+         (let ((plan (%spec-plan x nil t)))
+           (and plan (eq (car plan) :node)
+                (<= (length *spec-leaves*) 8)
+                (every (lambda (l) (eq (second l) :long)) *spec-leaves*)
+                (not (fixnum-typed-p x)))))))
+
+(defun try-compile-spec-arith-double (expr)
+  "EXPR, a %SPEC-INT-OPERAND-P tree, as a raw r8: computed on int64 and converted when nothing
+   overflows, else computed generically (a bignum is possible) and converted the way the
+   generic arithmetic converts it."
+  (let* ((*spec-leaves* nil)
+         (plan (let ((*int-type-memo* (or *int-type-memo* (make-hash-table :test 'eq))))
+                 (%spec-plan expr nil t)))
+         (leaves (reverse *spec-leaves*))
+         (slow (gen-label "SPDSLOW"))
+         (done (gen-label "SPDDONE")))
+    `(,@(loop for (l nil x) in leaves
+              append `((:declare-local ,l "Int64") ,@(compile-as-long x) (:stloc ,l)))
+      ,@(multiple-value-bind (code load) (%spec-fast plan slow nil)
+          `(,@code ,@load (:conv-r8)))
+      (:br ,done)
+      (:label ,slow)
+      ,@(%spec-generic plan)
+      (:call "Runtime.RealToDouble")
+      (:label ,done))))
+
+(defun try-compile-spec-mod-object (expr)
+  "EXPR = (MOD|REM A B) with A a nested +, - or * whose operands are not all known to be fixnums: when each operand
+   (and B) is a fixnum at run time, the sum is taken on int64 with an overflow check and the remainder with it, and
+   only the remainder is boxed (a cached Fixnum when small); otherwise the generic operations on the boxed values
+   (so a bignum, a float, a ratio or a non-number is treated as it always was, and an overflow takes the generic sum).
+   Leaves the boxed value; or NIL."
+  (when (and (consp expr) (member (car expr) '(mod rem)) (= (length expr) 3)
+             (not (local-function-entry (car expr))) (not (macrolet-shadowed-p (car expr)))
+             (%spec-op (cadr expr))
+             (not (fixnum-typed-p (cadr expr))))
+    (let* ((*spec-leaves* nil)
+           (a (cadr expr)) (b (caddr expr))
+           (plan (let ((*int-type-memo* (or *int-type-memo* (make-hash-table :test 'eq))))
+                   (%spec-plan a nil t))))
+      (when (and plan (eq (car plan) :node) (<= (length *spec-leaves*) 7))
+        (let* ((leaves (reverse *spec-leaves*))
+               (slow (gen-label "SMSLOW")) (done (gen-label "SMDONE"))
+               (dl (gen-local "SMD")) (dlong (fixnum-typed-p b))
+               (mod-p (eq (car expr) 'mod)))
+          `(,@(loop for (l kind x) in leaves
+                    append `((:declare-local ,l ,(if (eq kind :long) "Int64" "LispObject"))
+                             ,@(if (eq kind :long)
+                                   (compile-as-long x)
+                                   (let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr x)))
+                             (:stloc ,l)))
+            (:declare-local ,dl ,(if dlong "Int64" "LispObject"))
+            ,@(if dlong
+                  (compile-as-long b)
+                  (let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr b)))
+            (:stloc ,dl)
+            ,@(loop for (l kind) in leaves
+                    unless (eq kind :long)
+                      append `((:ldloc ,l) (:call "Runtime.IsFixnumObject") (:brfalse ,slow)))
+            ,@(unless dlong `((:ldloc ,dl) (:call "Runtime.IsFixnumObject") (:brfalse ,slow)))
+            ,@(multiple-value-bind (code load) (%spec-fast plan slow nil) `(,@code ,@load))
+            ,@(if dlong `((:ldloc ,dl)) `((:ldloc ,dl) (:unbox-fixnum)))
+            (:call ,(if mod-p "Runtime.ModFixnumL" "Runtime.RemFixnumL"))
+            (:call "Fixnum.Make")
+            (:br ,done)
+            (:label ,slow)
+            ,@(%spec-generic plan)
+            ,@(if dlong `((:ldloc ,dl) (:call "Fixnum.Make")) `((:ldloc ,dl)))
+            (:call ,(if mod-p "Runtime.Mod" "Runtime.Rem"))
+            (:label ,done)))))))
+
+
+(defun try-compile-spec-quotient-object (expr)
+  "EXPR = (FLOOR|TRUNCATE|CEILING|ROUND A B), the first value wanted, with A a +, - or * tree that is not provably a fixnum:
+   when each operand (and B) is a fixnum at run time the tree is taken on int64 with an overflow check and the quotient with it
+   (the one quotient that does not fit, most-negative / -1, becomes a bignum, a zero divisor signals DIVISION-BY-ZERO), and only
+   the quotient is boxed; otherwise the generic operations on the boxed values (a bignum, a ratio, a float, a non-number, or a tree
+   that overflows, is treated as it always was). Leaves the boxed value; or NIL."
+  (when (and (consp expr) (member (car expr) '(floor truncate ceiling round)) (= (length expr) 3)
+             (not (local-function-entry (car expr))) (not (macrolet-shadowed-p (car expr)))
+             (%spec-op (cadr expr))
+             (not (fixnum-typed-p (cadr expr))))
+    (let* ((*spec-leaves* nil)
+           (a (cadr expr)) (b (caddr expr))
+           (plan (let ((*int-type-memo* (or *int-type-memo* (make-hash-table :test 'eq))))
+                   (%spec-plan a nil t))))
+      (when (and plan (eq (car plan) :node) (<= (length *spec-leaves*) 7))
+        (let* ((leaves (reverse *spec-leaves*))
+               (slow (gen-label "SQSLOW")) (done (gen-label "SQDONE"))
+               (dl (gen-local "SQD")) (dlong (fixnum-typed-p b))
+               (op (car expr)))
+          `(,@(loop for (l kind x) in leaves
+                    append `((:declare-local ,l ,(if (eq kind :long) "Int64" "LispObject"))
+                             ,@(if (eq kind :long)
+                                   (compile-as-long x)
+                                   (let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr x)))
+                             (:stloc ,l)))
+            (:declare-local ,dl ,(if dlong "Int64" "LispObject"))
+            ,@(if dlong
+                  (compile-as-long b)
+                  (let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr b)))
+            (:stloc ,dl)
+            ,@(loop for (l kind) in leaves
+                    unless (eq kind :long)
+                      append `((:ldloc ,l) (:call "Runtime.IsFixnumObject") (:brfalse ,slow)))
+            ,@(unless dlong `((:ldloc ,dl) (:call "Runtime.IsFixnumObject") (:brfalse ,slow)))
+            ,@(multiple-value-bind (code load) (%spec-fast plan slow nil) `(,@code ,@load))
+            ,@(if dlong `((:ldloc ,dl)) `((:ldloc ,dl) (:unbox-fixnum)))
+            (:call ,(ecase op (floor "Runtime.FloorFixnumBoxed") (truncate "Runtime.TruncateFixnumBoxed")
+                      (ceiling "Runtime.CeilingFixnumBoxed") (round "Runtime.RoundFixnumBoxed")))
+            (:br ,done)
+            (:label ,slow)
+            ,@(%spec-generic plan)
+            ,@(if dlong `((:ldloc ,dl) (:call "Fixnum.Make")) `((:ldloc ,dl)))
+            (:call ,(ecase op (floor "Runtime.FloorOpPrimary") (truncate "Runtime.TruncateOpPrimary")
+                      (ceiling "Runtime.CeilingOpPrimary") (round "Runtime.RoundOpPrimary")))
+            (:label ,done)))))))
 
 (defun try-compile-spec-mod-long (expr)
   "EXPR = (MOD|REM A B) with A a nested +, - or * that is not provably a fixnum and B fixnum-typed:
@@ -2154,6 +2559,108 @@
              (not (macrolet-shadowed-p (car expr)))
              (fixnum-typed-p (caddr expr)))
     (try-compile-spec-arith (cadr expr) t (list (car expr) (caddr expr)))))
+
+;;; (LOGAND MASK E) with a literal non-negative MASK and an E of LOGIOR / LOGXOR / LOGAND / ASH over fixnums where an
+;;; ASH has an operand of small range (a byte, a 16-bit word) and a count of unknown range, (ash byte n-bits):
+;;; the raw 64-bit shift is exact when the count is in [0, 62 - width] (left) or [-63, -1] (right), so each such ASH is
+;;; computed raw behind a range test of its count, and the whole tree stays on int64. A count outside both ranges takes
+;;; the generic tree on the boxed values (Runtime.Ash and friends, so a bignum or a huge count means what it always did)
+;;; and its LOGAND with MASK. The operands are evaluated once, in order, before either path.
+
+(defun %sa-width (x)
+  "The number of bits whose signed range holds every value of the fixnum expression X, or NIL when its range is not known
+   or is wider than 61 bits."
+  (let ((r (expr-int-range x)))
+    (and r (integerp (car r)) (integerp (cdr r))
+         (let ((k (max (integer-length (car r)) (integer-length (cdr r)))))
+           (and (<= k 61) k)))))
+
+(defun %sa-plan (e)
+  "The tree of E as (:ASH XLEAF NLEAF K) / (:OP FN A B) / (:LEAF EXPR), or NIL. LEAVES collects the operand expressions."
+  (let ((e (%spec-strip e)))
+    (cond
+      ((and (consp e) (eq (car e) 'ash) (= (length e) 3) (not (local-function-entry 'ash)) (not (macrolet-shadowed-p 'ash))
+            (not (integerp (caddr e))) (fixnum-typed-p (cadr e)) (fixnum-typed-p (caddr e))
+            (not (%ash-count-range-within (caddr e) -63 63))
+            (%sa-width (cadr e)))
+       (list :ash (cadr e) (caddr e) (%sa-width (cadr e))))
+      ((and (consp e) (member (car e) '(logior logxor logand)) (= (length e) 3)
+            (not (local-function-entry (car e))) (not (macrolet-shadowed-p (car e))))
+       (let* ((a (%sa-plan (cadr e))) (b (and a (%sa-plan (caddr e)))))
+         (and a b (list :op (car e) a b))))
+      ((fixnum-exact-p e) (list :leaf e))
+      (t nil))))
+
+(defun %sa-mentions-ash-p (e)
+  "True when the symbol ASH occurs anywhere in E (a cheap test before planning)."
+  (cond ((eq e 'ash) t)
+        ((and (consp e) (eq (car e) (quote quote))) nil)
+        ((consp e) (or (%sa-mentions-ash-p (car e)) (%sa-mentions-ash-p (cdr e))))
+        (t nil)))
+
+(defun %sa-has-ash-p (plan)
+  (case (car plan) (:ash t) (:op (or (%sa-has-ash-p (third plan)) (%sa-has-ash-p (fourth plan)))) (t nil)))
+
+(defun %sa-load-leaves (plan)
+  "Instructions that evaluate the operands of PLAN into Int64 locals, in order, and the plan with each operand
+   replaced by its local: (VALUES CODE NEW-PLAN)."
+  (ecase (car plan)
+    (:leaf (let ((l (gen-local "SAL")))
+             (values `((:declare-local ,l "Int64") ,@(compile-as-long (second plan)) (:stloc ,l)) (list :leaf l))))
+    (:ash (let ((lx (gen-local "SAX")) (ln (gen-local "SAN")))
+            (values `((:declare-local ,lx "Int64") ,@(compile-as-long (second plan)) (:stloc ,lx)
+                      (:declare-local ,ln "Int64") ,@(compile-as-long (third plan)) (:stloc ,ln))
+                    (list :ash lx ln (fourth plan)))))
+    (:op (multiple-value-bind (ca pa) (%sa-load-leaves (third plan))
+           (multiple-value-bind (cb pb) (%sa-load-leaves (fourth plan))
+             (values `(,@ca ,@cb) (list :op (second plan) pa pb)))))))
+
+(defun %sa-fast (plan slow)
+  "(VALUES CODE LOAD): CODE computes the ASH nodes of PLAN into temps (jumping to SLOW when a count is in neither
+   range), LOAD pushes the int64 value of the tree."
+  (ecase (car plan)
+    (:leaf (values nil `((:ldloc ,(second plan)))))
+    (:ash (let ((tmp (gen-local "SAT")) (left (gen-label "SALEFT")) (done (gen-label "SADONE")))
+            (values `((:declare-local ,tmp "Int64")
+                      (:ldloc ,(third plan)) (:ldc-i8 ,(1+ (- 62 (fourth plan)))) (:blt-un ,left)
+                      (:ldloc ,(third plan)) (:ldc-i8 63) (:add) (:ldc-i8 63) (:bge-un ,slow)
+                      (:ldloc ,(second plan)) (:ldloc ,(third plan)) (:neg) (:conv-i4) (:shr) (:stloc ,tmp)
+                      (:br ,done)
+                      (:label ,left)
+                      (:ldloc ,(second plan)) (:ldloc ,(third plan)) (:conv-i4) (:shl) (:stloc ,tmp)
+                      (:label ,done))
+                    `((:ldloc ,tmp)))))
+    (:op (multiple-value-bind (ca la) (%sa-fast (third plan) slow)
+           (multiple-value-bind (cb lb) (%sa-fast (fourth plan) slow)
+             (values `(,@ca ,@cb)
+                     `(,@la ,@lb (,(ecase (second plan) (logior :or) (logxor :xor) (logand :and))))))))))
+
+(defun %sa-generic (plan)
+  (ecase (car plan)
+    (:leaf `((:ldloc ,(second plan)) (:call "Fixnum.Make")))
+    (:ash `((:ldloc ,(second plan)) (:call "Fixnum.Make") (:ldloc ,(third plan)) (:call "Fixnum.Make") (:call "Runtime.Ash")))
+    (:op `(,@(%sa-generic (third plan)) ,@(%sa-generic (fourth plan))
+           (:call ,(ecase (second plan) (logior "Runtime.Logior2") (logxor "Runtime.Logxor2") (logand "Runtime.Logand2")))))))
+
+(defun try-compile-spec-ash-mask (expr)
+  "EXPR, (LOGAND MASK E) in the form described above, as a raw int64; or NIL."
+  (when (and (consp expr) (eq (car expr) 'logand) (= (length expr) 3)
+             (not (local-function-entry 'logand)) (not (macrolet-shadowed-p 'logand)))
+    (let* ((a (%spec-strip (cadr expr))) (b (%spec-strip (caddr expr)))
+           (mask (cond ((and (integerp a) (<= 0 a (1- (ash 1 62)))) a)
+                       ((and (integerp b) (<= 0 b (1- (ash 1 62)))) b)))
+           (e (and mask (if (eql mask a) b a)))
+           (plan (and e (%sa-mentions-ash-p e) (%sa-plan e))))
+      (when (and plan (%sa-has-ash-p plan))
+        (multiple-value-bind (code lplan) (%sa-load-leaves plan)
+          (let ((slow (gen-label "SASLOW")) (done (gen-label "SADONE2")))
+            (multiple-value-bind (fcode fload) (%sa-fast lplan slow)
+              `(,@code ,@fcode ,@fload (:ldc-i8 ,mask) (:and)
+                (:br ,done)
+                (:label ,slow)
+                ,@(%sa-generic lplan)
+                (:ldc-i8 ,mask) (:call "Runtime.LogandMaskL")
+                (:label ,done)))))))))
 
 (defun compile-guarded-long-bitop (fn a b)
   (let ((op (ecase fn (logand :and) (logior :or) (logxor :xor)))
@@ -2270,14 +2777,66 @@
                         (fixnum-typed-p a)))
                   (cdr e)))))
 
+(defun %hoisted-length-code (expr)
+  "For (LENGTH V) on a local whose element buffer is hoisted: code leaving the buffer's
+   length as a raw int64, else NIL."
+  (and (consp expr) (eq (car expr) 'length) (= (length expr) 2)
+       (not (local-function-entry 'length))
+       (let ((e (or (array-backing-entry (list 'aref (second expr) 0))
+                    ;; A simple string's char[] is exactly as long as the string.
+                    (and (symbolp (second expr)) (string-backing-entry (second expr))))))
+         (and e (eq (%backing-arm-for e) :fast)
+              `((:ldloc ,(third e)) (:ldlen) (:conv-i8))))))
+
+(defun %signed-64 (n)
+  "N as the two's complement int64 with the same low 64 bits."
+  (let ((m (ldb (byte 64 0) n))) (if (logbitp 63 m) (- m (ash 1 64)) m)))
+
 (defun compile-as-long (expr)
   "Compile EXPR leaving an int64 on the stack. Caller must have verified
    fixnum-typed-p; this routine assumes the invariant."
   (setf expr (fold-typed-operand expr))
   (cond
     ((integerp expr)
-     `((:ldc-i8 ,expr)))
+     ;; A literal past int64 reaches here as the operand of a sum whose result a range proof keeps in int64
+     ;; ((+ 9223372036854775815 -45) with + notinline, so not folded): its low 64 bits are what the raw op needs.
+     `((:ldc-i8 ,(%signed-64 expr))))
+    ;; Wrap-typed: a caller under *FIXNUM-WRAP-LICENSED* admitted EXPR on those terms, and the license is
+    ;; no longer bound while code is emitted. A written-out (+ A 1) is raw on the same terms.
+    ((%effect-value-form expr #'fixnum-wrap-typed-p)
+     (multiple-value-bind (kind value effects) (%effect-value-form expr #'fixnum-wrap-typed-p)
+       (flet ((run (forms)
+                (loop for e in forms
+                      append (let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-and-pop e)))))
+         (if (eq kind :prog1)
+             (let ((tmp (gen-local "PVL")))
+               `((:declare-local ,tmp "Int64")
+                 ,@(compile-as-long value) (:stloc ,tmp)
+                 ,@(run effects)
+                 (:ldloc ,tmp)))
+             `(,@(run effects) ,@(compile-as-long value))))))
+    ((%shiftf-fixnum-step-p expr)
+     ;; The old value is kept raw while V takes the new one: no Fixnum for the step.
+     (let ((tmp (gen-local "SFL")))
+       `((:declare-local ,tmp "Int64")
+         ,@(compile-as-long (second expr)) (:stloc ,tmp)
+         ,@(let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-and-pop `(setq ,(second expr) ,(third expr))))
+         (:ldloc ,tmp))))
+    ((%checked-long-form-p expr)
+     (let ((*slot-init-checked* t)) (compile-expr-to-long (cadr expr))))
+    ((%masked-long-form-p expr)
+     `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr (cadr expr)))
+       (:call "Runtime.UnwrapMv")
+       (:ldc-i8 ,(caddr expr))
+       (:call "Runtime.LogandMaskL")))
     ((%rotate-byte-32-long-p expr) (compile-rotate-byte-32-long expr))
+    ;; (length v) on a local whose element buffer is hoisted: the buffer's length, raw. The boxed
+    ;; path built a Fixnum and unboxed it again (and called Runtime.Length).
+    ((%hoisted-length-code expr))
+    ;; (length x) of anything else: the count raw, a string answered inline.
+    ((and (consp expr) (eq (car expr) 'length) (= (length expr) 2)
+          (not (local-function-entry 'length)))
+     `(,@(compile-value-arg (second expr)) (:call "Runtime.LengthL")))
     ((and (%sign-wrap-form expr) (try-compile-sign-wrap expr t)))
     ;; (%AREF-SET A I... V) on an int64-backed array, as a value: the stored long itself.
     ((%aref-set-numeric-parts expr)
@@ -2374,10 +2933,14 @@
        (compile-string-char-code-as-long (car ref) (cdr ref))))
     ;; (char-code X): X evaluated as one value, its code read raw.
     ((%char-code-of-form-p expr)
-     `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil))
-           (compile-expr (cadr expr)))
-       (:call "Runtime.CharCodeOfL")))
+     (or (char-code-operand (cadr expr))
+         `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil))
+                (compile-expr (cadr expr)))
+           (:call "Runtime.CharCodeOfL"))))
     ;; (sbit A I) / (bit A I): the bit read raw. A first, then the subscript.
+    ((and (%bit-ref-form-p expr) (bit-backing-entry (cadr expr)))
+     (compile-bit-backing-ref (bit-backing-entry (cadr expr)) (cadr expr) (caddr expr)
+                              (if (eq (car expr) 'sbit) "Runtime.SbitAtL" "Runtime.BitAtL")))
     ((%bit-ref-form-p expr)
      (if (and (simple-expr-p (cadr expr)) (simple-expr-p (caddr expr)))
          `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr (cadr expr)))
@@ -2407,7 +2970,7 @@
     ;; identically here. The arms are not asked FIXNUM-TYPED-P again: the caller
     ;; asked it of the IF, possibly under *FIXNUM-WRAP-LICENSED*.
     ((let ((b (%plain-block-body expr))) b)
-     (compile-as-long (%plain-block-body expr)))
+     (%compile-plain-block-as-long expr))
     ((and (consp expr) (eq (car expr) 'if) (= (length expr) 4)
           (%never-returns-form-p (cadddr expr)))
      ;; The else arm leaves by a non-local exit; the stack still gets a long there.
@@ -2477,6 +3040,26 @@
     ((and (consp expr) (= (length expr) 2) (eq (car expr) 'isqrt))
      `(,@(compile-as-long (cadr expr))
        (:call "Runtime.IsqrtFixnumL")))
+    ((and (consp expr) (= (length expr) 2) (member (car expr) '(logcount integer-length))
+          (not (local-function-entry (car expr)))
+          (not (fixnum-exact-p (cadr expr)))
+          (%u64-bits-operand-p (cadr expr)))
+     ;; The bits of an (unsigned-byte 64) operand: its length / bit count as an unsigned word.
+     `(,@(compile-as-u64-bits (cadr expr))
+       (:call ,(if (eq (car expr) 'logcount) "Runtime.LogcountU64L" "Runtime.IntegerLengthU64L"))))
+    ((and (consp expr) (= (length expr) 2) (member (car expr) '(logcount integer-length))
+          (not (local-function-entry (car expr)))
+          (fixnum-exact-p (cadr expr)))
+     `(,@(compile-as-long (cadr expr))
+       (:call ,(if (eq (car expr) 'logcount) "Runtime.LogcountFixnumL" "Runtime.IntegerLengthFixnumL"))))
+    ((%integer-length-of-bounded-p expr)
+     `(,@(compile-for-single-value (cadr expr))
+       (:call ,(if (eq (car expr) 'logcount) "Runtime.Logcount" "Runtime.IntegerLength"))
+       (:unbox-fixnum)))
+    ((%long-gcd-form-p expr)
+     `(,@(compile-as-long (cadr expr))
+       ,@(compile-as-long (caddr expr))
+       (:call "Runtime.GcdFixnumL")))
     ;; %dotimes-1+: raw add: the emitting macro asserts the result fits int64
     ;; (the increment site is only reached while counter < limit <= int64-max).
     ((and (consp expr) (= (length expr) 2) (eq (car expr) '%dotimes-1+))
@@ -2515,14 +3098,16 @@
        (cond
          ((eql d 1) (compile-as-long x))
          ((and k (or (eq (car expr) 'floor)
-                     (let ((r (expr-int-range x))) (and r (>= (car r) 0)))))
+                     (and (eq (car expr) 'truncate)
+                          (let ((r (expr-int-range x))) (and r (>= (car r) 0))))))
           `(,@(compile-as-long x)
             (:ldc-i4 ,k)
             (:shr)))
          (t
           `(,@(compile-long-binop-spilled x d)
-            (:call ,(if (eq (car expr) 'floor)
-                        "Runtime.FloorFixnumL" "Runtime.TruncateFixnumL")))))))
+            (:call ,(ecase (car expr)
+                        (floor "Runtime.FloorFixnumL") (truncate "Runtime.TruncateFixnumL")
+                        (ceiling "Runtime.CeilingFixnumL") (round "Runtime.RoundFixnumL"))))))))
     ((float-round-int-range expr)
      (let ((kind (%float-round-arg-kind (car expr) (cdr expr))))
        `(,@(if (eq kind :single)
@@ -2534,6 +3119,8 @@
           (fixnum-exact-p (cadr expr)) (fixnum-exact-p (caddr expr)))
      `(,@(compile-long-binop-spilled (cadr expr) (caddr expr))
        (:call ,(if (eq (car expr) 'mod) "Runtime.ModFixnumL" "Runtime.RemFixnumL"))))
+    ((and (%mod-of-int-tree-p expr) (try-compile-spec-mod-long expr)))
+    ((try-compile-spec-ash-mask expr))
     ;; Bitwise ops: leaves int64 on stack (callers box if needed).
     ;; Each operand has to be one COMPILE-AS-LONG can produce (its value, or
     ;; that modulo 2^64). Under (THE FIXNUM (LOGAND X #x3F)) only the result is
@@ -2634,7 +3221,10 @@
    it computes with an overflow check. For destinations that need an int64 and
    have no use for a bignum anyway -- an array subscript above all -- where an
    overflow signalling is as good as a generic call signalling later."
-  (or (fixnum-typed-p expr) (checked-long-arith-p expr)))
+  (or (fixnum-typed-p expr) (checked-long-arith-p expr) (%spec-minmax-lowerable-p expr)
+      ;; (if c a b) whose arms are each lowerable: COMPILE-EXPR-TO-LONG lowers the arms one by one.
+      (and (%long-if-form-p expr)
+           (fixnum-long-lowerable-p (caddr expr)) (fixnum-long-lowerable-p (cadddr expr)))))
 
 (defun gethash-fixnum-op (expr)
   "EXPR as (OP A B) for an arithmetic GETHASH key with fixnum operands."
@@ -2671,6 +3261,14 @@
   "True while the init of a declared-FIXNUM LET binding that is not provably a fixnum is compiled
    for its Int64 slot: the final unbox then reports a non-fixnum as the declaration's TYPE-ERROR.")
 
+(defun %long-if-form-p (expr)
+  "EXPR is a three-armed IF that is not already FIXNUM-TYPED-P: the value of a declared-fixnum place
+   is wanted raw, so each arm can be lowered on its own (COMPILE-EXPR-TO-LONG) instead of both being
+   boxed to meet at the join."
+  (and (consp expr) (eq (car expr) 'if) (= (length expr) 4)
+       (not (local-function-entry 'if))
+       (not (fixnum-typed-p expr))))
+
 (defun compile-expr-to-long (expr)
   "Compile EXPR leaving a raw int64 on the stack, without risking silent wrap:
    the raw long path (compile-as-long) is taken only when a value-range proof
@@ -2682,17 +3280,40 @@
    else is evaluated boxed on the generic promoting path and unboxed; a
    declaration-violating bignum then signals (InvalidCast) instead of wrapping.
    Used to initialize and assign Int64-slot locals."
+  ;; A call of a local (MACROLET) or global macro is looked at through its expansion, as COMPILE-EXPR would expand it:
+  ;; (setq u2 (consume-octet)) with CONSUME-OCTET a macro that expands into a LET around an IF was a boxed value
+  ;; (Fixnum.Make, UnwrapMv, UnboxFixnumChecked) while the same form written out was raw.
+  (setq expr (%expand-local-macro-operand expr))
   (cond
+    ((%checked-long-form-p expr) (compile-as-long expr))
+    ((%masked-long-form-p expr) (compile-as-long expr))
     ((%long-assignment-parts expr) (compile-as-long expr))
+    ((%hoisted-length-code expr))
+    ((%shiftf-fixnum-step-p expr) (compile-as-long expr))
     ((fixnum-arith-unboxed-safe-p expr) (compile-as-long expr))
     ((checked-long-arith-p expr) (compile-checked-long-arith expr))
     ;; A nested +, - or * whose operands are fixnums but whose result is only known to be an
     ;; integer, (setq s (+ s (* i i))): int64 with an overflow check, the raw value kept for the
     ;; slot instead of boxed and unboxed (a 22-byte Fixnum per iteration).
+    ((try-compile-spec-minmax expr))
     ((try-compile-spec-arith expr t))
     ((try-compile-spec-mod-long expr))
     ;; A binding form or an inline call: its last form is left raw instead of
     ;; boxed for the unbox below.
+    ;; (if c a b) whose arms are integer arithmetic that may leave the fixnum range, as in
+    ;; (setq n (if (evenp n) (ash n -1) (+ (* 3 n) 1))): each arm is lowered with its own overflow
+    ;; check and the value stays a raw int64 across the join; the boxed merge it replaces built a
+    ;; Fixnum per iteration and unboxed it again.
+    ((%long-if-form-p expr)
+     (let ((else-label (gen-label "LIFELSE"))
+           (end-label (gen-label "LIFEND")))
+       `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil))
+             (compile-boolean-branch (cadr expr) else-label nil))
+         ,@(compile-expr-to-long (caddr expr))
+         (:br ,end-label)
+         (:label ,else-label)
+         ,@(compile-expr-to-long (cadddr expr))
+         (:label ,end-label))))
     ((compile-as-long-structured expr))
     (t `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil))
              (compile-expr expr))
@@ -2732,6 +3353,9 @@
         ;; an overflow check, the generic arithmetic only when it overflows.
         ((let ((*spec-slow-unbox* '(:call "Runtime.IndexL")))
            (try-compile-spec-arith expr t)))
+        ;; (MOD (+ I 7) 1000) and the like: the sum is checked for overflow, the generic sum only when it does.
+        ((let ((*spec-slow-unbox* '(:call "Runtime.IndexL")))
+           (try-compile-spec-mod-long expr)))
         (t
          `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil))
                (compile-expr expr))
@@ -2808,6 +3432,12 @@
    and declining it can only cost speed."
   (setf expr (fold-constant-symbol expr))
   (cond
+    ;; (quote #\c) and (the T #\c): the same literal, as an inlined function body leaves it
+    ((and (consp expr) (eq (car expr) (quote quote)) (consp (cdr expr)) (characterp (cadr expr)) (null (cddr expr)))
+     `((:ldc-i8 ,(char-code (cadr expr)))))
+    ((and (consp expr) (eq (car expr) (quote the)) (consp (cdr expr)) (consp (cddr expr)) (null (cdddr expr))
+          (characterp (caddr expr)) (member (cadr expr) (quote (character t))))
+     `((:ldc-i8 ,(char-code (caddr expr)))))
     ((characterp expr) `((:ldc-i8 ,(char-code expr))))
     ;; A raw-code slot IS the code: the read is the whole operand. This is the
     ;; clause the native character representation exists for -- the one below
@@ -2825,6 +3455,14 @@
     ((and (consp expr) (member (car expr) '(schar char)) (= (length expr) 3)
           (not (local-function-entry (car expr))))
      (compile-string-char-code-as-long (cadr expr) (caddr expr)))
+    ;; (CHAR-UPCASE x) / (CHAR-DOWNCASE x) of an operand whose code is reachable: the mapped code, no
+    ;; character object built and none read back (a scanner folding case in a loop made two per step).
+    ((and (consp expr) (member (car expr) '(char-upcase char-downcase)) (= (length expr) 2)
+          (eq (symbol-package (car expr)) (find-package "COMMON-LISP"))
+          (not (local-function-entry (car expr)))
+          (char-code-operand (cadr expr)))
+     `(,@(char-code-operand (cadr expr))
+       (:call ,(if (eq (car expr) 'char-upcase) "Runtime.UpcaseCodeL" "Runtime.DowncaseCodeL"))))
     ;; A read of a structure slot declared CHARACTER, or a call of a function whose ftype returns a
     ;; CHARACTER, whose arguments are variables or constants (so the push is straight-line): the
     ;; value is a character object the slot or the function already holds, and its code is read
@@ -2849,11 +3487,55 @@
     (cond ((characterp v) v)
           ((and (consp v) (eq (car v) 'quote) (consp (cdr v)) (characterp (cadr v))) (cadr v)))))
 
+(defun %int32-literal-operand (expr)
+  "The integer EXPR is a literal of (as itself or quoted, which is what CASE expands its keys into) when
+   it fits 32 bits, else NIL."
+  (let* ((v (fold-constant-symbol expr))
+         (n (cond ((integerp v) v)
+                  ((and (consp v) (eq (car v) 'quote) (consp (cdr v)) (integerp (cadr v))) (cadr v)))))
+    (and n (typep n '(signed-byte 32)) n)))
+
+(defun %char-between-plan (op args)
+  "(EXPR LO HI) when (OP . ARGS) is (CHAR<= LIT EXPR LIT) with character
+   literals at both ends and a non-empty range: EXPR's code is tested against the inclusive range
+   LO..HI. Else NIL."
+  (and (= (length args) 3) (eq op 'char<=)
+       (not (local-function-entry op))
+       (let ((l1 (%char-literal-operand (first args))) (l3 (%char-literal-operand (third args))))
+         (and l1 l3
+              (not (%char-literal-operand (second args)))
+              (let ((lo (if (eq op 'char<=) (char-code l1) (1+ (char-code l1))))
+                    (hi (if (eq op 'char<=) (char-code l3) (1- (char-code l3)))))
+                (and (<= lo hi) (list (second args) lo hi)))))))
+
+(defun %char-literal-cmp-plan (op args)
+  "(METHOD EXPR CODE) when (OP . ARGS) is CHAR< / CHAR> / CHAR<= / CHAR>= of one operand and one
+   character literal (in either order): the call that tests the operand against the literal's code
+   as the first operand. Else NIL."
+  (and (= (length args) 2) (member op '(char< char> char<= char>=))
+       (not (local-function-entry op))
+       (let ((l1 (%char-literal-operand (first args))) (l2 (%char-literal-operand (second args))))
+         (and (or l1 l2) (not (and l1 l2))
+              (let* ((flip (and l1 t)))
+                (list (if flip
+                          (ecase op (char< "Runtime.IsTrueCharCodeLt") (char> "Runtime.IsTrueCharCodeGt")
+                            (char<= "Runtime.IsTrueCharCodeLe") (char>= "Runtime.IsTrueCharCodeGe"))
+                          (ecase op (char< "Runtime.IsTrueCharLtCode") (char> "Runtime.IsTrueCharGtCode")
+                            (char<= "Runtime.IsTrueCharLeCode") (char>= "Runtime.IsTrueCharGeCode")))
+                      (if flip (second args) (first args))
+                      (char-code (or l1 l2))))))))
+
 (defun compile-char-lit-test (args method)
-  "ARGS is (EXPR CODE): EXPR's value, then CODE as an immediate, then the bool call METHOD makes."
-  `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr (first args)))
-    (:ldc-i4 ,(second args))
-    (:call ,method)))
+  "ARGS is (EXPR CODE...): EXPR's value, then each CODE as an immediate, then the bool call METHOD makes.
+   The range test of a character against two literal ends reads the code of an operand whose code
+   is reachable (a string reference, a CHARACTER local) without building the character."
+  (if (and (equal method "Runtime.IsTrueCharBetweenCode") (char-code-operand (first args)))
+      `(,@(char-code-operand (first args))
+        (:ldc-i4 ,(second args)) (:ldc-i4 ,(third args))
+        (:call "Runtime.CodeBetween"))
+      `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr (first args)))
+        ,@(mapcar (lambda (c) (list :ldc-i4 c)) (cdr args))
+        (:call ,method))))
 
 (defun compile-char-cmp (args op)
   "Emit a character comparison as an integer comparison of the codes. OP is the
@@ -2869,13 +3551,19 @@
                 (:eq '((:ceq)))
                 (:le '((:cgt) (:ldc-i4 0) (:ceq)))
                 (:ge '((:clt) (:ldc-i4 0) (:ceq)))
-                (:ne '((:ceq) (:ldc-i4 0) (:ceq))))))
+                (:ne '((:ceq) (:ldc-i4 0) (:ceq)))
+                ;; CHAR-EQUAL / CHAR-NOT-EQUAL: each code is case-folded first, as Runtime.CharFoldCase does.
+                (:eq-ci '((:ceq)))
+                (:ne-ci '((:ceq) (:ldc-i4 0) (:ceq)))))
+        (fold (and (member op '(:eq-ci :ne-ci)) '((:call "Runtime.FoldCodeL")))))
     ;; Both operands are pushed before the comparison, so each must be a
     ;; straight-line push; the two shapes that are not (a slot read and an
     ;; immediate are) go through COMPILE-STRING-CHAR-CODE-AS-LONG, which spills
     ;; to temps itself when its subexpressions are compound.
     `(,@(char-code-operand (first args))
+      ,@fold
       ,@(char-code-operand (second args))
+      ,@fold
       ,@body)))
 
 ;;; Comparing a raw (unsigned-byte 64) local with an integer that fits in the
@@ -3002,3 +3690,83 @@
   "True when EXPR is a variable whose read compiled to CODE, a single load of
    an unboxed local slot."
   (and (symbolp expr) code (null (cdr code)) (eq (car (first code)) :ldloc)))
+
+(defun %effect-value-form (expr &optional (typed-p #'fixnum-typed-p))
+  "For (PROG1 X E...) or (PROGN E... X) whose value form X satisfies TYPED-P, with the other forms present:
+   (values KIND X EFFECTS), KIND :PROG1 or :PROGN; else NIL. COMPILE-AS-LONG reads X raw and runs EFFECTS for effect."
+  (when (and (consp expr) (member (car expr) '(prog1 progn)) (consp (cdr expr)) (consp (cddr expr))
+             (null (cdr (last expr)))
+             (not (local-function-entry (car expr))) (not (macrolet-shadowed-p (car expr))))
+    (let* ((prog1p (eq (car expr) 'prog1))
+           (value (if prog1p (cadr expr) (car (last expr))))
+           (effects (if prog1p (cddr expr) (butlast (cdr expr)))))
+      (when (funcall typed-p value)
+        (values (if prog1p :prog1 :progn) value effects)))))
+
+(defun %shiftf-fixnum-step-p (expr)
+  "True when EXPR is (SHIFTF V NEW) with V a lexical variable whose value is statically a fixnum: its value
+   is V's old value, which COMPILE-AS-LONG can read raw before storing NEW."
+  (and (consp expr) (eq (car expr) 'shiftf) (= (length expr) 3)
+       (symbolp (second expr)) (second expr) (not (eq (second expr) t)) (not (keywordp (second expr)))
+       (not (local-function-entry 'shiftf))
+       (not (nth-value 1 (lookup-symbol-macro (second expr))))
+       (not (special-var-p (second expr)))
+       (fixnum-typed-p (second expr))))
+
+(defun %u64-bits-operand-p (expr)
+  "True when EXPR is an element of an (unsigned-byte 64) array or a local whose slot holds
+   (unsigned-byte 64) bits: a value known to lie in [0, 2^64) that COMPILE-AS-U64-BITS loads as it is."
+  (and (or (and (consp expr) (numeric-array-aref-u64-p expr))
+           (and (symbolp expr) expr (not (keywordp expr)) (u64-native-local-p expr)))
+       t))
+
+(defvar *u64-word-cmp-off* nil)
+
+(defun %u64-word-operand-p (expr)
+  "True when EXPR is always an integer in [0, 2^64): an element or a local of type (unsigned-byte 64),
+   a constant below 2^64, or a LOGAND (an LDB of a byte starting at bit 0 too) with such a constant mask."
+  (let ((e (fold-typed-operand expr)))
+    (or (%u64-bits-operand-p e)
+        (and (integerp e) (<= 0 e +u64-mask+))
+        (and (consp e) (eq (car e) 'logand) (= (length e) 3)
+             (not (local-function-entry 'logand)) (not (macrolet-shadowed-p 'logand))
+             (or (and (integerp (cadr e)) (<= 0 (cadr e) +u64-mask+))
+                 (and (integerp (caddr e)) (<= 0 (caddr e) +u64-mask+))))
+        nil)))
+
+(defun %compile-u64-bits-pair (a b)
+  "The bits of the u64 words A and B on the stack, A below. An operand whose code has a branch, a label
+   or a LEAVE (a DOTIMES, a BLOCK that is left early) cannot run with the other operand pending on the
+   CIL stack (LEAVE empties it, and a branch target needs one stack shape), so it goes through its own
+   Int64 temp first: the way COMPILE-LONG-BINOP-SPILLED does for two int64 operands."
+  (with-long-simple-memo
+    (if (and (%long-operand-simple-p a) (%long-operand-simple-p b))
+        `(,@(compile-as-u64-bits a) ,@(compile-as-u64-bits b))
+        (let ((ta (gen-local "UWA")) (tb (gen-local "UWB")))
+          `((:declare-local ,ta "Int64")
+            (:declare-local ,tb "Int64")
+            ,@(compile-as-u64-bits a) (:stloc ,ta)
+            ,@(compile-as-u64-bits b) (:stloc ,tb)
+            (:ldloc ,ta)
+            (:ldloc ,tb))))))
+
+(defun compile-u64-word-cmp (args op)
+  "Emit the unsigned compare of the two (unsigned-byte 64) words of ARGS, leaving an i4 (0 or 1)."
+  `(,@(%compile-u64-bits-pair (first args) (second args))
+    ,@(ecase op
+        (:lt '((:clt-un)))
+        (:gt '((:cgt-un)))
+        (:eq '((:ceq)))
+        (:le '((:cgt-un) (:ldc-i4 0) (:ceq)))
+        (:ge '((:clt-un) (:ldc-i4 0) (:ceq)))
+        (:ne '((:ceq) (:ldc-i4 0) (:ceq))))))
+
+(defun %u64-wide-word-init-p (expr)
+  "True when EXPR, a %U64-WORD-OPERAND-P form, can be 2^62 or more: a u64 element or local, a constant, or a
+   LOGAND with a mask of 2^62 or more. A narrower mask gives a fixnum, whose slot is already a raw long."
+  (let ((e (fold-typed-operand expr)))
+    (or (%u64-bits-operand-p e)
+        (and (integerp e) (>= e (ash 1 62)))
+        (and (consp e) (eq (car e) 'logand) (= (length e) 3)
+             (or (and (integerp (cadr e)) (>= (cadr e) (ash 1 62)))
+                 (and (integerp (caddr e)) (>= (caddr e) (ash 1 62))))))))

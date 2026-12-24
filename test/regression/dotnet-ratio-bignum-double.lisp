@@ -32,7 +32,7 @@
   (let ((d (dotnet:static "System.Convert" "ToDecimal" 1/3)))
     (list (typep d 'dotcl:decimal)
           (princ-to-string d)))
-  (t "#m0.333333333333333"))
+  (t "0.333333333333333m0"))
 
 (deftest bignum-beyond-double-signals
   (handler-case

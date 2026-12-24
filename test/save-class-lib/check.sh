@@ -711,19 +711,15 @@ EOF
     note "nupkg emit failed"; tail -8 "$WORK/pack.log"
   fi
   [ -f "$FEED/FibLib.1.0.0.nupkg" ] || note "no FibLib.1.0.0.nupkg produced"
-  # Look inside the nupkg with unzip, or with python3 where unzip is not installed
-  # (a bare build host). With neither, say so: a missing tool must not read as a
-  # missing file in the package.
+  # Look inside the nupkg with unzip. Where it is not installed (a bare build host),
+  # say so: a missing tool must not read as a missing file in the package.
   if command -v unzip >/dev/null 2>&1; then
     zip_names() { unzip -Z1 "$1" 2>/dev/null; }
     zip_member() { unzip -p "$1" "$2" 2>/dev/null; }
-  elif command -v python3 >/dev/null 2>&1; then
-    zip_names() { python3 -c 'import sys, zipfile; print("\n".join(zipfile.ZipFile(sys.argv[1]).namelist()))' "$1" 2>/dev/null; }
-    zip_member() { python3 -c 'import sys, zipfile; sys.stdout.buffer.write(zipfile.ZipFile(sys.argv[1]).read(sys.argv[2]))' "$1" "$2" 2>/dev/null; }
   else
     zip_names() { return 1; }
     zip_member() { return 1; }
-    note "neither unzip nor python3 is installed, so the nupkg cannot be looked into"
+    note "unzip is not installed, so the nupkg cannot be looked into"
   fi
   zip_names "$FEED/FibLib.1.0.0.nupkg" | grep -q '^lib/netstandard2.0/FibLib.dll$' \
     || note "nupkg lacks lib/netstandard2.0/FibLib.dll"
@@ -1044,6 +1040,69 @@ EOF
     fi
   else
     note "member-doc consumer failed to compile"; tail -8 "$WORK/consume12.log"
+  fi
+
+  # --- marshalling: arrays, List<T> and Nullable<T> as parameters/results ---
+  MPACK="$WORK/MarshLib.dll"
+  MPACK_W="$MPACK"; MF="$WORK/marshlib.lisp"; MF_W="$MF"
+  if command -v cygpath >/dev/null 2>&1; then
+    MPACK_W="$(cygpath -m "$MPACK")"; MF_W="$(cygpath -m "$MF")"
+  fi
+  cat > "$MF" <<EOF
+(load "$CONTRIB_W")
+(dotnet:library ("MarshLib" :version "1.0.0.0" :path "$MPACK_W")
+  (:module "MarshLib.Ops"
+    (:functions
+      (sum-arr ((xs "System.Int32[]")) :returns Int32
+        (let ((s 0)) (dotimes (i (length xs)) (incf s (aref xs i))) s))
+      (len-list ((xs "System.Collections.Generic.List\`1[System.Int32]")) :returns Int32
+        (length xs))
+      (opt ((x "System.Nullable\`1[System.Int32]")) :returns Int32 (if x (+ x 1) -1))
+      (mk ((n Int32)) :returns "System.Int32[]" (make-array n :initial-element 7)))))
+(format t "MARSH-EMIT-OK~%")
+EOF
+  echo "=== emit library with array / List / Nullable signatures ==="
+  if ! ($DOTCL_RUN "$MF_W" \
+          2>"$WORK/marshlib.log" </dev/null | grep -q MARSH-EMIT-OK); then
+    note "marshalling library emit failed"; tail -6 "$WORK/marshlib.log"
+  fi
+  mkdir -p "$WORK/consume13"
+  cat > "$WORK/consume13/consume13.csproj" <<EOF
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+  </PropertyGroup>
+  <ItemGroup>
+    <Reference Include="MarshLib"><HintPath>../MarshLib.dll</HintPath></Reference>
+    <ProjectReference Include="$RT" />
+  </ItemGroup>
+</Project>
+EOF
+  cat > "$WORK/consume13/Program.cs" <<EOF
+using System;
+using System.Collections.Generic;
+class Consume13 {
+    static void Main() {
+        Console.WriteLine(MarshLib.Ops.SumArr(new int[] { 1, 2, 3 }) + " "
+            + MarshLib.Ops.LenList(new List<int> { 1, 2, 3 }) + " "
+            + MarshLib.Ops.Opt(5) + " " + MarshLib.Ops.Opt(null) + " "
+            + string.Join(",", MarshLib.Ops.Mk(3)));
+    }
+}
+EOF
+  echo "=== consume: array / List / Nullable marshalling ==="
+  if (cd "$WORK/consume13" && dotnet build 2>"$WORK/consume13.log" | grep -q "Build succeeded"); then
+    OUT="$(cd "$WORK/consume13" && dotnet run 2>"$WORK/consume13.err" </dev/null | tr -d '\r')"
+    if [ "$OUT" = "6 3 6 -1 7,7,7" ]; then
+      echo "  marshalling: $OUT"
+    else
+      note "marshalling printed '$OUT'"; tail -4 "$WORK/consume13.err"
+    fi
+  else
+    note "marshalling consumer failed to compile"; tail -8 "$WORK/consume13.log"
   fi
 
   # --- errors leaving a library: a typed exception per condition, ---

@@ -223,7 +223,7 @@ public static partial class Runtime
         // very same file with COMPILE-FILE or WITH-OPEN-FILE reports a position,
         // so the failure looked like it belonged to the library.
         var loadTrackingReader = new PositionTrackingReader(loadStringReader);
-        var reader2 = new Reader(loadTrackingReader) { LineSource = source };
+        var reader2 = new Reader(loadTrackingReader) { LineSource = source, SourceName = filePath };
         // Same live-reader/share-table link as CompileFile: a Lisp reader macro
         // reading elements via (read stream) must reuse THIS reader so per-form
         // share-table clearing doesn't run per element (see CompileFile).
@@ -437,6 +437,8 @@ public static partial class Runtime
         try
         {
             using var fs = File.OpenRead(filePath);
+            // A pipe or a FIFO (/dev/stdin, <(cmd)) cannot be read twice: sniffing it would consume the head of the source.
+            if (!fs.CanSeek) return null;
             if (fs.ReadByte() != 'M' || fs.ReadByte() != 'Z') return null;
             fs.Position = 0;
 #if NETSTANDARD2_0
@@ -471,6 +473,7 @@ public static partial class Runtime
         try
         {
             using var fs = File.OpenRead(filePath);
+            if (!fs.CanSeek) return false;
             return fs.ReadByte() == 'M' && fs.ReadByte() == 'Z';
         }
         catch { return false; }
@@ -752,6 +755,11 @@ public static partial class Runtime
     /// and went into a collectible load context.</summary>
     public static long FaslsReloaded;
 
+    /// <summary>Reloads that went into a context that is not collectible (tests read it).</summary>
+    public static long FaslsReloadedNonCollectible;
+    /// <summary>Reloads that went into a collectible context (tests read it).</summary>
+    public static long FaslsReloadedCollectible;
+
     /// <summary>os-arch (linux-x64, osx-arm64, win-x64, ...): the name of the
     /// R2R siblings. Never the distro-specific RuntimeIdentifier.</summary>
     public static string? PortableRid()
@@ -961,21 +969,51 @@ public static partial class Runtime
         lock (s_faslPathsLoaded) return s_faslPathsLoaded.Add(faslFull);
     }
 
+    // The runtime compiles the methods of a collectible assembly straight to optimized code (no tier-0 pass), which
+    // made a reload of a test file of 165 KB cost 0.26 s instead of 0.03 s. Reloads of one process go into a
+    // context that is not collectible until this many bytes of them are held; after that they are collectible, as
+    // before, so a long loop of loading the same system again still does not pile up assemblies.
+    private static long s_nonCollectibleReloadBudget = 32L * 1024 * 1024;
+    private static long s_nonCollectibleReloadBytes;
+
+    /// <summary>Bytes of reloaded fasls held in contexts that are not collectible (tests read it).</summary>
+    public static long FaslReloadNonCollectibleBytes => System.Threading.Interlocked.Read(ref s_nonCollectibleReloadBytes);
+
+    /// <summary>Set the budget of the reloads that are not collectible, in bytes (0: every reload is collectible);
+    /// returns the old one. For tests.</summary>
+    public static long SetFaslReloadBudget(long bytes)
+    {
+        lock (s_faslPathsLoaded) { var old = s_nonCollectibleReloadBudget; s_nonCollectibleReloadBudget = bytes; return old; }
+    }
+
+    private static bool ReloadIsCollectible(long bytes)
+    {
+        lock (s_faslPathsLoaded)
+        {
+            if (s_nonCollectibleReloadBytes + bytes > s_nonCollectibleReloadBudget) { FaslsReloadedCollectible++; return true; }
+            s_nonCollectibleReloadBytes += bytes;
+            return false;
+        }
+    }
+
     /// <summary>The fasl at FASLFULL, which this process has loaded before, as a new
     /// module in a collectible load context of its own: the default context refuses a
     /// second assembly of the same name, and a context of its own is what the runtime
-    /// can unload once the old definitions are no longer referenced.</summary>
-    private static System.Reflection.Assembly ReloadFaslFromBytes(string faslFull)
+    /// can unload once the old definitions are no longer referenced. While the budget above
+    /// lasts the context is not collectible (COLLECTIBLE is false).</summary>
+    private static System.Reflection.Assembly ReloadFaslFromBytes(string faslFull, out bool collectible)
     {
         var bytes = File.ReadAllBytes(faslFull);
+        collectible = ReloadIsCollectible(bytes.Length);
+        if (!collectible) FaslsReloadedNonCollectible++;
         var pdbPath = Path.ChangeExtension(faslFull, ".pdb");
         if (File.Exists(pdbPath))
         {
-            try { return RuntimeLoadContext.LoadBytes(bytes, File.ReadAllBytes(pdbPath), collectible: true); }
+            try { return RuntimeLoadContext.LoadBytes(bytes, File.ReadAllBytes(pdbPath), collectible: collectible); }
             catch (BadImageFormatException) { throw; }
             catch { } // mismatched or unreadable pdb: load without it
         }
-        return RuntimeLoadContext.LoadBytes(bytes, collectible: true);
+        return RuntimeLoadContext.LoadBytes(bytes, collectible: collectible);
     }
 
     /// <summary>Load a fasl by path, the first time this process loads that path. A
@@ -1091,6 +1129,7 @@ public static partial class Runtime
             var faslFull = Path.GetFullPath(filePath);
             System.Reflection.Assembly asm;
             bool reload = false;
+            bool reloadCollectible = true;
             try
             {
                 // An ahead-of-time sibling, <name>.fasl.r2r-<rid>, holds the same
@@ -1121,7 +1160,7 @@ public static partial class Runtime
 #if !NETSTANDARD2_0
                 else if (reload)
                 {
-                    asm = ReloadFaslFromBytes(faslFull);
+                    asm = ReloadFaslFromBytes(faslFull, out reloadCollectible);
                     FaslsReloaded++;
                 }
 #endif
@@ -1181,7 +1220,7 @@ public static partial class Runtime
             // A bundle (uiop bundle-op / dotcl:combine-fasls) is an assembly with
             // no code whose parts ride along as resources. Run each part in the
             // order they were bundled; a later part may depend on an earlier one.
-            if (LoadFaslBundleParts(asm, filePath, filespec, warnOnly, collectible: reload)) return T.Instance;
+            if (LoadFaslBundleParts(asm, filePath, filespec, warnOnly, collectible: reload && reloadCollectible)) return T.Instance;
 
             // A PE file that is not a dotcl fasl: a plain .NET library, or another
             // implementation's fasl that happens to be an assembly. Report it as a

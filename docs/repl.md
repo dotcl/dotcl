@@ -56,6 +56,15 @@ is the key that drops what you typed. Without the line editor, a Windows
 console reads Ctrl+D as an ordinary character: there the end of input is
 Ctrl+Z then Enter, and the banner says which of the two applies.
 
+The REPL and the debugger prompt print every value a form returns, one per
+line, and nothing for `(values)`. A value starts on a fresh line: what the form
+printed comes first and the value never continues its last line, so `(princ "abc")` shows `abc` and then
+`"abc"` on the next line.
+
+`inspect` is interactive: the components of the object are numbered, a number
+descends into one, `u` goes up, `e` reads a form and evaluates it, and `q`
+leaves.
+
 ### Colour
 
 On a terminal the REPL paints what it writes itself, so each kind of text can
@@ -459,6 +468,7 @@ something binds it. A host with no console (a page running dotcl in a browser,
 a window in an application) supplies its own:
 
 ```lisp
+(require "dotcl-repl")
 (dotcl-repl:make-terminal
   :read-key (lambda () ...)          ; wait for a key: a System.ConsoleKeyInfo, NIL for end of input
   :write (lambda (string) ...)       ; show STRING, escape sequences and all
@@ -480,6 +490,7 @@ time; without it, Escape is always read as Escape on its own.
 To run the whole REPL there, call `dotcl-repl:run-repl` on a thread of its own:
 
 ```lisp
+(require "dotcl-repl")
 (dotcl-repl:run-repl :terminal terminal      ; default: *terminal*
                      :output stream          ; default: *standard-output*
                      :error-output stream    ; default: OUTPUT

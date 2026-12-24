@@ -691,7 +691,10 @@ public static class CTypeOps
             case NegationType n: return ProvablyUniversal(n.Inner, depth + 1);
             case IntersectionType i:
                 foreach (var m in i.Types) if (ProvablyEmpty(m, depth + 1)) return true;
-                return false;
+                return IsEmptyIntersection(i);
+            // (CONS x y) holds no object when no car or no cdr can satisfy x or y.
+            case ConsType c:
+                return ProvablyEmpty(c.CarType, depth + 1) || ProvablyEmpty(c.CdrType, depth + 1);
             case UnionType u:
                 foreach (var m in u.Types) if (!ProvablyEmpty(m, depth + 1)) return false;
                 return u.Types.Length > 0;
@@ -870,6 +873,8 @@ public static class CTypeOps
            && (cls.IsBuiltIn || cls.Name.HomePackage == Startup.CL
                || cls.Name.HomePackage == Startup.Internal);
 
+    internal static long SubtypepClassPairs;
+
     private static (bool result, bool certain) SubtypepCore(CType ct1, CType ct2)
     {
         // === Normalize ClassCType to NamedType for built-in classes ===
@@ -879,6 +884,13 @@ public static class CTypeOps
             ct1 = NamedType.Get(cls1n.Class.Name.Name);
         if (ct2 is ClassCType cls2n && IsBuiltinTypeClass(cls2n.Class))
             ct2 = NamedType.Get(cls2n.Class.Name.Name);
+
+        // Two classes of a program's own: the answer is the class precedence list; none of the rules below applies.
+        if (ct1 is ClassCType userClass1 && ct2 is ClassCType userClass2)
+        {
+            SubtypepClassPairs++;
+            return SubtypepClass(userClass1, userClass2);
+        }
 
         // BOOLEAN is (MEMBER NIL T): the algebra below knows member sets.
         if (ct1 is NamedType { Name: "BOOLEAN" } && ct2 is not NamedType { Name: "BOOLEAN" })
@@ -2684,8 +2696,26 @@ public static class CTypeOps
 
     // --- IsTypep: check if a value is of a CType (for MemberType) ---
 
-    /// <summary>Check if obj is of the given CType. Used by MemberType subtypep.</summary>
+    /// <summary>Thrown by the handler IsTypep installs while a SATISFIES predicate runs, to leave the
+    /// predicate before any debugger or outer handler sees an error the algebra only wants to ignore.</summary>
+    private sealed class PredicateErrorAbort : Exception { }
+
+    private static readonly LispFunction s_predicateErrorAbort =
+        new LispFunction(static _ => throw new PredicateErrorAbort(), "%PREDICATE-ERROR-ABORT", 1);
+
+    /// <summary>Check if obj is of the given CType. Used by MemberType subtypep. A SATISFIES predicate that
+    /// signals an error, as (EVENP 5/8) does, counts as "not of the type" and the error never reaches the
+    /// debugger.</summary>
     public static bool IsTypep(LispObject obj, CType ct)
+    {
+        if (!ContainsSatisfies(ct)) return IsTypepPlain(obj, ct);
+        HandlerClusterStack.PushCluster(new[] { new HandlerBinding(Startup.Sym("ERROR"), s_predicateErrorAbort) });
+        try { return IsTypepPlain(obj, ct); }
+        catch (PredicateErrorAbort) { return false; }
+        finally { HandlerClusterStack.PopCluster(); }
+    }
+
+    private static bool IsTypepPlain(LispObject obj, CType ct)
     {
         // Convert CType back to specifier and use existing Typep
         // This is a temporary bridge: Phase 3 will replace Typep entirely

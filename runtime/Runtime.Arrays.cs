@@ -73,8 +73,17 @@ public static partial class Runtime
     public static LispObject MakeArray1(LispObject dims)
     {
         if (dims is Fixnum f && f.Value >= 0 && f.Value <= int.MaxValue)
-            return new LispVector((int)f.Value, Nil.Instance, "T");
+            return LispVector.NewGeneral((int)f.Value, Nil.Instance);
         return MakeArray(new[] { dims });
+    }
+
+    /// <summary>(MAKE-ARRAY dims :INITIAL-ELEMENT x) with the keyword a literal at the call site: the
+    /// plain general vector is built straight, anything else is the shared body.</summary>
+    public static LispObject MakeArrayInit(LispObject dims, LispObject v)
+    {
+        if (dims is Fixnum f && f.Value >= 0 && f.Value <= int.MaxValue)
+            return LispVector.NewGeneral((int)f.Value, v);
+        return MakeArray(new[] { dims, Startup.Keyword("INITIAL-ELEMENT"), v });
     }
 
     /// <summary>(MAKE-ARRAY n :INITIAL-ELEMENT x) -- the one keyword shape common
@@ -83,7 +92,7 @@ public static partial class Runtime
     {
         if (dims is Fixnum f && f.Value >= 0 && f.Value <= int.MaxValue
             && k is Symbol ks && ks.Name == "INITIAL-ELEMENT")
-            return new LispVector((int)f.Value, v, "T");
+            return LispVector.NewGeneral((int)f.Value, v);
         return MakeArray(new[] { dims, k, v });
     }
 
@@ -98,6 +107,7 @@ public static partial class Runtime
     {
         if (dims is Fixnum f && f.Value >= 0 && f.Value <= int.MaxValue)
         {
+            if (name == "CHARACTER") return new LispString(new char[(int)f.Value]);
             // A numeric element type was parsed from its name the first time; a later
             // allocation copies the kind from an empty prototype instead of parsing the
             // name twice more (the name is the compiler's literal, so the same string).
@@ -137,6 +147,12 @@ public static partial class Runtime
         if (dims is Fixnum f && f.Value >= 0 && f.Value <= int.MaxValue)
         {
             CheckInitialElement(init, spec);
+            if (name == "CHARACTER" && init is LispChar ic)
+            {
+                var chars = new char[(int)f.Value];
+                if (ic.Value != (char)0) for (int j = 0; j < chars.Length; j++) chars[j] = ic.Value;
+                return new LispString(chars);
+            }
             return new LispVector((int)f.Value, init, name);
         }
         return MakeArray(new[] { dims, Startup.Keyword("ELEMENT-TYPE"), spec,
@@ -246,13 +262,67 @@ public static partial class Runtime
     /// written, 3 bits each (the bit's index), lowest first: they are checked in that order, as
     /// the generic call does, so of two invalid keywords the first written is the one reported.
     /// The same body as the generic call, with no argument array and no keyword parsing.</summary>
+    /// <summary>MAKE-ARRAY calls built from the character-vector template. A diagnostic for tests.</summary>
+    public static long CharVectorFastMakes;
+
+    private static Symbol? s_characterSymbol;
+    private static Symbol CharacterSymbol => s_characterSymbol ??= Startup.Sym("CHARACTER");
+    private static LispVector? s_charVectorTemplate;
+    private static LispVector CharVectorTemplate => s_charVectorTemplate ??= new LispVector(0, LispChar.Make((char)0), "CHARACTER");
+
     public static LispObject MakeArrayKw(LispObject dims, int mask, int order, LispObject elementTypeArg,
         LispObject initialElementArg, LispObject initialContentsArg, LispObject adjustableArg,
         LispObject fillPointerArg, LispObject displacedToArg, LispObject displacedOffsetArg)
     {
+        // A vector of characters (a string buffer: :ELEMENT-TYPE CHARACTER, with :ADJUSTABLE / :FILL-POINTER or neither,
+        // no initial contents, element or displacement): the new vector takes its element-type fields from a
+        // template, with no element-type name parsed, upgraded and compared again for each of them.
+        if ((mask & ~(4 | 8 | 16)) == 0 && (mask & 4) != 0 && elementTypeArg is Symbol ets
+            && ReferenceEquals(ets, CharacterSymbol) && dims is Fixnum { Value: >= 0 and <= (1 << 24) } fc)
+        {
+            CharVectorFastMakes++;
+            int csize = (int)fc.Value;
+            int? cfp = (mask & 16) != 0 ? ParseMakeArrayFillPointer(fillPointerArg, csize) : null;
+            var cvec = new LispVector(csize, CharVectorTemplate);
+            if (cfp.HasValue) cvec.SetFillPointer(cfp.Value);
+            if ((mask & 8) != 0 && adjustableArg is not Nil) cvec.IsAdjustable = true;
+            return cvec;
+        }
         // (MAKE-ARRAY n :INITIAL-ELEMENT x) on a plain vector: built straight, as MakeArray3 does.
         if (mask == 1 && dims is Fixnum { Value: >= 0 and <= int.MaxValue } f1)
-            return new LispVector((int)f1.Value, initialElementArg, "T");
+            return LispVector.NewGeneral((int)f1.Value, initialElementArg);
+        // A vector of general elements (no :ELEMENT-TYPE) or of a packed numeric element type (no :INITIAL-ELEMENT),
+        // with :ADJUSTABLE and / or :FILL-POINTER and no initial contents or displacement: built straight, with no
+        // element-type name compared against the same dozen names again for it. A bit, character or complex element
+        // type, :INITIAL-ELEMENT with a type, and the rest of the keywords take the general path below, which
+        // reports every error. When both :ELEMENT-TYPE and :FILL-POINTER are given they are checked in the order
+        // written, as the general path does.
+        if ((mask & ~(1 | 4 | 8 | 16)) == 0 && (mask & 5) != 5 && (mask & (8 | 16)) != 0
+            && dims is Fixnum { Value: >= 0 and <= (1 << 24) } gf)
+        {
+            int gsize = (int)gf.Value;
+            string? gtype = "T";
+            int? gfp = null;
+            if ((mask & 4) != 0 && (mask & 16) != 0 && (order & 7) == 4)
+                gfp = ParseMakeArrayFillPointer(fillPointerArg, gsize);
+            if ((mask & 4) != 0)
+            {
+                // A specifier that upgrades to T but is not T (INTEGER, FIXNUM, ...) starts out as zeros: general path.
+                var (requested, upgraded) = ResolveMakeArrayElementType(elementTypeArg);
+                int nk = upgraded == "T" ? 0 : LispVector.NumKindForElementType(upgraded);
+                gtype = (upgraded == "T" && requested == "T") || (nk != 0 && nk != 7) ? upgraded : null;
+            }
+            if (gtype != null)
+            {
+                if ((mask & 16) != 0 && !gfp.HasValue)
+                    gfp = ParseMakeArrayFillPointer(fillPointerArg, gsize);
+                var gv = gtype == "T" ? LispVector.NewGeneral(gsize, (mask & 1) != 0 ? initialElementArg : Nil.Instance)
+                                      : new LispVector(gsize, Nil.Instance, gtype);
+                if (gfp.HasValue) gv.SetFillPointer(gfp.Value);
+                if ((mask & 8) != 0 && adjustableArg is not Nil) gv.IsAdjustable = true;
+                return gv;
+            }
+        }
         ResolveMakeArrayDims(dims, out var dimArray, out int rank, out int size);
         LispObject? initialElement = null, initialContents = null, elementTypeSpec = null, displacedTo = null;
         string elementType = "T", requestedType = "T";
@@ -268,8 +338,7 @@ public static partial class Runtime
                 case 1: initialContents = initialContentsArg; break;
                 case 2:
                     elementTypeSpec = elementTypeArg;
-                    requestedType = ParseRequestedElementTypeName(elementTypeArg);
-                    elementType = UpgradeElementTypeName(requestedType);
+                    (requestedType, elementType) = ResolveMakeArrayElementType(elementTypeArg);
                     break;
                 case 3: isAdjustable = adjustableArg is not Nil; break;
                 case 4: fillPointer = ParseMakeArrayFillPointer(fillPointerArg, size); break;
@@ -280,6 +349,46 @@ public static partial class Runtime
         return MakeArrayFinish(dimArray, rank, size, initialElement, initialContents, elementType,
                                requestedType, elementTypeSpec, fillPointer, displacedTo, displacedOffset,
                                isAdjustable, ieSet, icSet, dioSet);
+    }
+
+    // The answer for a :ELEMENT-TYPE specifier that was already checked, kept per specifier object and DEFTYPE epoch in a
+    // small direct-mapped table: a call that passes the same (quoted or variable) specifier again skips the check and the
+    // interpretation of the specifier.
+    private sealed class MakeArrayEtEntry
+    {
+        internal readonly LispObject Spec; internal readonly int Epoch; internal readonly string Requested, Upgraded;
+        // For a (SYMBOL INTEGER) list: what it said when it was kept, checked again on a hit (the list may have been changed).
+        internal readonly Symbol? SnapHead; internal readonly long SnapN;
+        internal MakeArrayEtEntry(LispObject spec, int epoch, string requested, string upgraded, Symbol? snapHead = null, long snapN = 0)
+        { Spec = spec; Epoch = epoch; Requested = requested; Upgraded = upgraded; SnapHead = snapHead; SnapN = snapN; }
+    }
+    private static readonly MakeArrayEtEntry?[] s_makeArrayEt = new MakeArrayEtEntry?[64];
+
+    /// <summary>Counts the MAKE-ARRAY :ELEMENT-TYPE specifiers answered from the table; a test reads it.</summary>
+    [ThreadStatic] public static long MakeArrayElementTypeHits;
+
+    private static (string Requested, string Upgraded) ResolveMakeArrayElementType(LispObject spec)
+    {
+        int epoch = System.Threading.Volatile.Read(ref TypeExpanderEpoch);
+        int slot = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(spec) & 63;
+        var e = System.Threading.Volatile.Read(ref s_makeArrayEt[slot]);
+        if (e != null && ReferenceEquals(e.Spec, spec) && e.Epoch == epoch
+            && (e.SnapHead == null
+                || (spec is Cons sc && ReferenceEquals(sc.Car, e.SnapHead) && sc.Cdr is Cons sc2
+                    && sc2.Car is Fixnum sf && sf.Value == e.SnapN && sc2.Cdr is Nil)))
+        {
+            MakeArrayElementTypeHits++;
+            return (e.Requested, e.Upgraded);
+        }
+        CheckElementTypeSpecifier(spec);
+        string requested = ParseRequestedElementTypeName(spec);
+        string upgraded = UpgradeElementTypeName(requested);
+        // A list could be changed in place: only a (SYMBOL INTEGER) one is kept, with what it said, rechecked on a hit.
+        if (spec is Symbol or T or Nil)
+            System.Threading.Volatile.Write(ref s_makeArrayEt[slot], new MakeArrayEtEntry(spec, epoch, requested, upgraded));
+        else if (spec is Cons c && c.Car is Symbol hd && c.Cdr is Cons c2 && c2.Car is Fixnum n && c2.Cdr is Nil)
+            System.Threading.Volatile.Write(ref s_makeArrayEt[slot], new MakeArrayEtEntry(spec, epoch, requested, upgraded, hd, n.Value));
+        return (requested, upgraded);
     }
 
     public static LispObject MakeArray(LispObject[] args)
@@ -323,8 +432,7 @@ public static partial class Runtime
                         if (!etSet)
                         {
                             elementTypeSpec = args[i + 1];
-                            requestedType = ParseRequestedElementTypeName(args[i + 1]);
-                            elementType = UpgradeElementTypeName(requestedType);
+                            (requestedType, elementType) = ResolveMakeArrayElementType(args[i + 1]);
                             etSet = true;
                         }
                         break;
@@ -379,7 +487,11 @@ public static partial class Runtime
                 "MAKE-ARRAY: :DISPLACED-INDEX-OFFSET given without :DISPLACED-TO"));
         if (ieSet && elementTypeSpec != null && elementType != "T")
             CheckInitialElement(initialElement!, elementTypeSpec);
-        if (initialContents != null && displacedTo == null)
+        // A list of exactly SIZE plain numbers or characters for a packed vector is stored in the one pass that
+        // finds that out; anything else gets the shape check and the general path, which report it.
+        LispVector? fromList = initialContents != null && displacedTo == null && rank == 1
+            ? TryPackedList(initialContents, size, elementType) : null;
+        if (initialContents != null && displacedTo == null && fromList == null)
             CheckContentsShape(initialContents, dimArray, size, rank, 0);
 
         LispVector vec;
@@ -399,16 +511,37 @@ public static partial class Runtime
             }
             else throw new LispErrorException(new LispTypeError(
                 "MAKE-ARRAY: :displaced-to must be an array", displacedTo, Startup.Sym("ARRAY")));
+            if (elementTypeSpec != null && !SameElementTypeName(elementType, srcVec.ElementTypeName)
+                && !(IsCharacterElementTypeName(elementType) && IsCharacterElementTypeName(srcVec.ElementTypeName)))
+                throw new LispErrorException(new LispError(
+                    $"MAKE-ARRAY: :DISPLACED-TO an array of element type {srcVec.ElementTypeName}, not {elementType}"));
             CheckDisplacement("MAKE-ARRAY", size, srcVec, displacedOffset);
             vec = new LispVector(size, srcVec, displacedOffset, elementType,
                                  dimArray ?? new[] { size });
         }
         else if (initialContents != null)
         {
+            if (fromList != null)
+                vec = fromList;
+            else if (rank == 1 && TryPackedContents(initialContents, size, elementType) is { } packed)
+                vec = packed;
+            else
+            {
             var items = new LispObject[size];
             FlattenContents(initialContents, items, 0, rank);
             vec = rank == 1 ? new LispVector(items, elementType)
                             : new LispVector(items, dimArray!, elementType);
+            }
+        }
+        else if (rank == 1 && elementType == "CHARACTER" && !fillPointer.HasValue && !isAdjustable
+                 && (initialElement == null || initialElement is LispChar))
+        {
+            // A simple vector of characters is a string: make it the string the reader, the
+            // typed character stores and the string primitives all expect, not an object array.
+            var chars = new char[size];
+            if (initialElement is LispChar ic && ic.Value != (char)0)
+                for (int j = 0; j < chars.Length; j++) chars[j] = ic.Value;
+            return new LispString(chars);
         }
         else
         {
@@ -455,6 +588,94 @@ public static partial class Runtime
         if (isAdjustable || displacedTo != null)
             vec.IsAdjustable = true;
         return vec;
+    }
+
+    /// <summary>(MAKE-ARRAY n :ELEMENT-TYPE type :INITIAL-CONTENTS list) of an unboxed numeric or character element
+    /// type: the elements go from the list straight into the packed storage, in one pass, with no boxed
+    /// array in between. The list has been checked to be a proper list of SIZE elements. Null (nothing
+    /// consumed) when an element is not a plain number or character of the right kind, so the caller's
+    /// general path reports it exactly as before.</summary>
+    private static LispVector? TryPackedList(LispObject contents, int size, string elementType)
+    {
+        if (contents is not Cons || size == 0) return null;
+        int kind = LispVector.NumKindForElementType(elementType);
+        if (kind == 0) return null;
+        var r = new LispVector(size, Nil.Instance, elementType);
+        if (r._numData == null || r._numKind != kind) return null;
+        if (kind == 11) return null;
+        sbyte narrow = r._numNarrow;
+        var data = r._numData;
+        int i = 0;
+        LispObject cur = contents;
+        while (cur is Cons c)
+        {
+            if (i >= size) return null;
+            var item = c.Car;
+            switch (kind)
+            {
+                case 7:
+                    if (item is not LispChar lc || (lc.Value >= BaseCharCodeLimit && r.IsBaseCharVector)) return null;
+                    ((char[])data)[i] = lc.Value;
+                    break;
+                case 5:
+                    if (item is not SingleFloat sf) return null;
+                    ((float[])data)[i] = sf.Value;
+                    break;
+                case 6:
+                    if (item is not DoubleFloat df) return null;
+                    ((double[])data)[i] = df.Value;
+                    break;
+                default:
+                    if (item is not Fixnum fx) return null;
+                    long v = fx.Value;
+                    if (narrow != 0 && !LispVector.FitsNarrow(v, narrow)) return null;
+                    if (kind == 1) { if ((ulong)v > byte.MaxValue) return null; ((byte[])data)[i] = (byte)v; }
+                    else if (kind == 2) { if ((ulong)v > ushort.MaxValue) return null; ((ushort[])data)[i] = (ushort)v; }
+                    else if (kind == 3) { if (v < int.MinValue || v > int.MaxValue) return null; ((int[])data)[i] = (int)v; }
+                    else if (kind == 4) ((long[])data)[i] = v;
+                    else return null;
+                    break;
+            }
+            i++;
+            cur = c.Cdr;
+        }
+        if (cur is not Nil || i != size) return null;
+        InitialContentsListFast++;
+        return r;
+    }
+
+    /// <summary>(MAKE-ARRAY n :ELEMENT-TYPE type :INITIAL-CONTENTS c) of a character or integer element
+    /// type, with C a string or a vector that owns raw storage of that same kind: the contents are
+    /// copied as a block, not boxed one element at a time and packed again. The length of C was
+    /// checked against SIZE by the caller. Null when the shapes differ.</summary>
+    private static LispVector? TryPackedContents(LispObject contents, int size, string elementType)
+    {
+        int kind = LispVector.NumKindForElementType(elementType);
+        if (kind == 0 || kind == 5 || kind == 6) return null;
+        if (kind == 7)
+        {
+            if (contents is LispString s && s.Length == size)
+            {
+                var r = new LispVector(size, LispChar.Make((char)0), elementType);
+                if (r._numData is char[] dst && r._numKind == 7)
+                {
+                    if (s.CharsOrNull is { } live) Array.Copy(live, 0, dst, 0, size);
+                    else s.StrOrNull!.CopyTo(0, dst, 0, size);
+                    return r;
+                }
+            }
+        }
+        if (contents is LispVector sv && sv._numData != null && sv._displacedTo == null
+            && sv._dimensions == null && sv._numKind == kind && sv.Length == size)
+        {
+            var r = new LispVector(size, kind == 7 ? LispChar.Make((char)0) : Fixnum.Make(0), elementType);
+            if (r._numData != null && r._numKind == kind)
+            {
+                Array.Copy(sv._numData, 0, r._numData, 0, size);
+                return r;
+            }
+        }
+        return null;
     }
 
     private static Symbol? s_fixnumSym, s_doubleSym, s_singleSym, s_charSym;
@@ -518,6 +739,29 @@ public static partial class Runtime
 
     /// <summary>Signals unless CONTENTS has the shape of the array: a sequence of
     /// DIMS[DEPTH] elements at each of the RANK levels.</summary>
+    /// <summary>A number, string or character names no element type: a TYPE-ERROR, as SBCL signals.</summary>
+    internal static void CheckElementTypeSpecifier(LispObject spec)
+    {
+        if (spec is not Symbol && spec is not Cons && spec is not Nil && spec is not T && spec is not LispClass)
+            throw new LispErrorException(new LispTypeError(
+                "not a valid array element type specifier", spec, Startup.Sym("TYPE-SPECIFIER")));
+        // (UNSIGNED-BYTE s) takes a non-negative integer or *, (SIGNED-BYTE s) a positive one or *: a size
+        // such as -1, 1.5 or a symbol names no type.
+        if (spec is Cons bc && bc.Cdr is Cons ba && ba.Cdr is Nil
+            && (bc.Car == (s_ubSym ??= Startup.Sym("UNSIGNED-BYTE")) || bc.Car == (s_sbSym ??= Startup.Sym("SIGNED-BYTE"))))
+        {
+            bool unsignedForm = bc.Car == s_ubSym;
+            bool sizeOk = ba.Car == (s_starSym ??= Startup.Sym("*"))
+                || (ba.Car is Fixnum bn && bn.Value >= (unsignedForm ? 0 : 1))
+                || (ba.Car is Bignum bb && bb.Value.Sign > 0);
+            if (!sizeOk)
+                throw new LispErrorException(new LispTypeError(
+                    "not a valid array element type specifier", spec, Startup.Sym("TYPE-SPECIFIER")));
+        }
+    }
+
+    private static bool IsCharacterElementTypeName(string n) => n is "CHARACTER" or "BASE-CHAR" or "STANDARD-CHAR";
+
     private static void CheckContentsShape(LispObject contents, int[]? dims, int size, int rank, int depth)
     {
         if (depth == rank) return;
@@ -680,14 +924,27 @@ public static partial class Runtime
                         if (!adjIcSet) { initialContents = args[i + 1]; adjIcSet = true; }
                         break;
                     case "ELEMENT-TYPE":
-                        if (!adjEtSet) { elementType = ParseElementTypeName(args[i + 1]); adjEtSet = true; }
+                        if (!adjEtSet) { CheckElementTypeSpecifier(args[i + 1]); elementType = ParseElementTypeName(args[i + 1]); adjEtSet = true; }
                         break;
                     case "FILL-POINTER":
                         if (adjFpSet) break;
                         adjFpSet = true;
-                        if (args[i + 1] is Fixnum fp) fillPointer = (int)fp.Value;
+                        if (args[i + 1] is Fixnum fp)
+                        {
+                            // CLHS 15.2: the fill pointer is an index not larger than the new total size.
+                            if (fp.Value < 0)
+                                throw new LispErrorException(new LispTypeError(
+                                    "ADJUST-ARRAY: :FILL-POINTER is negative", fp, Startup.Sym("UNSIGNED-BYTE")));
+                            if (fp.Value > size)
+                                throw new LispErrorException(new LispError(
+                                    $"ADJUST-ARRAY: :FILL-POINTER {fp.Value} is larger than the new size {size}"));
+                            fillPointer = (int)fp.Value;
+                        }
                         else if (args[i + 1] is T) fillPointer = size;
                         else if (args[i + 1] is Nil) { } // :fill-pointer nil = no fill pointer (keep as-is)
+                        else throw new LispErrorException(new LispTypeError(
+                            "ADJUST-ARRAY: :FILL-POINTER is not an index, T or NIL", args[i + 1],
+                            Startup.Sym("UNSIGNED-BYTE")));
                         break;
                     case "DISPLACED-TO":
                         if (!adjDtSet) { displacedTo = args[i + 1]; adjDtSet = true; }
@@ -718,6 +975,18 @@ public static partial class Runtime
         int[]? newDims = dimArray.Length == 1 ? null : dimArray;
         string et = elementType ?? vec.ElementTypeName;
 
+        // CLHS 15.2: an :ELEMENT-TYPE given has to be the array's own, and :INITIAL-ELEMENT and
+        // :INITIAL-CONTENTS are alternatives; a sequence of the wrong shape is an error.
+        if (adjEtSet && !SameElementTypeName(et, vec.ElementTypeName)
+            && !(IsCharacterElementTypeName(et) && IsCharacterElementTypeName(vec.ElementTypeName)))
+            throw new LispErrorException(new LispError(
+                $"ADJUST-ARRAY: :ELEMENT-TYPE {et} is not the array's element type {vec.ElementTypeName}"));
+        if (adjIeSet && adjIcSet)
+            throw new LispErrorException(new LispError(
+                "ADJUST-ARRAY: :INITIAL-ELEMENT and :INITIAL-CONTENTS are both given"));
+        if (initialContents != null && displacedTo is not LispVector && displacedTo is not LispString)
+            CheckContentsShape(initialContents, dimArray, size, dimArray.Length, 0);
+
         // :DISPLACED-TO a string used to fall through every branch below as if
         // it had not been given, leaving the array filled with #\Nul.
         if (displacedTo is LispString dstr)
@@ -726,6 +995,10 @@ public static partial class Runtime
             throw new LispErrorException(new LispTypeError(
                 "ADJUST-ARRAY: :displaced-to must be an array", displacedTo, Startup.Sym("ARRAY")));
 
+        if (displacedTo is LispVector dvt && !SameElementTypeName(et, dvt.ElementTypeName)
+            && !(IsCharacterElementTypeName(et) && IsCharacterElementTypeName(dvt.ElementTypeName)))
+            throw new LispErrorException(new LispError(
+                $"ADJUST-ARRAY: :DISPLACED-TO an array of element type {dvt.ElementTypeName}, not {et}"));
         // CLHS ADJUST-ARRAY: a non-nil :FILL-POINTER needs an array that has one.
         if (fillPointer.HasValue && !vec.HasFillPointer)
             throw new LispErrorException(new LispError(
@@ -947,6 +1220,14 @@ public static partial class Runtime
         return idx;
     }
 
+    /// <summary>The error AREF signals for a value that is not an array. A .NET collection that is not an
+    /// array (List, HashSet, MatchCollection) says how to read it: AREF indexes arrays only.</summary>
+    internal static LispErrorException ArefNotArrayError(LispObject array) =>
+        new LispErrorException(new LispTypeError(
+            array is LispDotNetObject { Value: System.Collections.IEnumerable and not System.Array and not string }
+                ? "AREF: not an array (a .NET collection is read with (coerce x 'vector) or (dotnet:ref x i); LOOP ACROSS wants a vector too)"
+                : "AREF: not an array", array));
+
     public static LispObject Aref(LispObject array, LispObject index)
     {
         // Tight fast path: plain 1D LispVector with Fixnum index. A null
@@ -977,6 +1258,11 @@ public static partial class Runtime
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static LispObject ArefSlow(LispObject array, LispObject index)
     {
+        // A displaced 1-D array in range (lparallel hands every worker such parts): read it
+        // through the displacement without the general checks below.
+        if (array is LispVector dv && index is Fixnum df && dv._displacedTo != null && dv._dimensions == null
+            && (ulong)df.Value < (ulong)dv.Capacity)
+            return dv.GetElement((int)df.Value);
         int idx = IntArg("AREF", "index", index);
         if (TryDotNetArray(array, out var narr))
         {
@@ -1002,7 +1288,7 @@ public static partial class Runtime
                 throw IndexError("AREF", idx, s.Length, "string");
             return LispChar.Make(s[idx]);
         }
-        throw new LispErrorException(new LispTypeError("AREF: not an array", array));
+        throw ArefNotArrayError(array);
     }
 
     /// <summary>BIT / SBIT with one subscript: what ArefMulti answers for the
@@ -1083,7 +1369,7 @@ public static partial class Runtime
             var indices = DotNetArefIndices("AREF", narr, args, 1, args.Length - 1);
             return DotNetToLisp(narr.GetValue(indices));
         }
-        throw new LispErrorException(new LispTypeError("AREF: not an array", array));
+        throw ArefNotArrayError(array);
     }
 
     public static LispObject ArefSetMulti(LispObject[] args)
@@ -1150,6 +1436,12 @@ public static partial class Runtime
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static LispObject ArefSetSlow(LispObject array, LispObject index, LispObject value)
     {
+        if (array is LispVector dv && index is Fixnum df && dv._displacedTo != null && dv._dimensions == null
+            && (ulong)df.Value < (ulong)dv.Capacity)
+        {
+            dv.SetElement((int)df.Value, value);
+            return value;
+        }
         int idx = IntArg("(SETF AREF)", "index", index);
         if (TryDotNetArray(array, out var narr))
         {
@@ -1188,14 +1480,14 @@ public static partial class Runtime
     public static LispObject Aref2D(LispObject array, LispObject idx0, LispObject idx1)
     {
         // Tight fast path: the overwhelming majority of 2D aref calls hit a
-        // non-displaced, non-bit LispVector with Fixnum indices. Inline this
+        // non-displaced rank-2 LispVector with Fixnum indices. Inline this
         // so JIT can hoist dim/array loads across repeated calls in hot loops.
         // Each subscript is range-checked against its own axis (as the raw-long
         // variant below does): a subscript past its axis can still land inside
         // the flat storage, which would silently read a neighbouring element.
         if (array is LispVector v
             && idx0 is Fixnum f0 && idx1 is Fixnum f1
-            && v._displacedTo == null && v._bitData == null
+            && v._displacedTo == null
             && v._dimensions != null && v._dimensions.Length == 2
             && (ulong)f0.Value < (ulong)v._dimensions[0]
             && (ulong)f1.Value < (ulong)v._dimensions[1])
@@ -1203,7 +1495,12 @@ public static partial class Runtime
             int i0 = (int)f0.Value;
             int i1 = (int)f1.Value;
             int idx = i0 * v._dimensions[1] + i1;
-            if (v._numData != null)
+            if (v._bitData is { } bits)
+            {
+                if ((uint)idx < (uint)v.Capacity)
+                    return Fixnum.Make((long)((bits[idx >> 6] >> (idx & 63)) & 1));
+            }
+            else if (v._numData != null)
             {
                 if ((uint)idx < (uint)v._numLen)
                     return v.NumBox(idx);
@@ -1224,7 +1521,7 @@ public static partial class Runtime
             var indices = DotNetArefIndices("AREF", narr, new[] { idx0, idx1 }, 0, 2);
             return DotNetToLisp(narr.GetValue(indices));
         }
-        throw new LispErrorException(new LispTypeError("AREF: not an array", array));
+        throw ArefNotArrayError(array);
     }
 
     /// <summary>Specialized 2D aref setter - avoids args array allocation.</summary>
@@ -1233,7 +1530,7 @@ public static partial class Runtime
     {
         if (array is LispVector v
             && idx0 is Fixnum f0 && idx1 is Fixnum f1
-            && v._displacedTo == null && v._bitData == null
+            && v._displacedTo == null
             && v._dimensions != null && v._dimensions.Length == 2
             && (ulong)f0.Value < (ulong)v._dimensions[0]
             && (ulong)f1.Value < (ulong)v._dimensions[1])
@@ -1241,7 +1538,16 @@ public static partial class Runtime
             int i0 = (int)f0.Value;
             int i1 = (int)f1.Value;
             int idx = i0 * v._dimensions[1] + i1;
-            if (v._numData != null)
+            if (v._bitData is { } bits)
+            {
+                if ((uint)idx < (uint)v.Capacity && value is Fixnum bf && (ulong)bf.Value <= 1UL)
+                {
+                    ulong m = 1UL << (idx & 63);
+                    if (bf.Value == 0) bits[idx >> 6] &= ~m; else bits[idx >> 6] |= m;
+                    return value;
+                }
+            }
+            else if (v._numData != null)
             {
                 if ((uint)idx < (uint)v._numLen && v.TryNumStore(idx, value))
                     return value;
@@ -1265,7 +1571,7 @@ public static partial class Runtime
             // non-numeric-backed arrays
             if (v._displacedTo == null && v._bitData == null && v._numData == null)
             {
-                v._elements[idx] = value;
+                LispVector.StoreElement(v._elements, idx, value);
                 return value;
             }
             v.SetElement(idx, value);
@@ -1317,7 +1623,7 @@ public static partial class Runtime
             var indices = DotNetArefIndices("AREF", narr, new[] { idx0, idx1, idx2 }, 0, 3);
             return DotNetToLisp(narr.GetValue(indices));
         }
-        throw new LispErrorException(new LispTypeError("AREF: not an array", array));
+        throw ArefNotArrayError(array);
     }
 
     /// <summary>Specialized 3D aref setter - avoids args array allocation.</summary>
@@ -1343,7 +1649,7 @@ public static partial class Runtime
             }
             else if ((uint)idx < (uint)v._elements.Length)
             {
-                v._elements[idx] = value;
+                LispVector.StoreElement(v._elements, idx, value);
                 return value;
             }
         }
@@ -1358,7 +1664,7 @@ public static partial class Runtime
             int idx = FlatIndex("(SETF AREF)", v, new[] { idx0, idx1, idx2 }, 0, 3);
             if (v._displacedTo == null && v._bitData == null && v._numData == null)
             {
-                v._elements[idx] = value;
+                LispVector.StoreElement(v._elements, idx, value);
                 return value;
             }
             v.SetElement(idx, value);
@@ -1381,6 +1687,92 @@ public static partial class Runtime
     // (displaced, bit-vector, string, .NET array, out of range) re-boxes the
     // indices and defers to the existing slow paths so behavior is identical.
 
+
+    // ROW-MAJOR-AREF and its setter as direct entries: the compiler calls them without the argument array
+    // and the boxed subscript the registered LispFunction takes. Any rank: the row-major index is the
+    // subscript of the flat storage.
+    public static LispObject RowMajorArefL(LispObject array, long index)
+    {
+        if (array is LispVector v && v._displacedTo == null && v._bitData == null)
+        {
+            if (v._numData != null)
+            {
+                if ((ulong)index < (ulong)v._numLen) return v.NumBox((int)index);
+            }
+            else if ((ulong)index < (ulong)v._elements.Length)
+                return v._elements[(int)index] ?? Nil.Instance;
+        }
+        return RowMajorArefSlow(array, Fixnum.Make(index));
+    }
+
+    /// <summary>ROW-MAJOR-AREF of a double-float array of any rank read as a raw double: the compiler uses it
+    /// where the element is consumed as a double, so no DoubleFloat is built. Any other array is
+    /// read as RowMajorArefL reads it and must hold a DoubleFloat there, as the unbox it replaces did.</summary>
+    public static double RowMajorArefD(LispObject array, long index)
+    {
+        if (array is LispVector v && v._numKind == 6 && v._displacedTo == null && (ulong)index < (ulong)v._numLen)
+            return v.NumGetF((int)index);
+        return ((DoubleFloat)RowMajorArefL(array, index)).Value;
+    }
+
+    public static LispObject RowMajorAref(LispObject array, LispObject index)
+        => index is Fixnum f ? RowMajorArefL(array, f.Value) : RowMajorArefSlow(array, index);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static LispObject RowMajorArefSlow(LispObject arr, LispObject indexArg)
+    {
+        var idx = IntArg("ROW-MAJOR-AREF", "index", indexArg);
+        if (arr is LispVector v2)
+        {
+            if ((uint)idx >= (uint)v2.Capacity)
+                throw IndexError("ROW-MAJOR-AREF", idx, v2.Capacity, "array");
+            return v2.GetElement(idx);
+        }
+        if (arr is LispString s2)
+        {
+            if ((uint)idx >= (uint)s2.Length)
+                throw IndexError("ROW-MAJOR-AREF", idx, s2.Length, "string");
+            return LispChar.Make(s2[idx]);
+        }
+        if (TryDotNetArray(arr, out var da))
+        {
+            if ((uint)idx >= (uint)da.Length)
+                throw IndexError("ROW-MAJOR-AREF", idx, da.Length, "array");
+            return DotNetToLisp(da.GetValue(DotNetRowMajorIndices(da, idx)));
+        }
+        throw new LispErrorException(new LispTypeError("ROW-MAJOR-AREF: not an array", arr));
+    }
+
+    public static LispObject RowMajorArefSet(LispObject arr, LispObject indexArg, LispObject val)
+    {
+        var idx = IntArg("(SETF ROW-MAJOR-AREF)", "index", indexArg);
+        if (arr is LispVector v2)
+        {
+            if ((uint)idx >= (uint)v2.Capacity)
+                throw IndexError("(SETF ROW-MAJOR-AREF)", idx, v2.Capacity, "array");
+            v2.SetElement(idx, val);
+            return val;
+        }
+        if (arr is LispString s2)
+        {
+            if ((uint)idx >= (uint)s2.Length)
+                throw IndexError("(SETF ROW-MAJOR-AREF)", idx, s2.Length, "string");
+            if (val is not LispChar ch)
+                throw new LispErrorException(new LispTypeError(
+                    "(SETF ROW-MAJOR-AREF): the new element of a string must be a character",
+                    val, Startup.Sym("CHARACTER")));
+            s2[idx] = ch.Value;
+            return val;
+        }
+        if (TryDotNetArray(arr, out var da))
+        {
+            if ((uint)idx >= (uint)da.Length)
+                throw IndexError("(SETF ROW-MAJOR-AREF)", idx, da.Length, "array");
+            da.SetValue(LispToDotNet(val, da.GetType().GetElementType()!), DotNetRowMajorIndices(da, idx));
+            return val;
+        }
+        throw new LispErrorException(new LispTypeError("(SETF ROW-MAJOR-AREF): not an array", arr, Startup.Sym("ARRAY")));
+    }
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static LispObject ArefL(LispObject array, long index)
     {
@@ -1404,6 +1796,9 @@ public static partial class Runtime
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static LispObject ArefLNotVector(LispObject array, long index)
     {
+        if (array is LispVector dv && dv._displacedTo != null && dv._dimensions == null
+            && (ulong)index < (ulong)dv.Capacity)
+            return dv.GetElement((int)index);
         if (array is LispString str && (ulong)index < (ulong)str.Length)
             return LispChar.Make(str[(int)index]);
         return ArefSlow(array, Fixnum.Make(index));
@@ -1413,6 +1808,35 @@ public static partial class Runtime
     /// simple bit vector in range is written in place with no separate check of the array;
     /// anything else is checked as SBIT checks (a TYPE-ERROR for an array that is not a
     /// simple bit array) and stored the general way.</summary>
+    /// <summary>The word buffer of a simple bit vector declared (SIMPLE-BIT-VECTOR *), held as an Int64[] (the
+    /// bits are read and written as bits), or null for anything else: a non-bit array, a fill-pointered /
+    /// adjustable / displaced one, a multi-dimensional one, a non-array. NEVER signals: every access through
+    /// the buffer has an arm that is the per-element helper, which reports what it reported before the
+    /// fetch existed. A simple array keeps its storage for as long as the binding lives (BackingPinned).</summary>
+    public static long[]? BackingBits(LispObject array)
+        => array is LispVector v && v._bitData is { } w && v._dimensions == null && BackingPinned(v)
+            ? (long[])(Array)w : null;
+
+    /// <summary>The length in bits of the vector BackingBits answered a buffer for (0 for any other value).</summary>
+    public static long BitVectorSizeOf(LispObject array)
+        => array is LispVector v && v._bitData != null && v._dimensions == null && BackingPinned(v) ? v.Capacity : 0;
+
+    /// <summary>SbitSetL with the value a raw int64: a simple bit vector in range and a 0 or 1 is stored straight; anything else
+    /// is SbitSetL'"'"'s, with the same errors. Returns the value.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static long SbitSetLL(LispObject array, long index, long value)
+    {
+        if (array is LispVector v && v._bitData is { } bw && v._displacedTo == null
+            && v._dimensions == null && v.IsSimple && (ulong)index < (ulong)v.Capacity
+            && (ulong)value <= 1)
+        {
+            ulong m = 1UL << (int)(index & 63);
+            if (value == 0) bw[(int)(index >> 6)] &= ~m; else bw[(int)(index >> 6)] |= m;
+            return value;
+        }
+        return ((Fixnum)SbitSetL(array, index, Fixnum.Make(value))).Value;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static LispObject SbitSetL(LispObject array, long index, LispObject value)
     {
@@ -1452,6 +1876,20 @@ public static partial class Runtime
                 return value;
             }
         }
+        return ArefSetLSlow(array, index, value);
+    }
+
+    // The int64-subscript store that is not a plain vector: a displaced 1-D array in range is
+    // stored through the displacement; the rest takes the general path.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static LispObject ArefSetLSlow(LispObject array, long index, LispObject value)
+    {
+        if (array is LispVector dv && dv._displacedTo != null && dv._dimensions == null
+            && (ulong)index < (ulong)dv.Capacity)
+        {
+            dv.SetElement((int)index, value);
+            return value;
+        }
         return ArefSetSlow(array, Fixnum.Make(index), value);
     }
 
@@ -1459,12 +1897,17 @@ public static partial class Runtime
     public static LispObject Aref2DL(LispObject array, long i0, long i1)
     {
         if (array is LispVector v
-            && v._displacedTo == null && v._bitData == null
+            && v._displacedTo == null
             && v._dimensions != null && v._dimensions.Length == 2
             && (ulong)i0 < (ulong)v._dimensions[0] && (ulong)i1 < (ulong)v._dimensions[1])
         {
             long idx = i0 * v._dimensions[1] + i1;
-            if (v._numData != null)
+            if (v._bitData is { } bits)
+            {
+                if ((ulong)idx < (ulong)v.Capacity)
+                    return Fixnum.Make((long)((bits[(int)(idx >> 6)] >> (int)(idx & 63)) & 1));
+            }
+            else if (v._numData != null)
             {
                 if ((ulong)idx < (ulong)v._numLen)
                     return v.NumBox((int)idx);
@@ -1475,16 +1918,40 @@ public static partial class Runtime
         return Aref2DSlow(array, Fixnum.Make(i0), Fixnum.Make(i1));
     }
 
+    /// <summary>AREF of a rank-2 double-float array read as a raw double, for the compiler where the element is
+    /// consumed as a double. Any other array is read as Aref2DL reads it and must hold a DoubleFloat.</summary>
+    public static double Aref2DD(LispObject array, long i0, long i1)
+    {
+        if (array is LispVector v && v._numKind == 6
+            && v._displacedTo == null && v._dimensions != null && v._dimensions.Length == 2
+            && (ulong)i0 < (ulong)v._dimensions[0] && (ulong)i1 < (ulong)v._dimensions[1])
+        {
+            long idx = i0 * v._dimensions[1] + i1;
+            if ((ulong)idx < (ulong)v._numLen) return v.NumGetF((int)idx);
+        }
+        return ((DoubleFloat)Aref2DL(array, i0, i1)).Value;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static LispObject ArefSet2DL(LispObject array, long i0, long i1, LispObject value)
     {
         if (array is LispVector v
-            && v._displacedTo == null && v._bitData == null
+            && v._displacedTo == null
             && v._dimensions != null && v._dimensions.Length == 2
             && (ulong)i0 < (ulong)v._dimensions[0] && (ulong)i1 < (ulong)v._dimensions[1])
         {
             long idx = i0 * v._dimensions[1] + i1;
-            if (v._numData != null)
+            if (v._bitData is { } bits)
+            {
+                if ((ulong)idx < (ulong)v.Capacity && value is Fixnum bf && (ulong)bf.Value <= 1UL)
+                {
+                    int k = (int)idx;
+                    ulong m = 1UL << (k & 63);
+                    if (bf.Value == 0) bits[k >> 6] &= ~m; else bits[k >> 6] |= m;
+                    return value;
+                }
+            }
+            else if (v._numData != null)
             {
                 if ((ulong)idx < (ulong)v._numLen && v.TryNumStore((int)idx, value))
                     return value;
@@ -1555,7 +2022,7 @@ public static partial class Runtime
     {
         if (v._numData == null)
         {
-            v._elements[k] = Fixnum.Make(x);
+            LispVector.StoreElement(v._elements, k, Fixnum.Make(x));
             return true;
         }
         if (!v.IsRawNumKind || v.IsFloatNumKind) return false;
@@ -1681,7 +2148,7 @@ public static partial class Runtime
         if (dn == null)
         {
             if (sn != null) return false;
-            d._elements[dx] = s._elements[sx] ?? Nil.Instance;
+            LispVector.StoreElement(d._elements, dx, s._elements[sx] ?? Nil.Instance);
             return true;
         }
         if (sn == null || d._numKind != s._numKind || d._numNarrow != s._numNarrow)
@@ -2235,20 +2702,24 @@ public static partial class Runtime
     /// <summary>The element-type violation an out-of-width store would commit,
     /// as the error NumSet raises for the same value on the boxed path. The
     /// hoisted store path has no LispVector to ask, so the check is here.</summary>
+    // The checks are small and inline into the store loop; the error is built by a
+    // separate method so the inlined part stays a compare and a branch.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static long CheckStoreU8(long v)
-        => (ulong)v <= byte.MaxValue ? v
-           : throw new LispErrorException(new LispTypeError(
-               $"element value {v} does not fit (UNSIGNED-BYTE 8)", Fixnum.Make(v)));
+        => (ulong)v <= byte.MaxValue ? v : throw StoreWidthError(v, "UNSIGNED-BYTE 8");
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static long CheckStoreU16(long v)
-        => (ulong)v <= ushort.MaxValue ? v
-           : throw new LispErrorException(new LispTypeError(
-               $"element value {v} does not fit (UNSIGNED-BYTE 16)", Fixnum.Make(v)));
+        => (ulong)v <= ushort.MaxValue ? v : throw StoreWidthError(v, "UNSIGNED-BYTE 16");
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static long CheckStoreI32(long v)
-        => v >= int.MinValue && v <= int.MaxValue ? v
-           : throw new LispErrorException(new LispTypeError(
-               $"element value {v} does not fit (SIGNED-BYTE 32)", Fixnum.Make(v)));
+        => v >= int.MinValue && v <= int.MaxValue ? v : throw StoreWidthError(v, "SIGNED-BYTE 32");
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Exception StoreWidthError(long v, string type) =>
+        new LispErrorException(new LispTypeError(
+            $"element value {v} does not fit ({type})", Fixnum.Make(v)));
 
     /// <summary>The store into a hoisted buffer whose element type is
     /// (UNSIGNED-BYTE BITS) narrower than the buffer ((unsigned-byte 32) in a
@@ -2263,6 +2734,7 @@ public static partial class Runtime
     public static long CheckStoreSigned(long v, int bits)
         => (v >> (bits - 1)) is 0 or -1 ? v : throw NarrowStoreError(v, "SIGNED-BYTE", bits);
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static Exception NarrowStoreError(long v, string head, int bits) =>
         new LispErrorException(new LispTypeError(
             $"element value {v} does not fit ({head} {bits})", Fixnum.Make(v),
@@ -2280,6 +2752,7 @@ public static partial class Runtime
     public static LispObject CheckU64Arg(LispObject value)
         => IsU64(value) ? value : throw TypedEntryTypeError(value, SizedByte("UNSIGNED-BYTE", 64));
 
+    [MethodImpl(MethodImplOptions.NoInlining)]
     private static Exception NotU64Error(LispObject value) =>
         new LispErrorException(new LispTypeError(
             $"element value {value} does not fit (UNSIGNED-BYTE 64)", value,
@@ -2287,6 +2760,7 @@ public static partial class Runtime
 
     /// <summary>An int64 stored into an (unsigned-byte 64) element: its bits
     /// are its value only when it is not negative.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static long CheckStoreU64(long v)
         => v >= 0 ? v : throw NotU64Error(Fixnum.Make(v));
 
@@ -2788,6 +3262,11 @@ public static partial class Runtime
         return LispStruct.Create(sym, slots);
     }
 
+    // The compiled %MAKE-STRUCT of no slots: no argument array either.
+    public static LispObject MakeStruct0(LispObject typeName)
+        => typeName is Symbol sym ? LispStruct.Create(sym, LispStruct.NoSlots)
+            : throw new LispErrorException(new LispTypeError("MAKE-STRUCT: type name must be a symbol", typeName));
+
     // The compiled %MAKE-STRUCT of 1 to 4 slots: no argument array when the slots
     // all go into the instance's fields.
     public static LispObject MakeStruct1(LispObject typeName, LispObject a)
@@ -2889,7 +3368,7 @@ public static partial class Runtime
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static LispObject StructRefIT(LispObject obj, int packed, LispObject type)
     {
-        if (LispStruct.TryAs(obj, out var s) && ReferenceEquals(s.TypeName, type)
+        if (LispStruct.TryAs(obj, out var s) && StructNameIncludes(s.TypeName, type)
             && (s.BoxedSlotOrNull(packed) ?? s.RawSlotBoxedOrNull(packed)) is LispObject v) return v;
         return StructRefITSlow(obj, packed, type);
     }
@@ -2913,19 +3392,38 @@ public static partial class Runtime
         return false;
     }
 
+    /// <summary>NAME is TYPE or has TYPE among its included structures by the StructParent links: the test the
+    /// structure accessors make of their argument, so that an accessor of an included structure applied to an
+    /// instance of a subtype (at any depth) stays on the fast path. A name this does not accept may still be
+    /// accepted by the slow paths (a class-based check).</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool StructNameIncludes(Symbol name, LispObject type)
+    {
+        if (ReferenceEquals(name, type)) return true;
+        var p = name.StructParent;
+        if (p == null) return false;
+        return ReferenceEquals(p, type) || StructIncludesByChain(p, type);
+    }
+
     /// <summary>StructRefIT for a type whose representations are in MASK.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static LispObject StructRefITMasked(LispObject obj, int packed, LispObject type, int mask)
     {
-        if (LispStruct.IsKnown(obj, mask, out var s) && ReferenceEquals(s.TypeName, type)
-            && (s.BoxedSlotOrNull(packed) ?? s.RawSlotBoxedOrNull(packed)) is LispObject v) return v;
+        if (LispStruct.IsKnown(obj, mask, out var s) && StructNameIncludes(s.TypeName, type))
+        {
+            if (s.BoxedSlotOrNullMasked(packed, mask) is LispObject b) return b;
+            // A raw fixnum or double slot of an instance that keeps its raw slots in fields: the cell is read here, where
+            // the representation is known, instead of through RawSlotBoxedOrNull's second look at the layout.
+            if (LispStruct.TryReadRawInlineBoxed(obj, mask, packed) is LispObject rv) return rv;
+            if (s.RawSlotBoxedOrNull(packed) is LispObject v) return v;
+        }
         return StructRefITSlow(obj, packed, type);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static LispObject StructSetIT(LispObject obj, int packed, LispObject value, LispObject type)
     {
-        if (LispStruct.TryAs(obj, out var s) && ReferenceEquals(s.TypeName, type)
+        if (LispStruct.TryAs(obj, out var s) && StructNameIncludes(s.TypeName, type)
             && (s.TrySetBoxedSlot(packed, value)
                 || (value is Fixnum fx && s.TrySetRawFixnumSlot(packed, fx.Value)))) return value;
         return StructSetITSlow(obj, packed, value, type);
@@ -2944,8 +3442,8 @@ public static partial class Runtime
     public static LispObject StructSetITMasked(LispObject obj, int packed, LispObject value,
                                                LispObject type, int mask)
     {
-        if (LispStruct.IsKnown(obj, mask, out var s) && ReferenceEquals(s.TypeName, type)
-            && (s.TrySetBoxedSlot(packed, value)
+        if (LispStruct.IsKnown(obj, mask, out var s) && StructNameIncludes(s.TypeName, type)
+            && (s.TrySetBoxedSlotMasked(packed, value, mask)
                 || (value is Fixnum fx && s.TrySetRawFixnumSlot(packed, fx.Value)))) return value;
         return StructSetITSlow(obj, packed, value, type);
     }
@@ -2960,11 +3458,57 @@ public static partial class Runtime
     public static LispObject StructDecf(LispObject obj, LispObject packed, LispObject delta, LispObject type, LispObject info)
         => StructAdd(obj, packed, delta, type, info, true);
 
+    /// <summary>StructIncf / StructDecf for a form whose value nobody reads: the sum is stored and not boxed.</summary>
+    public static void StructIncfVoid(LispObject obj, LispObject packed, LispObject delta, LispObject type, LispObject info)
+        => StructAddVoid(obj, packed, delta, type, info, false);
+
+    public static void StructDecfVoid(LispObject obj, LispObject packed, LispObject delta, LispObject type, LispObject info)
+        => StructAddVoid(obj, packed, delta, type, info, true);
+
+    private static void StructAddVoid(LispObject obj, LispObject packedObj, LispObject delta, LispObject type,
+                                      LispObject info, bool subtract)
+    {
+        int packed = (int)((Fixnum)packedObj).Value;
+        if (delta is Fixnum d && LispStruct.TryAs(obj, out var s) && StructNameIncludes(s.TypeName, type)
+            && s.TryAddRawFixnum(packed, d.Value, subtract, out _))
+            return;
+        StructAdd(obj, packedObj, delta, type, info, subtract);
+    }
+
+    /// <summary>StructIncf / StructDecf with the slot index and the delta as machine integers, for a structure whose raw slots live in
+    /// its fields (MASK): the raw cell is updated in place when the sum is still a fixnum, and the new value boxed. Anything else
+    /// (another representation, a boxed slot, another version, a sum that leaves int64) takes the general path.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static LispObject StructIncfK(LispObject obj, int packed, long delta, LispObject type, int mask, LispObject info)
+    {
+        if (LispStruct.TryRawInline(obj, mask, packed, LispStruct.RawLong, out int pos)
+            && StructNameIncludes(Unsafe.As<LispStruct>(obj).TypeName, type))
+        {
+            ref long cell = ref LispStruct.RawInlineCell(obj, pos);
+            long cur = cell, r = unchecked(cur + delta);
+            if (((cur ^ r) & (delta ^ r)) >= 0) { cell = r; return Fixnum.Make(r); }
+        }
+        return StructAdd(obj, Fixnum.Make(packed), Fixnum.Make(delta), type, info, false);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static LispObject StructDecfK(LispObject obj, int packed, long delta, LispObject type, int mask, LispObject info)
+    {
+        if (LispStruct.TryRawInline(obj, mask, packed, LispStruct.RawLong, out int pos)
+            && StructNameIncludes(Unsafe.As<LispStruct>(obj).TypeName, type))
+        {
+            ref long cell = ref LispStruct.RawInlineCell(obj, pos);
+            long cur = cell, r = unchecked(cur - delta);
+            if (((cur ^ delta) & (cur ^ r)) >= 0) { cell = r; return Fixnum.Make(r); }
+        }
+        return StructAdd(obj, Fixnum.Make(packed), Fixnum.Make(delta), type, info, true);
+    }
+
     private static LispObject StructAdd(LispObject obj, LispObject packedObj, LispObject delta, LispObject type,
                                         LispObject info, bool subtract)
     {
         int packed = (int)((Fixnum)packedObj).Value;
-        if (delta is Fixnum d && LispStruct.TryAs(obj, out var s) && ReferenceEquals(s.TypeName, type)
+        if (delta is Fixnum d && LispStruct.TryAs(obj, out var s) && StructNameIncludes(s.TypeName, type)
             && s.TryAddRawFixnum(packed, d.Value, subtract, out long r))
             return Fixnum.Make(r);
         var cur = StructRefIT(obj, packed, type);
@@ -2980,7 +3524,7 @@ public static partial class Runtime
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static LispObject StructOf(LispObject obj, LispObject type)
     {
-        if (LispStruct.TryAs(obj, out var s) && ReferenceEquals(s.TypeName, type)) return obj;
+        if (LispStruct.TryAs(obj, out var s) && StructNameIncludes(s.TypeName, type)) return obj;
         return StructOfSlow(obj, type);
     }
 
@@ -2988,7 +3532,7 @@ public static partial class Runtime
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static LispObject StructOfMasked(LispObject obj, LispObject type, int mask)
     {
-        if (LispStruct.IsKnown(obj, mask, out var s) && ReferenceEquals(s.TypeName, type)) return obj;
+        if (LispStruct.IsKnown(obj, mask, out var s) && StructNameIncludes(s.TypeName, type)) return obj;
         return StructOfSlow(obj, type);
     }
 
@@ -3217,6 +3761,23 @@ public static partial class Runtime
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static long StructRefLSlow(LispObject obj, int packed) => StructRefL(obj, packed);
 
+    /// <summary>StructOfMasked followed by StructRefLK as one call: a raw fixnum slot of a structure
+    /// of exactly TYPE whose raw slots live in its fields. The structure test and the cell lookup share
+    /// one representation test; anything else (a subtype, another type, a layout of another version)
+    /// takes the two calls.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static long StructRefLKT(LispObject obj, int packed, LispObject type, int mask)
+    {
+        if (LispStruct.TryRawInline(obj, mask, packed, LispStruct.RawLong, out int pos)
+            && StructNameIncludes(Unsafe.As<LispStruct>(obj).TypeName, type))
+            return LispStruct.RawInlineCell(obj, pos);
+        return StructRefLKTSlow(obj, packed, type, mask);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static long StructRefLKTSlow(LispObject obj, int packed, LispObject type, int mask)
+        => StructRefLK(StructOfMasked(obj, type, mask), packed, mask);
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static long StructSetLK(LispObject obj, int packed, long value, int mask)
     {
@@ -3225,6 +3786,9 @@ public static partial class Runtime
             LispStruct.RawInlineCell(obj, pos) = value;
             return value;
         }
+        // A fixnum into a slot that is not raw (a T slot, a boxed one): boxed here, where the representation is known, instead of
+        // through StructSetL's lookups.
+        if (LispStruct.IsKnown(obj, mask, out var s) && s.TrySetBoxedSlotMasked(packed, Fixnum.Make(value), mask)) return value;
         return (mask & 31) != 0 ? StructSetL(obj, packed, value) : StructSetLSlow(obj, packed, value);
     }
 

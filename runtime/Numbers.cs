@@ -80,15 +80,41 @@ public sealed class Bignum : Number
 
 public sealed class Ratio : Number
 {
-    public BigInteger Numerator { get; }
-    public BigInteger Denominator { get; }
+    // A ratio is kept as two longs while both parts fit (the reduced denominator is positive), and as two
+    // BigIntegers otherwise: a ratio is small exactly when numerator and denominator fit a long, so equal ratios
+    // have the same form.
+    private readonly long _nl, _dl;
+    private readonly BigInteger[]? _big;
+
+    public BigInteger Numerator => _big == null ? _nl : _big[0];
+    public BigInteger Denominator => _big == null ? _dl : _big[1];
+
+    /// <summary>True when both parts fit a long (NumL and DenL hold them).</summary>
+    internal bool IsSmall => _big == null;
+    internal long NumL => _nl;
+    internal long DenL => _dl;
 
     private Ratio(BigInteger num, BigInteger den)
     {
-        Numerator = num;
-        Denominator = den;
+        if (num >= long.MinValue && num <= long.MaxValue && den <= long.MaxValue)
+        {
+            _nl = (long)num;
+            _dl = (long)den;
+        }
+        else
+            _big = new[] { num, den };
         DotCL.Diagnostics.AllocCounter.Inc("Ratio");
     }
+
+    private Ratio(long num, long den)
+    {
+        _nl = num;
+        _dl = den;
+        DotCL.Diagnostics.AllocCounter.Inc("Ratio");
+    }
+
+    /// <summary>The ratio NUM/DEN for a reduced fraction of longs (DEN positive, gcd 1, DEN not 1, NUM not 0).</summary>
+    internal static Ratio MakeSmall(long num, long den) => new Ratio(num, den);
 
     public static Number Make(BigInteger num, BigInteger den)
     {
@@ -126,19 +152,32 @@ public sealed class Ratio : Number
         return new Ratio(num, den);
     }
 
+    /// <summary>MakeReduced for two longs: the fraction is reduced, the sign may be in DEN.</summary>
+    public static Number MakeReduced(long num, long den)
+    {
+        if (den == 0) throw new DivideByZeroException("Division by zero");
+        if (num == long.MinValue || den == long.MinValue)
+            return MakeReduced((BigInteger)num, (BigInteger)den);
+        if (den < 0) { num = -num; den = -den; }
+        if (den == 1 || num == 0) return Fixnum.Make(num);
+        return new Ratio(num, den);
+    }
+
     public override string ToString() => $"{Numerator}/{Denominator}";
 
     public override bool Equals(object? obj) =>
-        obj is Ratio other && Numerator == other.Numerator && Denominator == other.Denominator;
+        obj is Ratio other
+        && (IsSmall ? other.IsSmall && _nl == other._nl && _dl == other._dl
+                    : !other.IsSmall && Numerator == other.Numerator && Denominator == other.Denominator);
 
-    public override int GetHashCode() => HashCode.Combine(Numerator, Denominator);
+    public override int GetHashCode() => IsSmall ? HashCode.Combine(_nl, _dl) : HashCode.Combine(Numerator, Denominator);
 }
 
 /// <summary>A first-class CLR <see cref="decimal"/> (System.Decimal) value: a base-10,
 /// scale-preserving number (96-bit mantissa x 10^-scale). Distinct third exactness
 /// category, <c>numberp</c>/<c>realp</c>=T but <c>rationalp</c>=<c>floatp</c>=NIL, so
 /// that trailing-zero / scale information (1.00m != representation of 1) survives, which a
-/// CL ratio would normalize away. It arises only from explicit construction (#m literal),
+/// CL ratio would normalize away. It arises only from explicit construction (a 1.50m0 literal),
 /// coercion, or .NET interop; standard arithmetic treats it by its exact rational value and
 /// yields standard tower types (conservative extension: existing code never meets it).</summary>
 public class LispDecimal : Number
@@ -150,6 +189,11 @@ public class LispDecimal : Number
         Value = value;
         DotCL.Diagnostics.AllocCounter.Inc("LispDecimal");
     }
+
+    /// <summary>The decimal with the four 32-bit words of <c>decimal.GetBits</c> (low, mid, high, flags),
+    /// scale included: how a literal is written into a fasl and read back in another process.</summary>
+    public static LispObject FromBits(int lo, int mid, int hi, int flags) =>
+        new LispDecimal(new decimal(new[] { lo, mid, hi, flags }));
 
     /// <summary>Exact rational value (num/den, un-normalized denominator = 10^scale).
     /// Always exact: a decimal is mantissa/10^scale by construction.</summary>
@@ -173,9 +217,16 @@ public class LispDecimal : Number
         return (Number)Ratio.Make(num, den);
     }
 
-    // "#m1.50": round-trippable, scale preserved (InvariantCulture "." decimal point).
-    public override string ToString() =>
-        "#m" + Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+    /// <summary>The literal that reads back as this decimal with its scale: the digits and a point, then m0 (1.50m0,
+    /// 15.m0, -0.25m0). The digits are always base 10, whatever *PRINT-BASE* is, and a point is always written.</summary>
+    public static string FormatLiteral(decimal value)
+    {
+        var s = value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+        return (s.IndexOf('.') < 0 ? s + "." : s) + "m0";
+    }
+
+    // "1.50m0": round-trippable, scale preserved.
+    public override string ToString() => FormatLiteral(Value);
 
     // EQL is representation-sensitive (scale included): 1.0m and 1.00m are NOT eql,
     // though = compares them equal (via the exact rational value in the tower). GetBits

@@ -71,29 +71,29 @@ for all-ones.
 ## Decimal
 
 `System.Decimal` is the one .NET number no Lisp type can hold, because it
-records how many decimal places it has: `1.5m` and `1.50m` are the same
+records how many decimal places it has: `1.5m0` and `1.50m0` are the same
 quantity but not the same value. dotcl gives it a type of its own rather than
 quietly dropping that.
 
-Write one with `#m`, and it prints the same way:
+Write one as `1.50m0` (digits, a point, `m`, an exponent), and it prints the same way:
 
 ```lisp
-#m1.50                     ; => #m1.50           the trailing zero survives
-(dotcl:decimalp #m1.50)    ; => T
+1.50m0                     ; => 1.50m0           the trailing zero survives
+(dotcl:decimalp 1.50m0)    ; => T
 ```
 
 It is a real number but neither rational nor float; a third exactness
 category:
 
 ```lisp
-(list (numberp #m1.5) (realp #m1.5) (rationalp #m1.5) (floatp #m1.5))
+(list (numberp 1.5m0) (realp 1.5m0) (rationalp 1.5m0) (floatp 1.5m0))
 ;; => (T T NIL NIL)
 ```
 
 `=` compares quantity, `eql` compares representation:
 
 ```lisp
-(list (= #m1.0 #m1.00) (eql #m1.0 #m1.00))    ; => (T NIL)
+(list (= 1.0m0 1.00m0) (eql 1.0m0 1.00m0))    ; => (T NIL)
 ```
 
 Ordinary arithmetic never produces a decimal. Mixing one into a standard
@@ -102,10 +102,10 @@ decimal places, meaningless once you have left the decimal domain, does not
 silently follow the value around:
 
 ```lisp
-(+ #m1.5 1)          ; => 5/2
-(rational #m1.50)    ; => 3/2
-(float #m1.5)        ; => 1.5
-(coerce 1/2 'dotcl:decimal)   ; => #m0.5
+(+ 1.5m0 1)          ; => 5/2
+(rational 1.50m0)    ; => 3/2
+(float 1.5m0)        ; => 1.5
+(coerce 1/2 'dotcl:decimal)   ; => 0.5m0
 ```
 
 To keep decimal semantics through a calculation, say so. In the scope of a
@@ -115,8 +115,8 @@ and the decimal places are preserved:
 ```lisp
 (defun dsum (x y) (declare (type dotcl:decimal x y)) (+ x y))
 
-(dsum #m1.50 #m2.25)    ; => #m3.75      decimal arithmetic
-(+ #m1.50 #m2.25)       ; => 15/4        undeclared: ordinary arithmetic
+(dsum 1.50m0 2.25m0)    ; => 3.75m0      decimal arithmetic
+(+ 1.50m0 2.25m0)       ; => 15/4        undeclared: ordinary arithmetic
 ```
 
 Mixing a decimal with a float inside such a scope is an error, not a silent
@@ -124,7 +124,7 @@ conversion; the same rule .NET itself applies:
 
 ```lisp
 (defun dmix (x y) (declare (type dotcl:decimal x) (type double-float y)) (+ x y))
-(dmix #m1.5 2.0d0)      ; signals: coerce explicitly, e.g. (rational x) or (float x)
+(dmix 1.5m0 2.0d0)      ; signals: coerce explicitly, e.g. (rational x) or (float x)
 ```
 
 Marshalling is exact in both directions. A Lisp rational goes into a `decimal`
@@ -132,7 +132,7 @@ parameter when it is exactly representable, and signals when it is not, rather
 than rounding behind your back:
 
 ```lisp
-(dotnet:static "System.Decimal" "Multiply" 1/2 4)    ; => #m2.0
+(dotnet:static "System.Decimal" "Multiply" 1/2 4)    ; => 2.0m0
 (dotnet:static "System.Decimal" "Multiply" 1/3 1)    ; signals
 ```
 

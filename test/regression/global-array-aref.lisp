@@ -82,7 +82,7 @@
 (deftest global-array-aref.a-wrong-type-still-signals
   (let ((old *gal-fx*))
     (unwind-protect
-         (progn (setq *gal-fx* (list 1 2 3))
+         (progn (%set-symbol-value-unchecked (quote *gal-fx*) (list 1 2 3))
                 (handler-case (gal-fx 1) (type-error () :type-error) (error () :other-error)))
       (setq *gal-fx* old)))
   :type-error)

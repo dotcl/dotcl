@@ -166,7 +166,24 @@ public static partial class Runtime
         if (!supersGiven && FindClassOrNil(Startup.Sym("STANDARD-OBJECT")) is LispClass stdObj)
             supersSpec = new Cons(stdObj, Nil.Instance);
         var (supers, _) = ParseClassInitargs(supersSpec, Nil.Instance);
-        return MakeClassCore(nameSym, supers, Nil.Instance, metaclass, extra.ToArray());
+        var made = MakeClassCore(nameSym, supers, Nil.Instance, metaclass, extra.ToArray());
+        // AMOP: initializing a class defines the reader and writer methods its direct slots
+        // name, whether or not the class is reachable by its name (cl-avro makes a class this
+        // way and then looks the readers up by their uninterned names).
+        if (made is LispClass madeCls) DefinePendingAccessorsUnregistered(madeCls);
+        return made;
+    }
+
+    /// <summary>DefinePendingAccessors for a class MAKE-INSTANCE made: one nobody registered under
+    /// its name gets its methods through a temporary name that stands for the class object.</summary>
+    private static void DefinePendingAccessorsUnregistered(LispClass c)
+    {
+        if (c.PendingAccessors == null) return;
+        if (FindClassOrNil(c.Name) == c) { DefinePendingAccessors(c, c); return; }
+        var temp = new Symbol("%ANONYMOUS-CLASS");
+        _classRegistry[temp] = c;
+        try { DefinePendingAccessors(c, c, temp); }
+        finally { _classRegistry.TryRemove(temp, out _); }
     }
 
     /// <summary>MAKE-INSTANCE of a slot-definition class (AMOP 5.4.2). A slot
@@ -326,7 +343,14 @@ public static partial class Runtime
                 if (EnsureClassOverridden(ecGf, prior))
                 {
                     var viaGf = new List<LispObject> { (LispObject?)prior ?? Nil.Instance, sym };
-                    if (metaclass != null) { viaGf.Add(Startup.Keyword("METACLASS")); viaGf.Add(metaclass); }
+                    // The :METACLASS of DEFCLASS is the class name as written (SBCL and AMOP's example methods compare
+                    // it with SYMBOLs); the class object only when the name no longer finds it.
+                    if (metaclass != null)
+                    {
+                        viaGf.Add(Startup.Keyword("METACLASS"));
+                        viaGf.Add(metaclass.Name != null && _classRegistry.TryGetValue(metaclass.Name, out var mcReg) && ReferenceEquals(mcReg, metaclass)
+                                  ? metaclass.Name : metaclass);
+                    }
                     viaGf.Add(Startup.Keyword("DIRECT-SUPERCLASSES")); viaGf.Add(supersList);
                     bool hasSlotPlists = false;
                     if (extraInitargs != null)
@@ -440,11 +464,6 @@ public static partial class Runtime
         // Lisp-level slots are initialized from the slot's options.
         if (metaclass != null)
         {
-            ApplyDirectSlotDefinitionClass(cls);
-            if (slotPlists != null && slotPlists.Count == cls.DirectSlots.Length)
-                for (int si = 0; si < slotPlists.Count; si++)
-                    if (!ReferenceEquals(slotPlists[si].Slot, cls.DirectSlots[si]))
-                        slotPlists[si] = (slotPlists[si].Plist, cls.DirectSlots[si]);
             // A class is an instance of its metaclass. Run the real CLOS init protocol
             // on the class object so the metaclass's added slots get their initforms
             // AND any inherited initialize-instance / shared-initialize :after
@@ -502,6 +521,7 @@ public static partial class Runtime
         }
         // Skip finalization if a superclass, direct or not, is forward-referenced:
         // the class is finalized when that one is defined (RefinalizeDependents).
+        foreach (var s in supers) RunFinalizeHooks(s);
         bool hasForwardRef = cls.IsForwardReferenced;
         foreach (var s in supers)
         {
@@ -515,10 +535,11 @@ public static partial class Runtime
             // its key slots in a FINALIZE-INHERITANCE :AFTER method). A class the
             // metaclass already finalized from its INITIALIZE-INSTANCE is not
             // finalized again.
-            if (metaclass != null && Startup.Sym("FINALIZE-INHERITANCE").Function is LispFunction fi)
-                fi.Invoke(new LispObject[] { cls });
+            bool viaMetaclass = metaclass != null && Startup.Sym("FINALIZE-INHERITANCE").Function is LispFunction;
             if (!IsClassFinalized(cls))
                 cls.FinalizeClass();
+            // The metaclass's FINALIZE-INHERITANCE methods run later (RunFinalizeHooks).
+            if (viaMetaclass) cls.FinalizeHooksPending = true;
         }
         return cls;
     }
@@ -543,13 +564,6 @@ public static partial class Runtime
         {
             slotPlists = new List<(LispObject, SlotDefinition)>(slots.Count);
             foreach (var sd in slots) slotPlists.Add((CanonicalSlotPlist(sd), sd));
-        }
-        // DIRECT-SLOT-DEFINITION-CLASS is consulted for each new slot, as on first
-        // definition.
-        for (int si = 0; si < slotPlists.Count; si++)
-        {
-            var adopted = ApplyDirectSlotDefinitionClass(existing, slotPlists[si].Slot);
-            if (!ReferenceEquals(adopted, slotPlists[si].Slot)) slotPlists[si] = (slotPlists[si].Plist, adopted);
         }
         var plistItems = new LispObject[slotPlists.Count];
         for (int i = 0; i < plistItems.Length; i++) plistItems[i] = slotPlists[i].Plist;
@@ -686,7 +700,7 @@ public static partial class Runtime
     }
 
     // The value of an initform whose every evaluation yields the same object.
-    private static LispObject? LiteralInitformValue(LispObject form) => form switch
+    internal static LispObject? LiteralInitformValue(LispObject form) => form switch
     {
         Number or LispChar or Nil or T => form,
         Symbol s when s.HomePackage?.Name == "KEYWORD" => form,
@@ -767,6 +781,7 @@ public static partial class Runtime
                     newSupers.Add(dflt);
                 if (!newSupers.SequenceEqual(klass.DirectSuperclasses))
                     klass.DirectSuperclasses = newSupers.ToArray();
+                    System.Threading.Interlocked.Increment(ref LispClass.SuperclassEpoch);
             }
             else if (!slotsSeen && key == Startup.Keyword("DIRECT-SLOTS"))
             {
@@ -774,6 +789,7 @@ public static partial class Runtime
                 var pending = klass.PendingSlotPlists;
                 var newSlots = new List<SlotDefinition>();
                 var fresh = new List<SlotDefinition>();
+                var matched = new List<SlotDefinition>();
                 for (var c = initargs[i + 1]; c is Cons cc; c = cc.Cdr)
                 {
                     SlotDefinition? sd = null;
@@ -781,7 +797,7 @@ public static partial class Runtime
                         foreach (var (pl, psd, snap) in pending)
                             if (ReferenceEquals(pl, cc.Car))
                             {
-                                if (PlistMatchesSnapshot(pl, snap)) sd = psd;
+                                if (PlistMatchesSnapshot(pl, snap)) { sd = psd; matched.Add(psd); }
                                 break;
                             }
                     if (sd == null)
@@ -796,7 +812,7 @@ public static partial class Runtime
                 if (!newSlots.SequenceEqual(klass.DirectSlots))
                     klass.DirectSlots = newSlots.ToArray();
                 if (klass.Metaclass != null)
-                    foreach (var sd in fresh)
+                    foreach (var sd in matched.Concat(fresh).ToList())
                     {
                         var adopted = ApplyDirectSlotDefinitionClass(klass, sd);
                         if (ReferenceEquals(adopted, sd)) continue;
@@ -869,15 +885,15 @@ public static partial class Runtime
     /// redefinition was copied into). A class that is not reachable by its name
     /// (anonymous, or not registered) gets none: the methods are defined through
     /// DEFMETHOD on the class name.</summary>
-    private static void DefinePendingAccessors(LispClass source, LispClass target)
+    private static void DefinePendingAccessors(LispClass source, LispClass target, Symbol? viaName = null)
     {
         var pending = source.PendingAccessors;
         if (pending == null) return;
         source.PendingAccessors = null;
-        if (FindClassOrNil(target.Name) != target) return;
+        if (viaName == null && FindClassOrNil(target.Name) != target) return;
         var fn = DotCL.Emitter.CilAssembler.GetFunction("%DEFINE-SLOT-ACCESSORS");
         foreach (var (slot, readers, writers) in pending)
-            fn.Invoke(new LispObject[] { target.Name, slot, readers, writers });
+            fn.Invoke(new LispObject[] { viaName ?? target.Name, slot, readers, writers });
     }
 
     /// <summary>The slot plists handed to INITIALIZE-INSTANCE or REINITIALIZE-INSTANCE,
@@ -947,7 +963,14 @@ public static partial class Runtime
                     for (int i = 0; i < initargs.Count; i++) miArgs[i + 1] = initargs[i];
                     var made = MultipleValues.Primary(miFn.Invoke(miArgs));
                     if (made is SlotDefinition adopted)
+                    {
+                        // The slot options the class was defined with stay on the slot it keeps, so
+                        // the canonical plist INITIALIZE-INSTANCE sees still names them (a
+                        // metaclass reads its own options there, even one with a NIL value).
+                        if (!ReferenceEquals(adopted, slot) && adopted.RawOptions == null)
+                            adopted.RawOptions = slot.RawOptions;
                         return adopted;
+                    }
                 }
             }
             if (dc != null) CheckSlotOptionsKnown(cls, slot, dc);
@@ -1070,7 +1093,7 @@ public static partial class Runtime
     /// <summary>Run INITIALIZE-INSTANCE (the generic function, so a user class's
     /// :around, :before and :after methods apply) on a slot definition of a
     /// user-defined slot-definition class.</summary>
-    private static void InitializeSlotDefinitionInstance(SlotDefinition slotd, IReadOnlyList<LispObject> initargs)
+    internal static void InitializeSlotDefinitionInstance(SlotDefinition slotd, IReadOnlyList<LispObject> initargs)
     {
         if (Startup.Sym("INITIALIZE-INSTANCE").Function is not LispFunction ii) return;
         var args = new LispObject[initargs.Count + 1];
@@ -1114,11 +1137,37 @@ public static partial class Runtime
     /// Set direct default initargs on a class. initargsList is a flat list: (key1 thunk1 key2 thunk2 ...).
     /// After setting, recomputes effective default initargs from CPL.
     /// </summary>
+    /// <summary>DEFCLASS's :DEFAULT-INITARGS, given to the class object BEFORE it is registered: the fresh class carries them
+    /// when %REGISTER-CLASS installs it (or copies it over the class it redefines), so no MAKE-INSTANCE ever sees the
+    /// class registered without them. Setting them after registration (SET-CLASS-DEFAULT-INITARGS, which the DEFCLASS
+    /// expansion used to do as its next step) left a window in which a redefined class had none, and an instance made in
+    /// it was built without its defaults. Returns the class.</summary>
+    public static LispObject WithDefaultInitargs(LispObject classObj, LispObject initargsList)
+    {
+        if (classObj is not LispClass cls)
+            throw new LispErrorException(new LispTypeError("WITH-DEFAULT-INITARGS: not a class", classObj));
+        cls.DirectDefaultInitargs = ParseDefaultInitargsList(initargsList);
+        cls.ComputeEffectiveDefaultInitargs();
+        cls.SimpleInitChecked = false;
+        cls.SharedInitSimpleChecked = false;
+        return classObj;
+    }
+
     public static LispObject SetClassDefaultInitargs(LispObject classObj, LispObject initargsList)
     {
         if (classObj is not LispClass cls)
             throw new LispErrorException(new LispTypeError("SET-CLASS-DEFAULT-INITARGS: not a class", classObj));
+        cls.DirectDefaultInitargs = ParseDefaultInitargsList(initargsList);
+        cls.ComputeEffectiveDefaultInitargs();
+        cls.SimpleInitChecked = false;
+        cls.SharedInitSimpleChecked = false;
+        // Subclasses inherit and cache these defaults: rebuild their plans too.
+        RefinalizeDependents(cls);
+        return classObj;
+    }
 
+    private static (Symbol Key, LispObject Form, LispFunction Thunk)[] ParseDefaultInitargsList(LispObject initargsList)
+    {
         // Two shapes are accepted. (key thunk ...) is what a FASL compiled before the
         // initform source was carried emits; (key form thunk ...) is what DEFCLASS
         // emits now. They are told apart by what follows the key, and a form is never
@@ -1145,12 +1194,6 @@ public static partial class Runtime
             }
             else break;
         }
-        cls.DirectDefaultInitargs = result.ToArray();
-        cls.ComputeEffectiveDefaultInitargs();
-        cls.SimpleInitChecked = false;
-        cls.SharedInitSimpleChecked = false;
-        // Subclasses inherit and cache these defaults: rebuild their plans too.
-        RefinalizeDependents(cls);
-        return classObj;
+        return result.ToArray();
     }
 }

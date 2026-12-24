@@ -110,7 +110,8 @@ Returns standard output and standard error as two values."
   t)
 
 (deftest rii-form-after-interrupt-evaluates
-  (and (search "CL-USER> 3" *rii-out*) t)
+  ;; the reader hook writes the prompt through standard output, so the value starts on a fresh line
+  (and (search (format nil "CL-USER> ~%3") (remove #\Return *rii-out*)) t)
   t)
 
 ;;; The interrupt at the prompt is shown the way the editor's own Ctrl+C shows

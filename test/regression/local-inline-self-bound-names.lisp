@@ -66,9 +66,7 @@
 #+dotcl
 (defun %lisb-bytes (thunk)
   (funcall thunk)
-  (let ((a0 (dotnet:static "System.GC" "GetAllocatedBytesForCurrentThread")))
-    (dotimes (i 1000) (funcall thunk))
-    (/ (- (dotnet:static "System.GC" "GetAllocatedBytesForCurrentThread") a0) 1000)))
+  (/ (min-allocated-bytes-logged (lambda () (dotimes (i 1000) (funcall thunk)))) 1000))
 
 (deftest local-inline-self-bound-names.same-names-at-the-call-site
   (list (%lisb-real 5) (%lisb-real 0))

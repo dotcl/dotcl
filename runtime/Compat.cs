@@ -93,6 +93,104 @@ internal static class Compat
     //     net5.0+ and implements the API locally on netstandard2.0. Call sites use
     //     Compat.X unconditionally, keeping behaviour identical across targets. ---
 
+    /// <summary>Widens the leading ASCII bytes of SRC[START..START+COUNT) into DST at DSTINDEX and returns how many
+    /// there were (the first byte of 0x80 or more stops it). Vectorized on net5.0+.</summary>
+    public static int WidenAscii(byte[] src, int start, int count, char[] dst, int dstIndex)
+    {
+#if NETSTANDARD2_0
+        int k = 0;
+        while (k < count && src[start + k] < 0x80) { dst[dstIndex + k] = (char)src[start + k]; k++; }
+        return k;
+#else
+        System.Text.Ascii.ToUtf16(new ReadOnlySpan<byte>(src, start, count), new Span<char>(dst, dstIndex, count), out int written);
+        return written;
+#endif
+    }
+
+    /// <summary>True when SRC[START..START+COUNT) holds only bytes below 0x80. Vectorized on net5.0+.</summary>
+    public static bool IsAscii(byte[] src, int start, int count)
+    {
+#if NETSTANDARD2_0
+        for (int k = 0; k < count; k++) if (src[start + k] >= 0x80) return false;
+        return true;
+#else
+        return System.Text.Ascii.IsValid(new ReadOnlySpan<byte>(src, start, count));
+#endif
+    }
+
+    /// <summary>Decodes well-formed UTF-8 from SRC[START..START+COUNT) into DST[DSTINDEX..DSTINDEX+DSTCOUNT): the whole
+    /// characters it can, stopping before a malformed sequence, one cut by the end of the source, or one that does
+    /// not fit the room left. Returns the chars written; BYTESUSED is the bytes they came from. net5.0+ only; on
+    /// netstandard2.0 it decodes the leading ASCII.</summary>
+    public static int DecodeUtf8Block(byte[] src, int start, int count, char[] dst, int dstIndex, int dstCount, out int bytesUsed)
+    {
+#if NETSTANDARD2_0
+        int k = 0;
+        while (k < count && k < dstCount && src[start + k] < 0x80) { dst[dstIndex + k] = (char)src[start + k]; k++; }
+        bytesUsed = k;
+        return k;
+#else
+        System.Text.Unicode.Utf8.ToUtf16(new ReadOnlySpan<byte>(src, start, count), new Span<char>(dst, dstIndex, dstCount),
+                                         out bytesUsed, out int written, replaceInvalidSequences: false, isFinalBlock: false);
+        return written;
+#endif
+    }
+
+    /// <summary>True when SRC[START..END) is well-formed UTF-8 (no overlong form, no encoded surrogate, nothing above
+    /// U+10FFFF, no truncated sequence). Vectorized on net8+.</summary>
+    public static bool IsWellFormedUtf8(byte[] src, int start, int end)
+    {
+#if NETSTANDARD2_0
+        return IsWellFormedUtf8Scalar(src, start, end);
+#else
+        return System.Text.Unicode.Utf8.IsValid(new ReadOnlySpan<byte>(src, start, end - start));
+#endif
+    }
+
+    internal static bool IsWellFormedUtf8Scalar(byte[] b, int start, int end)
+    {
+        int i = start;
+        while (i < end)
+        {
+            byte c = b[i];
+            if (c < 0x80) { i++; continue; }
+            int need; byte lo = 0x80, hi = 0xBF;
+            if (c >= 0xC2 && c <= 0xDF) need = 1;
+            else if (c >= 0xE0 && c <= 0xEF) { need = 2; if (c == 0xE0) lo = 0xA0; else if (c == 0xED) hi = 0x9F; }
+            else if (c >= 0xF0 && c <= 0xF4) { need = 3; if (c == 0xF0) lo = 0x90; else if (c == 0xF4) hi = 0x8F; }
+            else return false;
+            if (i + need >= end) return false;
+            byte c1 = b[i + 1];
+            if (c1 < lo || c1 > hi) return false;
+            for (int k = 2; k <= need; k++) if ((b[i + k] & 0xC0) != 0x80) return false;
+            i += need + 1;
+        }
+        return true;
+    }
+
+    /// <summary>Copies up to MAXCHARS little-endian UTF-16 units from SRC[START..START+COUNT) to DST, stopping before the
+    /// first surrogate (a surrogate pair is taken by the caller). Returns the units copied; a last odd byte is left.</summary>
+    public static int CopyUtf16LeUnits(byte[] src, int start, int count, char[] dst, int dstIndex, int maxChars)
+    {
+        int units = System.Math.Min(count / 2, maxChars);
+#if NETSTANDARD2_0
+        int k = 0;
+        while (k < units)
+        {
+            char u = (char)(src[start + 2 * k] | (src[start + 2 * k + 1] << 8));
+            if (u >= '\uD800' && u <= '\uDFFF') break;
+            dst[dstIndex + k] = u; k++;
+        }
+        return k;
+#else
+        var chars = System.Runtime.InteropServices.MemoryMarshal.Cast<byte, char>(new ReadOnlySpan<byte>(src, start, units * 2));
+        int stop = chars.IndexOfAnyInRange('\uD800', '\uDFFF');
+        if (stop < 0) stop = units;
+        chars.Slice(0, stop).CopyTo(new Span<char>(dst, dstIndex, stop));
+        return stop;
+#endif
+    }
+
     public static double ScaleB(double x, int n)
     {
 #if NETSTANDARD2_0
@@ -144,6 +242,95 @@ internal static class Compat
         long valueBits = BitConverter.DoubleToInt64Bits(value);
         long signBit = BitConverter.DoubleToInt64Bits(sign) & unchecked((long)0x8000000000000000);
         return BitConverter.Int64BitsToDouble((valueBits & 0x7FFFFFFFFFFFFFFF) | signBit);
+    }
+
+    private const double Log1pLn2Hi = 6.93147180369123816490e-01;
+    private const double Log1pLn2Lo = 1.90821492927058770002e-10;
+    private static readonly double[] Log1pLp =
+    {
+        0.0, 6.666666666666735130e-01, 3.999999999940941908e-01, 2.857142874366239149e-01,
+        2.222219843214978396e-01, 1.818357216161805012e-01, 1.531383769920937332e-01,
+        1.479819860511658591e-01
+    };
+
+    private static int HighWord(double x)
+        => unchecked((int)((ulong)BitConverter.DoubleToInt64Bits(x) >> 32));
+
+    private static double WithHighWord(double x, int high)
+        => BitConverter.Int64BitsToDouble(
+            ((long)(uint)high << 32) | (uint)BitConverter.DoubleToInt64Bits(x));
+
+    /// <summary>Log1p from fdlibm: log(1 + x) to under 1 ulp, as libm's log1p rounds.</summary>
+    public static double Log1p(double x)
+    {
+        int hx = HighWord(x);
+        int ax = hx & 0x7fffffff;
+        int k = 1, hu = 1;
+        double f = 0.0, c = 0.0;
+        if (hx < 0x3FDA827A)
+        {
+            if (ax >= 0x3ff00000)
+                return x == -1.0 ? double.NegativeInfinity : (x - x) / (x - x);
+            if (ax < 0x3e200000)
+                return ax < 0x3c900000 ? x : x - x * x * 0.5;
+            if (hx > 0 || hx <= unchecked((int)0xbfd2bec3))
+            {
+                k = 0;
+                f = x;
+            }
+        }
+        else if (hx >= 0x7ff00000)
+            return x + x;
+        if (k != 0)
+        {
+            double u;
+            if (hx < 0x43400000)
+            {
+                u = 1.0 + x;
+                hu = HighWord(u);
+                k = (hu >> 20) - 1023;
+                c = k > 0 ? 1.0 - (u - x) : x - (u - 1.0);
+                c /= u;
+            }
+            else
+            {
+                u = x;
+                hu = HighWord(u);
+                k = (hu >> 20) - 1023;
+                c = 0.0;
+            }
+            hu &= 0x000fffff;
+            if (hu < 0x6a09e)
+                u = WithHighWord(u, hu | 0x3ff00000);
+            else
+            {
+                k += 1;
+                u = WithHighWord(u, hu | 0x3fe00000);
+                hu = (0x00100000 - hu) >> 2;
+            }
+            f = u - 1.0;
+        }
+        double hfsq = 0.5 * f * f;
+        if (hu == 0)
+        {
+            if (f == 0.0)
+            {
+                if (k == 0) return 0.0;
+                c += k * Log1pLn2Lo;
+                return k * Log1pLn2Hi + c;
+            }
+            double rr = hfsq * (1.0 - 0.66666666666666666 * f);
+            return k == 0 ? f - rr : k * Log1pLn2Hi - ((rr - (k * Log1pLn2Lo + c)) - f);
+        }
+        double s = f / (2.0 + f);
+        double z = s * s;
+        double r1 = z * Log1pLp[1], z2 = z * z;
+        double r2 = Log1pLp[2] + z * Log1pLp[3], z4 = z2 * z2;
+        double r3 = Log1pLp[4] + z * Log1pLp[5], z6 = z4 * z2;
+        double r4 = Log1pLp[6] + z * Log1pLp[7];
+        double r = r1 + z2 * r2 + z4 * r3 + z6 * r4;
+        if (k == 0) return f - (hfsq - s * (hfsq + r));
+        return k * Log1pLn2Hi - ((hfsq - (s * (hfsq + r) + (k * Log1pLn2Lo + c))) - f);
     }
 
     public static double Acosh(double x)
@@ -590,6 +777,19 @@ internal static class Compat
     }
 #else
         => System.Numerics.BitOperations.PopCount(v);
+#endif
+
+    /// <summary>Number of leading zero bits (BitOperations.LeadingZeroCount is net core 3.0+).</summary>
+    public static int LeadingZeroCount(ulong v)
+#if NETSTANDARD2_0
+    {
+        if (v == 0) return 64;
+        int n = 0;
+        while ((v & 0x8000000000000000UL) == 0) { v <<= 1; n++; }
+        return n;
+    }
+#else
+        => System.Numerics.BitOperations.LeadingZeroCount(v);
 #endif
 
     public static uint RotateLeft(uint v, int k)

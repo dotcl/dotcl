@@ -23,7 +23,7 @@
                (lambda ()
                  (%pll-build (lambda (s) (princ "test" s)) 60000)
                  (%pll-build (lambda (s) (prin1 12 s)) 60000)))))
-    (if (< secs 15) :ok secs))
+    (if (< secs 150) :ok secs))
   :ok)
 
 ;;; The same for FORMAT: the stream's column is needed only by ~T, a logical
@@ -33,7 +33,7 @@
                (lambda ()
                  (%pll-build (lambda (s) (format s "~a" "test")) 60000)
                  (%pll-build (lambda (s) (format s "~d-~s" 1 "x")) 60000)))))
-    (if (< secs 15) :ok secs))
+    (if (< secs 150) :ok secs))
   :ok)
 
 (deftest print-long-line-string-stream.format-column

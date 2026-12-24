@@ -85,8 +85,8 @@
   "hello")
 
 (deftest clos-condition-invalid-initarg
-  ;; :no-such-slot is NOT a valid initarg: should signal an error
-  (signals-error (make-condition 'clos-test-condition :no-such-slot 42) error)
+  ;; :no-such-slot is not an initarg of the condition class: MAKE-CONDITION ignores it, as SBCL does
+  (typep (make-condition 'clos-test-condition :no-such-slot 42) 'clos-test-condition)
   t)
 
 ;;; reinitialize-instance validates initargs when no custom methods exist
@@ -213,9 +213,12 @@
     (program-error () :ok))
   :ok)
 
-;;; call-next-method with args that change applicable method set must error
+;;; call-next-method with args that change applicable method set must error in safe code (safety 3;
+;;; below that the arguments are passed on, as in SBCL: call-next-method-unwrapped-item.lisp)
 (defgeneric cnm-applicability-gf (x))
-(defmethod cnm-applicability-gf ((x (eql 0))) (call-next-method 1))
+(defmethod cnm-applicability-gf ((x (eql 0)))
+  (declare (optimize (safety 3)))
+  (call-next-method 1))
 (defmethod cnm-applicability-gf ((x t)) :base)
 
 (deftest cnm-applicability-check

@@ -50,16 +50,20 @@ public static partial class Runtime
     }
 
     /// <summary>True when M takes or returns a ref struct, so reflection cannot call it.</summary>
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<System.Reflection.MethodInfo, bool>
+        _needsSpanStub = new();
+
     internal static bool NeedsSpanStub(System.Reflection.MethodInfo m)
-    {
-        if (IsByRefLikeType(m.ReturnType)) return true;
-        foreach (var p in m.GetParameters())
+        => _needsSpanStub.GetOrAdd(m, static mm =>
         {
-            var t = p.ParameterType.IsByRef ? p.ParameterType.GetElementType()! : p.ParameterType;
-            if (IsByRefLikeType(t)) return true;
-        }
-        return false;
-    }
+            if (IsByRefLikeType(mm.ReturnType)) return true;
+            foreach (var p in mm.GetParameters())
+            {
+                var t = p.ParameterType.IsByRef ? p.ParameterType.GetElementType()! : p.ParameterType;
+                if (IsByRefLikeType(t)) return true;
+            }
+            return false;
+        });
 
     /// <summary>Order among same-arity overloads: ones taking neither spans nor
     /// memories first (what was chosen before spans could be passed), then span

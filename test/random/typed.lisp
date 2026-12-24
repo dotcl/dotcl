@@ -824,14 +824,16 @@
       (destructuring-bind (x) (rf-yparts size 1)
         (let ((p (rf-ysym "YP")) (g (rf-ysym "YFN"))
               (ft (rf-pick 'double-float 'single-float)))
-          `(handler-case
+          ;; One value: TRUNCATE answers two, the second a float, and a MULTIPLE-VALUE-CALL of #'+ over a local
+          ;; function whose body ends in this form would add it (and the harness expects an integer).
+          `(values (handler-case
                (flet ((,g (,p) (declare (type ,ft ,p)) (truncate (* ,p 2))))
                  ,@(rcase (1 nil) (1 `((declare (inline ,g)))) (1 `((declare (notinline ,g)))))
                  ,(rcase
                     (3 `(,g ,x))
                     (1 `(,g 1/2))
                     (2 `(,g (float (mod ,x 1000) ,(rf-proto ft))))))
-             (error () -1))))))
+             (error () -1)))))))
 
 ;;; Multiple values across non-local exits
 

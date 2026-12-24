@@ -61,8 +61,8 @@ The unit owns the packages and modules that the `defpackage`,
 `define-package`, `make-package`, `provide` and `:nicknames` forms under the
 directory of the `.asd` spell; pass `:packages` when the library makes others
 (a trailing `*` matches any suffix). Both versions can also be put in units
-with two `add-unit` calls. `test/package-units-swank/` connects SLIME 2.31 and
-the current SLIME to such an image at the same time.
+with two `add-unit` calls. SLIME 2.31 and a newer SLIME have been connected to
+one such image at the same time this way.
 
 What a unit does not separate: global variables of CL and of shared
 libraries (`*debugger-hook*`, `*features*`, `*readtable*`), methods both

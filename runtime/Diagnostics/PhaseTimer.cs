@@ -38,7 +38,7 @@ public static class PhaseTimer
     {
         if (!Enabled) return action();
         var start = System.Diagnostics.Stopwatch.GetTimestamp();
-        try { return action(); }
+        try { return PassTimer.Time("cs:" + phase, action); }
         finally { Charge(phase, System.Diagnostics.Stopwatch.GetTimestamp() - start); }
     }
 
@@ -48,7 +48,7 @@ public static class PhaseTimer
     {
         if (!Enabled) { action(); return; }
         var start = System.Diagnostics.Stopwatch.GetTimestamp();
-        try { action(); }
+        try { PassTimer.Time<int>("cs:" + phase, () => { action(); return 0; }); }
         finally { Charge(phase, System.Diagnostics.Stopwatch.GetTimestamp() - start); }
     }
 
@@ -71,4 +71,60 @@ public static class PhaseTimer
     }
 
     public static void Reset() => _phases.Clear();
+}
+
+/// <summary>
+/// Opt-in profiler of the compiler's own stages, by exclusive time: a stage is charged the time
+/// that passes while it is the innermost running stage, so nested stages (a LET form that
+/// compiles its body, a macro expansion inside it) do not count twice and the rows add up to
+/// the time inside the outermost stage. Per stage: calls, exclusive and inclusive time, and the
+/// longest single inclusive run. Enabled by DOTCL_PHASE_PROF=1 like <see cref="PhaseTimer"/>;
+/// the Lisp compiler asks %PASS-PROF-ENABLED-P once at load and only then wraps its stages, so
+/// when it is off the cost is one test of a special variable per stage entry.
+/// Print with (dotcl:phase-report).
+/// </summary>
+public static class PassTimer
+{
+    public static readonly bool Enabled = PhaseTimer.Enabled;
+
+    private sealed class Row { public long Calls, Excl, Incl, Max; }
+    private sealed class Frame { public string Name = ""; public long Start; public long Child; }
+
+    private static readonly System.Collections.Generic.Dictionary<string, Row> _rows = new();
+    private static readonly object _lock = new();
+    [System.ThreadStatic] private static System.Collections.Generic.List<Frame>? t_stack;
+
+    public static T Time<T>(string name, System.Func<T> action)
+    {
+        var stack = t_stack ??= new System.Collections.Generic.List<Frame>();
+        var f = new Frame { Name = name, Start = System.Diagnostics.Stopwatch.GetTimestamp() };
+        stack.Add(f);
+        try { return action(); }
+        finally
+        {
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            stack.RemoveAt(stack.Count - 1);
+            long incl = now - f.Start;
+            if (stack.Count > 0) stack[stack.Count - 1].Child += incl;
+            lock (_lock)
+            {
+                if (!_rows.TryGetValue(name, out var r)) _rows[name] = r = new Row();
+                r.Calls++; r.Excl += incl - f.Child; r.Incl += incl;
+                if (incl > r.Max) r.Max = incl;
+            }
+        }
+    }
+
+    public static System.Collections.Generic.IReadOnlyList<(string Name, long Calls, double Excl, double Incl, double Max)> Snapshot()
+    {
+        var freq = (double)System.Diagnostics.Stopwatch.Frequency;
+        var rows = new System.Collections.Generic.List<(string, long, double, double, double)>();
+        lock (_lock)
+            foreach (var kv in _rows)
+                rows.Add((kv.Key, kv.Value.Calls, kv.Value.Excl / freq, kv.Value.Incl / freq, kv.Value.Max / freq));
+        rows.Sort((a, b) => b.Item3.CompareTo(a.Item3));
+        return rows;
+    }
+
+    public static void Reset() { lock (_lock) _rows.Clear(); }
 }

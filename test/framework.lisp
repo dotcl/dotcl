@@ -247,6 +247,21 @@
         (let ((d (- (dotnet:static "System.GC" "GetAllocatedBytesForCurrentThread") a0)))
           (when (or (null best) (< d best)) (setq best d)))))))
 
+;;; Like MIN-ALLOCATED-BYTES, and when the smallest of the N measurements reaches 100000 bytes (what the
+;;; allocation tests treat as "allocates") the whole list goes to stderr, so a failure in CI shows the bytes.
+(defun min-allocated-bytes-logged (thunk &optional (n 3))
+  (let ((samples nil) (best nil))
+    (dotimes (i n)
+      (let ((a0 (dotnet:static "System.GC" "GetAllocatedBytesForCurrentThread")))
+        (funcall thunk)
+        (let ((d (- (dotnet:static "System.GC" "GetAllocatedBytesForCurrentThread") a0)))
+          (push d samples)
+          (when (or (null best) (< d best)) (setq best d)))))
+    (when (>= best 100000)
+      (format *error-output* "~&ALLOC-SAMPLES ~S~%" (reverse samples))
+      (finish-output *error-output*))
+    best))
+
 
 ;;; A test whose subject is a runtime (C#) function and whose cost is large.
 ;;;

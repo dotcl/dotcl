@@ -39,7 +39,9 @@
   (:eql (:default :k)))
 
 (defgeneric edl-next-bad (x))
-(defmethod edl-next-bad ((x (eql :k))) (call-next-method :replaced))
+(defmethod edl-next-bad ((x (eql :k)))
+  (declare (optimize (safety 3)))
+  (call-next-method :replaced))
 (defmethod edl-next-bad (x) (list :default x))
 
 (deftest eql-dispatch-loose.call-next-method-changed-applicability-signals

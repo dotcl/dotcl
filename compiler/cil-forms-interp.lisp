@@ -3,6 +3,14 @@
 
 (in-package :dotcl.cil-compiler)
 
+(defun %mini-env-get (key env)
+  "The value of the first entry of the evaluator's ENV alist whose key is KEY, or NIL:
+   (CDR (ASSOC KEY ENV)) without the generic ASSOC call, which this evaluator makes
+   several times for every form it interprets."
+  (do ((e env (cdr e))) ((null e) nil)
+    (let ((b (car e)))
+      (when (and (consp b) (eq (car b) key)) (return (cdr b))))))
+
 ;;;; Mini S-expression interpreter for compile-macrolet
 ;;;; Interprets the expander lambda without Reflection.Emit (NativeAOT/IL2CPP safe).
 
@@ -71,14 +79,15 @@
 ;;; one was worse: two threads interpreting at once corrupted it.) The
 ;;; cross-compile host has its own (cil-host.lisp).
 
+(defun %mini-compute-shape (params)
+  (multiple-value-bind (nreq nopt restp keyp aok kws checkable)
+      (%mini-lambda-list-shape params)
+    (vector nreq nopt restp keyp aok kws checkable)))
+
 (defun %mini-shape (params)
   "The shape vector for PARAMS (see %MINI-MEMO above)."
   (or (%mini-memo params)
-      (%set-mini-memo
-       params
-       (multiple-value-bind (nreq nopt restp keyp aok kws checkable)
-           (%mini-lambda-list-shape params)
-         (vector nreq nopt restp keyp aok kws checkable)))))
+      (%set-mini-memo params (%mini-compute-shape params))))
 
 (defun %mini-callee-name ()
   "Name of the interpreted function whose arguments are being checked, as a
@@ -213,7 +222,7 @@
    there is nothing to record, which is the common case and allocates nothing."
   (let ((declared (body-declared-safety body)))
     (cond (declared (cons (cons '%mini-safety declared) env))
-          ((cdr (assoc '%mini-safety env)) (cons (cons '%mini-safety nil) env))
+          ((%mini-env-get '%mini-safety env) (cons (cons '%mini-safety nil) env))
           (t env))))
 
 (defun %mini-bind-supp (supp supp-val ps state env rest-args specials k)
@@ -427,7 +436,7 @@
    operator dispatch and the &ENVIRONMENT handed to an expander both have to
    show. Returns NEW-ENV itself when no name is a macro, the common case, so
    %MINI-MACROS stays empty and costs nothing."
-  (let* ((lex-macros (cdr (assoc '%mini-macros env)))
+  (let* ((lex-macros (%mini-env-get '%mini-macros env))
          (hidden '()))
     (dolist (def fn-defs)
       (let ((name (car def)))
@@ -453,7 +462,7 @@
    name. ASSOC's EQL test is right here; a macro name is always a symbol (and
    NIL / T reach this too, which is the point: they are not SYMBOL instances, so
    nothing else in this evaluator recognises them in operator position)."
-  (%mini-macro-fn-in name (cdr (assoc '%mini-macros env))))
+  (%mini-macro-fn-in name (%mini-env-get '%mini-macros env)))
 
 (defun %mini-macro-fn-in (name lex-macros)
   "%MINI-MACRO-FN against an already-extracted %MINI-MACROS alist. The operator
@@ -644,6 +653,23 @@
                 (assoc (lookup-local var) *typed-entry-ranges* :test #'equal))))
     (and e (<= (car range) (cadr e)) (<= (cddr e) (cdr range)))))
 
+(defun %arg-fetch-checks-p (var ty)
+  "True when VAR, declared TY = (SIMPLE-ARRAY et (*)), has an integer element
+   buffer entry whose fetch is the *Narrow one (sixth entry :CHECKED): that
+   fetch already requires a simple vector of the declared element type."
+  (let ((e (and (symbolp var) (boundp '*cstate*) (lookup-local var)
+                (assoc (var-name var) (cstate-array-backing-locals)
+                       :test (function string=)))))
+    (and e
+         (eq (lookup-local var) (second e))
+         (not (boxed-var-p var))
+         (member (fourth e) '(1 2 3 4))
+         (eq (sixth e) :checked)
+         (null (backing-entry-dims e))
+         (null (ninth e))
+         (null (nth 11 e))
+         t)))
+
 (defun %arg-check-instrs (var spec)
   (let* ((ty (%typexpand-for-range spec))
          (long-slot (native-slot-p var (cstate-long-locals)))
@@ -671,6 +697,12 @@
       ((and range (eql (car range) 0) (eql (cdr range) (1- (expt 2 64))) (not long-slot))
        `(,@(compile-expr var) (:call "Runtime.CheckArgU64")))
       ((and (member ty '(double-float long-float)) dbl-slot) nil)
+      ;; A native double local with a range: compared raw; only a failure boxes it, to report.
+      ((and dbl-slot (let ((b (%float-range-bounds ty))) (and b (eq (car b) :double))))
+       (destructuring-bind (kind lo hi) (%float-range-bounds ty)
+         (declare (ignore kind))
+         `(,@(compile-as-double var) (:ldc-r8 ,lo) (:ldc-r8 ,hi)
+           ,@(compile-quoted-cached spec) (:call "Runtime.CheckArgDoubleRangeRaw"))))
       ((and (member ty '(single-float short-float))
             (native-slot-p var (cstate-native-single-locals)))
        nil)
@@ -705,6 +737,11 @@
            (:label ,ok))))
       ((member ty '(string simple-string))
        `(,@(compile-expr var) ,@(compile-quoted-cached spec) (:call "Runtime.CheckArgString")))
+      ;; The element buffer fetch of a :CHECKED backing entry (Backing*Narrow in
+      ;; the prologue, which runs before the body) already signals unless VAR is
+      ;; a simple vector of the declared element type, so the test is not made twice.
+      ((and (%simple-vector-et-hint ty) (%arg-fetch-checks-p var ty))
+       nil)
       ((%simple-vector-et-hint ty)
        `(,@(compile-expr var) ,@(compile-quoted-cached spec)
          (:ldstr ,(%simple-vector-et-hint ty)) (:call "Runtime.CheckArgSimpleVector")))
@@ -712,6 +749,11 @@
        `(,@(compile-expr var) ,@(compile-quoted-cached spec)
          (:ldstr ,(%simple-vector-et-hint ty t)) (:ldc-i4 ,(car (third ty)))
          (:call "Runtime.CheckArgSimpleVectorN")))
+      ;; (ARRAY et (*)) / (VECTOR et) of a known element type, non-simple vectors included: one
+      ;; element type name compare. Anything else, and a failure, goes to CheckArgType.
+      ((%vector-et-hint ty)
+       `(,@(compile-expr var) ,@(compile-quoted-cached spec)
+         (:ldstr ,(%vector-et-hint ty)) (:call "Runtime.CheckArgVector1")))
       ((and (symbolp ty) (not (eq (symbol-package ty) (find-package "COMMON-LISP"))))
        (let ((mask (%struct-known-mask ty)))
          (if mask
@@ -726,6 +768,10 @@
             (not (and (consp ty) (member (car ty) '(member eql))))
             (let ((form (%typep-spec-expansion var ty 0)))
               (and form (not (and (consp form) (eq (car form) 'typep)))
+                   ;; A SATISFIES in the expansion names a predicate a DEFTYPE expander may have
+                   ;; defined as a side effect (nkeymaps LIST-OF): a fresh process that loads the
+                   ;; fasl has not run the expander, so the type is expanded again at run time.
+                   (not (%form-mentions-satisfies-p form))
                    (let ((fail (gen-label "ACF")) (ok (gen-label "ACOK")))
                      `(,@(compile-expr form) ,@(emit-nil) (:beq ,fail)
                        (:br ,ok)
@@ -735,12 +781,21 @@
                        (:label ,ok)))))))
       (t `(,@(compile-expr var) ,@(compile-quoted-cached spec) (:call "Runtime.CheckArgType"))))))
 
+(defun %form-mentions-satisfies-p (x)
+  "True when the tree X has a (SATISFIES ...) form in it."
+  (and (consp x)
+       (or (and (symbolp (car x)) (string= (symbol-name (car x)) "SATISFIES"))
+           (loop for y = x then (cdr y)
+                 while (consp y)
+                 thereis (%form-mentions-satisfies-p (car y))))))
+
 (defun %member-symbol-literals (ty)
-  "For (MEMBER ...) or (EQL sym), the symbols other than T and NIL that a
-   reference comparison can accept outright (at most 8). NIL otherwise."
+  "For (MEMBER ...) or (EQL sym), BOOLEAN included, the symbols (T and NIL too)
+   that a reference comparison can accept outright (at most 8). NIL otherwise."
+  (when (eq ty 'boolean) (setq ty '(member t nil)))
   (when (and (consp ty) (member (car ty) '(member eql)) (consp (cdr ty))
              (or (eq (car ty) 'member) (null (cddr ty))))
-    (let ((syms (remove-if (lambda (s) (or (null s) (eq s t))) (cdr ty))))
+    (let ((syms (cdr ty)))
       (and syms (<= (length syms) 8) (every #'symbolp syms)
            (remove-duplicates syms)))))
 
@@ -762,6 +817,16 @@
               (if (eq hi '*)
                   (if single most-positive-single-float most-positive-double-float)
                   hi))))))
+
+(defun %vector-et-hint (ty)
+  "The element type name of TY, (ARRAY et (*)), (ARRAY et 1), (VECTOR et) or (VECTOR et *) with a known
+   ET (non-simple vectors allowed), else NIL: Runtime.CheckArgVector1 tests it."
+  (when (and (consp ty) (member (car ty) '(array vector))
+             (consp (cdr ty)) (not (eq (second ty) '*))
+             (if (eq (car ty) 'array)
+                 (and (= (length ty) 3) (or (equal (third ty) '(*)) (eql (third ty) 1)))
+                 (or (= (length ty) 2) (and (= (length ty) 3) (eq (third ty) '*)))))
+    (%simple-vector-et-hint `(simple-array ,(second ty) (*)))))
 
 (defun %simple-vector-et-hint (ty &optional fixed-length)
   "The element type name of TY, (SIMPLE-ARRAY et (*)), or with FIXED-LENGTH
@@ -798,7 +863,29 @@
     (error 'type-error :datum value :expected-type spec))
   nil)
 
+(defun %mini-progn-run (fs e tail g)
+  "Evaluate the forms FS in E for effect but the last, whose values are returned (see
+   %MINI-EVAL-PROGN). ENV travels as an argument and nothing is closed over, so a body
+   allocates nothing here: this runs for the body of every PROGN, LET, LAMBDA and DEFUN
+   the interpreter evaluates. G says the caller checks for a GO marker: a non-last form
+   that produces one ends the body."
+  (cond ((null fs) nil)
+        ((null (cdr fs)) (%mini-eval (car fs) e tail g))
+        (t (let ((v (%mini-eval (car fs) e nil g)))
+             (if (and g (%mini-go-p v))
+                 v
+                 (%mini-progn-run (cdr fs) e tail g))))))
+
 (defun %mini-eval-progn (forms env &optional bound-vars tailp gop)
+  "Evaluate FORMS in ENV as a PROGN. A body with no DECLARE form in it, nearly every body,
+   goes straight to %MINI-PROGN-RUN; one with a declaration takes the longer way
+   (%MINI-EVAL-PROGN-DECLARED), which has locals the plain path should not pay for."
+  (if (dolist (f forms nil)
+        (when (and (consp f) (eq (car f) 'declare)) (return t)))
+      (%mini-eval-progn-declared forms env bound-vars tailp gop)
+      (%mini-progn-run forms env tailp gop)))
+
+(defun %mini-eval-progn-declared (forms env bound-vars tailp gop)
   ;; (declare (special V)) in a body makes references to V within that body
   ;; DYNAMIC (CLHS 3.3.4). Which binding that refers to depends on whether the
   ;; enclosing form bound V, so BOUND-VARS names what it just bound:
@@ -894,7 +981,7 @@
    ASSOC's default EQL, which never matches one of those conses. Taking that
    branch keeps the keyword argument (and the args vector it allocates) out of
    a lookup every interpreted compound form makes."
-  (let ((fns (cdr (assoc '%mini-functions env))))
+  (let ((fns (%mini-env-get '%mini-functions env)))
     (if (symbolp name)
         (cdr (assoc name fns))
         (cdr (assoc name fns :test #'equal)))))
@@ -911,6 +998,21 @@
     (loop while (and (consp (car rest)) (eq (caar rest) 'declare))
           do (push (pop rest) decls))
     `(lambda ,params ,@(nreverse decls) (block ,bname ,@rest))))
+
+(defun %mini-local-fn-lambda (def bname)
+  "The lambda form of the FLET / LABELS definition DEF, made once per definition: the closure
+   made from it then finds its analysis in the memo (see %MINI-MAKE-CLOSURE). Made again when
+   DEF was changed in place since."
+  (let ((m (%mini-memo def)))
+    (if (and m
+             (eq (svref m 1) (car def))
+             (%mini-fingerprint-p (svref m 2) (cadr def))
+             (%mini-fingerprint-p (svref m 3) (cddr def)))
+        (svref m 0)
+        (let ((lf (%mini-fn-lambda (cadr def) bname (cddr def))))
+          (when (%mini-form-seen-p def)
+            (%set-mini-memo def (vector lf (car def) (%mini-fingerprint (cadr def)) (%mini-fingerprint (cddr def)))))
+          lf))))
 
 (defun %mini-check-lambda-list (params)
   "Signal PROGRAM-ERROR if PARAMS binds a constant, and return PARAMS.
@@ -931,7 +1033,55 @@
   (%check-lambda-list-shape params)
   params)
 
-(defun %mini-make-closure (lambda-form env &optional name plumbing)
+(defun %mini-same-elements-p (snapshot list)
+  "True when LIST has the same elements, EQ one by one, and the same tail, as SNAPSHOT (a
+   COPY-LIST of what LIST was). What the evaluator remembers about a form (its analysis, its
+   rewrite, that its shape was checked) is kept with such a copy and used only while the form
+   still matches it: a program may build a form, evaluate it, change it in place and evaluate
+   it again, and the second evaluation must see the change."
+  (do ((s snapshot (cdr s)) (l list (cdr l))) (nil)
+    (cond ((atom s) (return (eq s l)))
+          ((atom l) (return nil))
+          ((not (eq (car s) (car l))) (return nil)))))
+
+(defun %mini-lambda-analysis (lambda-form)
+  "What making a closure from LAMBDA-FORM works out from the form alone, as a vector:
+   the checked lambda list, the body, the variable names, the names a declaration in the
+   body makes special, the (debug N) the body itself declares (NIL for none: whether tail
+   calls are on also reads the DECLAIMed value, which can change, so that is decided at
+   each creation), the declared argument types, the required-parameter count and the docstring (or NIL).
+   Errors in the lambda list are signalled here, so a malformed one is never remembered."
+  (let* ((params (%mini-check-lambda-list (cadr lambda-form)))
+         (body   (cddr lambda-form))
+         (names  (%mini-lambda-list-var-names params))
+         (b      (%doc-first body)))
+    (vector params body names
+            (intersection (%mini-body-special-decls body) names)
+            (body-declared-debug body)
+            (%mini-arg-decl-checks params body)
+            (%mini-required-param-count params)
+            (and (consp b) (stringp (car b)) (cdr b) (car b))
+            ;; what the analysis was made from, to tell that the form was changed in place
+            (cons (%mini-fingerprint params) (%mini-fingerprint body)))))
+
+(defun %mini-analysis-for (lambda-form memo-key)
+  "The analysis of LAMBDA-FORM, remembered under MEMO-KEY while the form is as it was."
+  (let ((m (%mini-memo memo-key)))
+    (if (and m
+             (%mini-fingerprint-p (car (svref m 8)) (cadr lambda-form))
+             (%mini-fingerprint-p (cdr (svref m 8)) (cddr lambda-form)))
+        m
+        (let ((a (%mini-lambda-analysis lambda-form)))
+          ;; Remembered when the form is met a second time: a lambda form evaluated once is not
+          ;; worth the entry.
+          (when (%mini-form-seen-p memo-key) (%set-mini-memo memo-key a))
+          ;; The shape memo is keyed by the lambda list itself: a list changed in place since
+          ;; the form was last analysed has the old shape in it, so one that exists is made again.
+          (when (%mini-memo (svref a 0))
+            (%set-mini-memo (svref a 0) (%mini-compute-shape (svref a 0))))
+          a))))
+
+(defun %mini-make-closure (lambda-form env &optional name plumbing memo-key)
   "Return a Lisp function that interprets LAMBDA-FORM in captured ENV.
 
    NAME, when given, is the string the function reports on the debugger call
@@ -943,10 +1093,19 @@
    user wrote inline (a HANDLER-BIND or RESTART-CASE body), not a function the
    user wrote: it keeps the enclosing function's SAFETY instead of starting a
    new policy scope (see %MINI-SAFETY-0-P)."
-  (let* ((params (%mini-check-lambda-list (cadr lambda-form)))
-         (body   (cddr lambda-form))
+  (let* ((analysis (if memo-key
+                       (%mini-analysis-for lambda-form memo-key)
+                       (%mini-lambda-analysis lambda-form)))
+         (params (svref analysis 0))
+         (body   (svref analysis 1))
          (env    (if plumbing env (%mini-policy-env body env)))
-         (names  (%mini-lambda-list-var-names params))
+         ;; A global function definition remembers how many symbols were special when it was evaluated,
+         ;; so a DEFVAR that comes later does not turn its parameters and bindings special.
+         (env    (if (and name (not plumbing) (not (assoc '%mini-def-epoch env :test #'eq)))
+                     (let ((e (%runtime-special-epoch)))
+                       (if e (cons (cons '%mini-def-epoch e) env) env))
+                     env))
+         (names  (svref analysis 2))
          ;; The parameters are what THIS form binds, so a (declare (special p))
          ;; in the body rebinds the parameter rather than reading an outer one.
          ;; Those are bound during the lambda-list walk, not after it, so a later
@@ -955,8 +1114,10 @@
          ;; binds dynamically too, as LET does here: put in the alist, only
          ;; interpreted code saw the new value, and a function it called (INTERN
          ;; reading *PACKAGE*) still saw the outer one.
-         (specials (union (intersection (%mini-body-special-decls body) names)
-                          (remove-if-not #'%runtime-special-p names)))
+         (specials (let ((decl (svref analysis 3)) (global '()))
+                     ;; a name that is globally special now (a DEFVAR may come later), as LET does
+                     (dolist (n names) (when (%mini-special-p n env) (push n global)))
+                     (if (and (null decl) (null global)) nil (union decl (nreverse global)))))
          ;; Built once per closure, not once per call: it depends only on the
          ;; lambda form, and this runs on every interpreted call.
          ;; A special parameter binds through PROGV around the body, which must
@@ -980,18 +1141,23 @@
          ;; continuation and the closure are filled in below, once they exist.
          ;; The last element says whether a tail call to another function is
          ;; made as one: not under (debug 3), as compiled code.
+         ;; The eighth element is the body forms: a resumable evaluator reads the closure's source
+         ;; from here (the body is otherwise only inside K).
          (info (list params env specials nil captured-sms nil
-                     (not (tail-calls-off-p body))))
+                     (not (eql (or (svref analysis 4) *optimize-debug*) 3))
+                     body))
          ;; INFO under its own key in ENV is how a call in tail position tells
          ;; "this is me again" from "this is some other function": the same
          ;; namespace trick %MINI-BLOCKS and %MINI-FUNCTIONS use.
-         (arg-checks (let ((checks (and (not plumbing) (%mini-arg-decl-checks params body))))
+         (arg-checks (let ((checks (and (not plumbing) (svref analysis 5))))
                        (and checks (not (%mini-safety-0-p env)) checks)))
+         ;; the entry that says "this is me" is the same for every call: made once
+         (self-cell (cons '%mini-self-info info))
          (k (lambda (new-env)
               (when arg-checks (%mini-check-arg-decls arg-checks new-env specials))
               (%mini-eval-progn body
                                 (if body-tailp
-                                    (cons (cons '%mini-self-info info) new-env)
+                                    (cons self-cell new-env)
                                     new-env)
                                 names body-tailp)))
          ;; MULTIPLE-VALUE-CALL, not (let ((r ...))): binding the body's result
@@ -1027,16 +1193,16 @@
     ;; FBOUNDP because the cross-compiling host runs this while loading the
     ;; compiler, and %SET-FUNCTION-ARITY is a dotcl runtime primitive.
     (when (fboundp '%set-function-arity)
-      (%set-function-arity fn (%mini-required-param-count params)))
+      (%set-function-arity fn (svref analysis 6)))
     ;; What the trampoline needs to continue a tail call INTO this function
     ;; without calling it: everything %MINI-BIND-PARAMS-CALL takes.
     (when (fboundp '%set-fn-interp-info)
       (%set-fn-interp-info fn info))
     ;; The docstring of (lambda (...) "doc" form...) belongs to the function made.
     (when (and (not plumbing) (fboundp '%set-function-arity))
-      (let ((b (%doc-first body)))
-        (when (and (consp b) (stringp (car b)) (cdr b))
-          (funcall (fdefinition '(setf documentation)) (car b) fn t))))
+      (let ((doc (svref analysis 7)))
+        (when doc
+          (funcall (fdefinition '(setf documentation)) doc fn t))))
     fn))
 
 (defun %mini-call (fn args tailp env)
@@ -1049,7 +1215,7 @@
    backtrace, as compiled code does. A call to a compiled function is made here."
   (let ((self (and tailp
                    (fboundp '%fn-interp-info)
-                   (cdr (assoc '%mini-self-info env)))))
+                   (%mini-env-get '%mini-self-info env))))
     (if self
         (multiple-value-bind (callee cargs) (%mini-tail-callee fn args)
           (let ((info (and callee (%fn-interp-info callee))))
@@ -1198,12 +1364,8 @@
 
 (defun %mini-defining-form-p (form)
   "True for the CL defining macros this evaluator handles as special forms."
-  (and (consp form) (symbolp (car form))
-       (eq (symbol-package (car form)) (load-time-value (find-package "COMMON-LISP")))
-       (member (symbol-name (car form))
-               '("DEFUN" "DEFMACRO" "DEFVAR" "DEFPARAMETER" "DEFCONSTANT")
-               :test #'string=)
-       t))
+  (and (consp form)
+       (case (car form) ((defun defmacro defvar defparameter defconstant) t))))
 
 (defun %mini-eval-handler-bind (form env)
   "Interpret (handler-bind ((type handler-form)...) body...), or the
@@ -1223,13 +1385,26 @@
 
 (defun %mini-form-shape-problem (form env)
   "The shape problem of the special form or standard macro call FORM, or NIL.
-   A macro call is only checked when no lexical function or macro of that name hides it."
-  (or (%special-form-shape-problem form)
-      (and (%macro-form-shape-problem form)
-           (not (%mini-fdefn (car form) env))
-           (not (%mini-macro-fn-in (car form) (cdr (assoc '%mini-macros env))))
-           (%macro-form-shape-problem form))
-      (%mini-dotted-call-problem form env)))
+   A macro call is only checked when no lexical function or macro of that name hides it.
+   A form with no problem of its own (whatever is in scope) is remembered as checked, and
+   the checks are not made again."
+  (if (%mini-same-elements-p (%mini-form-ok-p form) form)
+      nil
+      (let ((problem
+              (or (%special-form-shape-problem form)
+                  (and (%macro-form-shape-problem form)
+                       (not (%mini-fdefn (car form) env))
+                       (not (%mini-macro-fn-in (car form) (%mini-env-get '%mini-macros env)))
+                       (%macro-form-shape-problem form))
+                  (%mini-dotted-call-problem form env))))
+        ;; remembered when the form is met a second time (a form evaluated once is not worth it)
+        (when (and (null problem)
+                   (%mini-form-seen-p form)
+                   (null (%special-form-shape-problem form))
+                   (null (%macro-form-shape-problem form))
+                   (%proper-list-p form))
+          (%set-mini-form-ok form (copy-list form)))
+        problem)))
 
 (defun %mini-dotted-call-problem (form env)
   "A message when FORM, a call whose operator is a symbol, has a dotted argument
@@ -1240,11 +1415,132 @@
     (loop while (consp tail) do (setq tail (cdr tail)))
     (when (and tail
                (not (special-operator-name-p (car form)))
-               (not (%mini-macro-fn-in (car form) (cdr (assoc '%mini-macros env))))
+               (not (%mini-macro-fn-in (car form) (%mini-env-get '%mini-macros env)))
                (not (%mini-fdefn (car form) env))
                (not (macro-function (car form))))
       (let ((*print-length* 6) (*print-level* 3))
         (format nil "~S: malformed function call (not a proper list): ~S" (car form) form)))))
+
+(defun %mini-eval-call (form env tailp op)
+  "The default arm of %MINI-EVAL: FORM is a call of OP that no special form, macro or local
+   binding took: a compiler intrinsic, a structure constructor called at (safety 0), or an
+   ordinary function call."
+  (progn
+                ;; Every compiler intrinsic below is named %-something. A call whose operator is
+                ;; not skips all of the name comparisons, which were made for every plain call.
+                (when (and op (symbolp op)
+                           (let ((nm (symbol-name op)))
+                             (and (plusp (length nm)) (char= (char nm 0) #\%))))
+                ;; %DOTIMES-1+ is a compiler intrinsic emitted by dotcl's DOTIMES
+                ;; for a fixnum counter (an increment asserted to fit int64).
+                ;; compile-expr lowers it to a raw add, but the interpreter never
+                ;; sees a handler for it: so a macro body that uses DOTIMES and is
+                ;; expanded through %MINI-EVAL (e.g. the DO-FPRS assembler macro)
+                ;; would call %DOTIMES-1+ as an undefined function. The interpreter
+                ;; has no int64 assertion, so it is simply 1+. Match by name: the
+                ;; symbol may be DOTCL-INTERNAL:: or DOTCL.CIL-COMPILER:: depending
+                ;; on how it was interned at emit time.
+                (if (and (symbolp op) (string= (symbol-name op) "%DOTIMES-1+"))
+                    (return-from %mini-eval-call (1+ (%mini-eval (cadr form) env)))
+                    nil)
+                ;; %MV-CAPTURE is MULTIPLE-VALUE-BIND's capture intrinsic. The
+                ;; compiled form reads the thread values right after the call;
+                ;; the interpreter cannot, because its own evaluation steps (a
+                ;; symbol lookup is itself a two-value FIND-SYMBOL) sit in
+                ;; between and overwrite them. So take the values as a list here.
+                ;; Matched by name for the same reason as %DOTIMES-1+.
+                (if (and (symbolp op) (string= (symbol-name op) "%MV-CAPTURE"))
+                    (return-from %mini-eval-call
+                      (%mv-capture-list
+                       (multiple-value-list (%mini-eval (cadr form) env))))
+                    nil)
+                ;; %FIXNUM-GE-OBJECT is the other DOTIMES intrinsic: the loop test
+                ;; for a counter in an Int64 slot against a boxed (possibly bignum)
+                ;; limit. The interpreter has no unboxed counter, so it is >=.
+                ;; Matched by name for the same reason as %DOTIMES-1+.
+                ;; %DOTIMES-LIMIT and %LOOP-LIMIT-FLOOR clamp a loop limit into
+                ;; int64 for the raw loop test. The interpreter compares with a
+                ;; generic comparison, which takes the limit as it is.
+                (if (and (symbolp op) (or (string= (symbol-name op) "%DOTIMES-LIMIT")
+                                          (string= (symbol-name op) "%LOOP-LIMIT-FLOOR")))
+                    (return-from %mini-eval-call (%mini-eval (cadr form) env))
+                    nil)
+                (if (and (symbolp op) (string= (symbol-name op) "%FIXNUM-GE-OBJECT"))
+                    (return-from %mini-eval-call
+                      (>= (%mini-eval (cadr form) env) (%mini-eval (caddr form) env)))
+                    nil)
+                ;; %DOTNET-CALL-DIRECT is the one compiler intrinsic on this path
+                ;; that cannot be given a function binding: its third argument is
+                ;; a literal list of parameter type names, which ordinary argument
+                ;; evaluation would try to call. It is a special form, so the
+                ;; interpreter needs its own case.
+                ;;   (%dotnet-call-direct "Type" "Method" (param-types...) recv arg...)
+                ;; The type and parameter-type strings only select an overload for
+                ;; the direct callvirt; dropping them and going through the dynamic
+                ;; DOTNET:INVOKE path is the same call, which is exactly what the
+                ;; assembler itself falls back to when it cannot resolve the
+                ;; overload. Matched by name for the same reason as %DOTIMES-1+.
+                (if (and (symbolp op) (string= (symbol-name op) "%DOTNET-CALL-DIRECT"))
+                    (return-from %mini-eval-call
+                      (apply (symbol-function (find-symbol "INVOKE" "DOTNET"))
+                             (%mini-eval (nth 4 form) env)
+                             (caddr form)
+                             (%mini-eval-args (nthcdr 5 form) env)))
+                    nil)
+                (if (and (symbolp op) (string= (symbol-name op) "%DOTNET-STATIC-DIRECT"))
+                    (return-from %mini-eval-call
+                      (apply (symbol-function (find-symbol "STATIC" "DOTNET"))
+                             (cadr form) (caddr form)
+                             (%mini-eval-args (nthcdr 4 form) env)))
+                    nil))
+                ;; A keyword structure constructor called at (safety 0). The
+                ;; compiler builds such a call at the call site
+                ;; (%STRUCT-CTOR-DIRECT-FORM) and its slot :TYPE checks then
+                ;; follow the CALLER's safety, so under (safety 0) the value is
+                ;; stored unchecked. Calling the constructor instead would check
+                ;; with the constructor's own safety and refuse what the compiled
+                ;; call accepts. Evaluate the same rewritten form here; its
+                ;; checks are %CHECK-SLOT-TYPE forms, which the case above drops
+                ;; at (safety 0). Above safety 0 the rewrite and the call check
+                ;; the same thing. A call whose safety is plainly above 0 is let
+                ;; through before the table is read: the table is synchronized,
+                ;; and looking it up on every call made every thread evaluating
+                ;; a call wait on every other.
+                (when (and (symbolp op)
+                           (not *cross-compiling*)
+                           (not (%mini-safety-plainly-above-0-p env)))
+                  (let ((entry (gethash op *struct-keyword-ctors*)))
+                    (when (and entry
+                               (not (%global-notinline-p op))
+                               (%mini-safety-0-p env))
+                      (let ((direct (%struct-ctor-direct-form entry (cdr form))))
+                        (when direct
+                          (return-from %mini-eval-call (%mini-eval direct env tailp)))))))
+                ;; Function call: a local binding, a symbol's function, a
+                ;; (setf name) function designator in operator position (e.g.
+                ;; the ((setf foo) v place) form setf expands to), or a
+                ;; ((lambda ...) ...) / computed-function operator.
+                (let* ((fn (cond
+                             ;; A lexical FLET/LABELS binding of OP was already
+                             ;; taken at the top of this branch (LEX-FN), where it
+                             ;; has to be looked up before macroexpansion to shadow
+                             ;; a global macro of the same name (CLHS 3.1.2.1.2.4).
+                             ;; Reaching here means there is none.
+                             ;;
+                             ;; %COERCE-TO-FUNCTION, not SYMBOL-FUNCTION: the
+                             ;; compiled named-call path resolves through
+                             ;; CilAssembler, which bridges a bare name across
+                             ;; dotcl's own packages. SYMBOL-FUNCTION does not, so
+                             ;; (class-precedence-list c), registered on a
+                             ;; DOTCL-MOP symbol, worked compiled and through
+                             ;; FUNCALL but not as a plain form under the
+                             ;; interpreter.
+                             ((symbolp op) (%coerce-to-function op))
+                             ((and (consp op) (eq (car op) 'setf))
+                              (fdefinition op))
+                             (t (%mini-eval op env))))
+                       (args (%mini-eval-args (cdr form) env)))
+                  (%mini-call fn args tailp env))))
 
 (defun %mini-eval (form env &optional tailp gop)
   "Interpret FORM in ENV (alist of (sym . val)). No Reflection.Emit needed.
@@ -1328,7 +1624,7 @@
      ;; fall-through called (SYMBOL-FUNCTION NIL), which type-errors;
      ;; (macrolet ((nil () ''a)) (nil)) died there (ansi-test MACROLET.15).
      ;; Looking the operator up in ENV first never reaches that path.
-     (let* ((lex-macros (cdr (assoc '%mini-macros env)))
+     (let* ((lex-macros (%mini-env-get '%mini-macros env))
             (lex-macro (%mini-macro-fn-in (car form) lex-macros)))
      (if lex-macro
          ;; The expander is handed the same environment MACROEXPAND-1 would get,
@@ -1352,7 +1648,7 @@
                       (if (null vs)
                           (%mini-eval-progn (cdddr form) benv mvb-vars tail gop)
                           (let ((var (car vs)) (val (car vls)))
-                            (if (%runtime-special-p var)
+                            (if (%mini-special-p var env)
                                 (progv (list var) (list val)
                                   (bind-seq (cdr vs) (cdr vls) benv nil))
                                 (bind-seq (cdr vs) (cdr vls)
@@ -1381,9 +1677,13 @@
              ;; expansion (%MINI-MACROEXPAND-1-CACHED): rebuilt on every
              ;; evaluation, every form in it was new, so nothing about it could
              ;; be remembered either.
-             (%mini-eval (or (%mini-memo form)
-                             (%set-mini-memo form (%mini-expand-handler-case form)))
-                         env)
+             (let ((m (%mini-memo form)))
+               (if (and m (%mini-fingerprint-p (car m) form))
+                   (%mini-eval (cdr m) env)
+                   (let ((rewrite (%mini-expand-handler-case form)))
+                     (when (%mini-form-seen-p form)
+                       (%set-mini-memo form (cons (%mini-fingerprint form) rewrite)))
+                     (%mini-eval rewrite env))))
              (%mini-eval-handler-bind form env))
      ;; First try macroexpand-1: handles destructuring-bind, when, cond, etc.
      ;; The environment carries the enclosing SYMBOL-MACROLET bindings (and only
@@ -1425,6 +1725,10 @@
            (%mini-eval expanded env tailp gop)
            ;; Dispatch on special form operators
            (let ((op (car form)))
+             ;; An operator that fell through the CASE below once is not one of its keys, and
+             ;; never will be: it goes straight to the default arm.
+             (if (and (symbolp op) (%mini-plain-op-p op))
+                 (%mini-eval-call form env tailp op)
              (case op
                (quote   (cadr form))
                ;; The test's value is used here, so it never carries a marker;
@@ -1445,7 +1749,7 @@
                     (let ((var (check-binding-name
                                 (if (consp b) (car b) b) "LET"))
                           (val (when (consp b) (%mini-eval (cadr b) env))))
-                      (if (%runtime-special-p var)
+                      (if (%mini-special-p var env)
                           (progn (push var spec-vars) (push val spec-vals))
                           (push (cons var val) lex))))
                   (let ((new-env (append lex env))
@@ -1487,7 +1791,7 @@
                                             (if (consp b) (car b) b) "LET*"))
                                       (val (when (consp b)
                                              (%mini-eval (cadr b) benv))))
-                                 (if (or (%runtime-special-p var) (member var declared))
+                                 (if (or (%mini-special-p var benv) (member var declared))
                                      ;; A variable the body declares special is
                                      ;; dynamic from its own binding on, so the
                                      ;; later init forms see it too.
@@ -1535,7 +1839,9 @@
                               (setq result
                                     (%mini-eval (list 'setf exp vform) env))
                               (let ((val (%mini-eval vform env)))
-                                (if b (setf (cdr b) val) (set var val))
+                                (if b
+                                    (setf (cdr b) val)
+                                    (set var val))
                                 (setq result val))))
                         (setq pairs (cddr pairs)))))
                   result))
@@ -1555,19 +1861,19 @@
                   (cond ((%mini-fdefn fn env))
                         ((symbolp fn) (%coerce-to-function fn))
                         ((and (consp fn) (eq (car fn) 'setf)) (fdefinition fn))
-                        (t (%mini-make-closure fn env)))))
+                        (t (%mini-make-closure fn env nil nil fn)))))
                (lambda
-                (%mini-make-closure form env))
+                (%mini-make-closure form env nil nil form))
                (flet
                 ;; Named local functions get an implicit block named after the
                 ;; function ((setf f) -> block f), so (return-from f ...) works.
                 ;; Bindings go in the FUNCTION namespace (see %MINI-FDEFN).
-                (let ((fns '()) (outer (cdr (assoc '%mini-functions env))))
+                (let ((fns '()) (outer (%mini-env-get '%mini-functions env)))
                   (dolist (def (cadr form))
                     (let ((bname (if (consp (car def)) (cadr (car def)) (car def))))
                       (push (cons (car def)
-                                  (%mini-make-closure
-                                   (%mini-fn-lambda (cadr def) bname (cddr def)) env))
+                                  (let ((lf (%mini-local-fn-lambda def bname)))
+                                    (%mini-make-closure lf env nil nil lf)))
                             fns)))
                   (%mini-eval-progn
                    (cddr form)
@@ -1580,7 +1886,7 @@
                 ;; Pre-allocate cells so closures can mutually reference each other,
                 ;; then fill them in against an env that already has every name.
                 (let* ((cells (mapcar (lambda (def) (cons (car def) nil)) (cadr form)))
-                       (outer (cdr (assoc '%mini-functions env)))
+                       (outer (%mini-env-get '%mini-functions env))
                        (new-env (%mini-flet-hide-macros
                                  (cadr form)
                                  (cons (cons '%mini-functions (append cells outer)) env)
@@ -1589,8 +1895,8 @@
                     (let ((cell (assoc (car def) cells :test #'equal))
                           (bname (if (consp (car def)) (cadr (car def)) (car def))))
                       (setf (cdr cell)
-                            (%mini-make-closure
-                             (%mini-fn-lambda (cadr def) bname (cddr def)) new-env))))
+                            (let ((lf (%mini-local-fn-lambda def bname)))
+                              (%mini-make-closure lf new-env nil nil lf)))))
                   (%mini-eval-progn (cddr form) new-env nil tailp)))
                (block
                 ;; BLOCK names are LEXICAL (CLHS 3.1.2.1.2.4), so each entry gets a
@@ -1705,10 +2011,11 @@
                ;; Once per form, in a null lexical environment. Kept in a list
                ;; so a NIL value is told apart from "not yet evaluated".
                (load-time-value
-                (let ((kept (%mini-memo form)))
-                  (if kept
-                      (car kept)
-                      (car (%set-mini-memo form (list (%mini-eval (cadr form) nil)))))))
+                (let ((kept (%mini-load-time-value form)))
+                  (if (and kept (eq (car kept) (cadr form)))
+                      (cadr kept)
+                      (cadr (%set-mini-load-time-value
+                             form (list (cadr form) (%mini-eval (cadr form) nil)))))))
                (eval-when
                 ;; In an evaluator (not compile-file), eval the body iff :execute
                 ;; is among the situations (CLHS 3.2.3.1).
@@ -1774,7 +2081,7 @@
                    (cddr form)
                    (cons (cons '%mini-macros
                                (append (nreverse lex-macros)
-                                       (cdr (assoc '%mini-macros env))))
+                                       (%mini-env-get '%mini-macros env)))
                          env)
                    nil tailp)))
                (tagbody
@@ -2063,114 +2370,6 @@
                 (apply (symbol-function 'make-instance)
                        (%mini-eval-args (cdr form) env)))
                (t
-                ;; %DOTIMES-1+ is a compiler intrinsic emitted by dotcl's DOTIMES
-                ;; for a fixnum counter (an increment asserted to fit int64).
-                ;; compile-expr lowers it to a raw add, but the interpreter never
-                ;; sees a handler for it: so a macro body that uses DOTIMES and is
-                ;; expanded through %MINI-EVAL (e.g. the DO-FPRS assembler macro)
-                ;; would call %DOTIMES-1+ as an undefined function. The interpreter
-                ;; has no int64 assertion, so it is simply 1+. Match by name: the
-                ;; symbol may be DOTCL-INTERNAL:: or DOTCL.CIL-COMPILER:: depending
-                ;; on how it was interned at emit time.
-                (if (and (symbolp op) (string= (symbol-name op) "%DOTIMES-1+"))
-                    (return-from %mini-eval (1+ (%mini-eval (cadr form) env)))
-                    nil)
-                ;; %MV-CAPTURE is MULTIPLE-VALUE-BIND's capture intrinsic. The
-                ;; compiled form reads the thread values right after the call;
-                ;; the interpreter cannot, because its own evaluation steps (a
-                ;; symbol lookup is itself a two-value FIND-SYMBOL) sit in
-                ;; between and overwrite them. So take the values as a list here.
-                ;; Matched by name for the same reason as %DOTIMES-1+.
-                (if (and (symbolp op) (string= (symbol-name op) "%MV-CAPTURE"))
-                    (return-from %mini-eval
-                      (%mv-capture-list
-                       (multiple-value-list (%mini-eval (cadr form) env))))
-                    nil)
-                ;; %FIXNUM-GE-OBJECT is the other DOTIMES intrinsic: the loop test
-                ;; for a counter in an Int64 slot against a boxed (possibly bignum)
-                ;; limit. The interpreter has no unboxed counter, so it is >=.
-                ;; Matched by name for the same reason as %DOTIMES-1+.
-                ;; %DOTIMES-LIMIT and %LOOP-LIMIT-FLOOR clamp a loop limit into
-                ;; int64 for the raw loop test. The interpreter compares with a
-                ;; generic comparison, which takes the limit as it is.
-                (if (and (symbolp op) (or (string= (symbol-name op) "%DOTIMES-LIMIT")
-                                          (string= (symbol-name op) "%LOOP-LIMIT-FLOOR")))
-                    (return-from %mini-eval (%mini-eval (cadr form) env))
-                    nil)
-                (if (and (symbolp op) (string= (symbol-name op) "%FIXNUM-GE-OBJECT"))
-                    (return-from %mini-eval
-                      (>= (%mini-eval (cadr form) env) (%mini-eval (caddr form) env)))
-                    nil)
-                ;; %DOTNET-CALL-DIRECT is the one compiler intrinsic on this path
-                ;; that cannot be given a function binding: its third argument is
-                ;; a literal list of parameter type names, which ordinary argument
-                ;; evaluation would try to call. It is a special form, so the
-                ;; interpreter needs its own case.
-                ;;   (%dotnet-call-direct "Type" "Method" (param-types...) recv arg...)
-                ;; The type and parameter-type strings only select an overload for
-                ;; the direct callvirt; dropping them and going through the dynamic
-                ;; DOTNET:INVOKE path is the same call, which is exactly what the
-                ;; assembler itself falls back to when it cannot resolve the
-                ;; overload. Matched by name for the same reason as %DOTIMES-1+.
-                (if (and (symbolp op) (string= (symbol-name op) "%DOTNET-CALL-DIRECT"))
-                    (return-from %mini-eval
-                      (apply (symbol-function (find-symbol "INVOKE" "DOTNET"))
-                             (%mini-eval (nth 4 form) env)
-                             (caddr form)
-                             (%mini-eval-args (nthcdr 5 form) env)))
-                    nil)
-                (if (and (symbolp op) (string= (symbol-name op) "%DOTNET-STATIC-DIRECT"))
-                    (return-from %mini-eval
-                      (apply (symbol-function (find-symbol "STATIC" "DOTNET"))
-                             (cadr form) (caddr form)
-                             (%mini-eval-args (nthcdr 4 form) env)))
-                    nil)
-                ;; A keyword structure constructor called at (safety 0). The
-                ;; compiler builds such a call at the call site
-                ;; (%STRUCT-CTOR-DIRECT-FORM) and its slot :TYPE checks then
-                ;; follow the CALLER's safety, so under (safety 0) the value is
-                ;; stored unchecked. Calling the constructor instead would check
-                ;; with the constructor's own safety and refuse what the compiled
-                ;; call accepts. Evaluate the same rewritten form here; its
-                ;; checks are %CHECK-SLOT-TYPE forms, which the case above drops
-                ;; at (safety 0). Above safety 0 the rewrite and the call check
-                ;; the same thing. A call whose safety is plainly above 0 is let
-                ;; through before the table is read: the table is synchronized,
-                ;; and looking it up on every call made every thread evaluating
-                ;; a call wait on every other.
-                (when (and (symbolp op)
-                           (not *cross-compiling*)
-                           (not (%mini-safety-plainly-above-0-p env)))
-                  (let ((entry (gethash op *struct-keyword-ctors*)))
-                    (when (and entry
-                               (not (%global-notinline-p op))
-                               (%mini-safety-0-p env))
-                      (let ((direct (%struct-ctor-direct-form entry (cdr form))))
-                        (when direct
-                          (return-from %mini-eval (%mini-eval direct env tailp)))))))
-                ;; Function call: a local binding, a symbol's function, a
-                ;; (setf name) function designator in operator position (e.g.
-                ;; the ((setf foo) v place) form setf expands to), or a
-                ;; ((lambda ...) ...) / computed-function operator.
-                (let* ((fn (cond
-                             ;; A lexical FLET/LABELS binding of OP was already
-                             ;; taken at the top of this branch (LEX-FN), where it
-                             ;; has to be looked up before macroexpansion to shadow
-                             ;; a global macro of the same name (CLHS 3.1.2.1.2.4).
-                             ;; Reaching here means there is none.
-                             ;;
-                             ;; %COERCE-TO-FUNCTION, not SYMBOL-FUNCTION: the
-                             ;; compiled named-call path resolves through
-                             ;; CilAssembler, which bridges a bare name across
-                             ;; dotcl's own packages. SYMBOL-FUNCTION does not, so
-                             ;; (class-precedence-list c), registered on a
-                             ;; DOTCL-MOP symbol, worked compiled and through
-                             ;; FUNCALL but not as a plain form under the
-                             ;; interpreter.
-                             ((symbolp op) (%coerce-to-function op))
-                             ((and (consp op) (eq (car op) 'setf))
-                              (fdefinition op))
-                             (t (%mini-eval op env))))
-                       (args (%mini-eval-args (cdr form) env)))
-                  (%mini-call fn args tailp env))))))))))))))
+                (progn (when (symbolp op) (%set-mini-plain-op op))
+                       (%mini-eval-call form env tailp op)))))))))))))))
     (t form)))

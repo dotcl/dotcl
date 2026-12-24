@@ -46,9 +46,7 @@
 #+dotcl
 (defun %lmh-bytes (thunk)
   (funcall thunk)
-  (let ((a0 (dotnet:static "System.GC" "GetAllocatedBytesForCurrentThread")))
-    (dotimes (i 1000) (funcall thunk))
-    (/ (- (dotnet:static "System.GC" "GetAllocatedBytesForCurrentThread") a0) 1000)))
+  (/ (min-allocated-bytes-logged (lambda () (dotimes (i 1000) (funcall thunk)))) 1000))
 
 (deftest labels-macro-hidden-call.values
   (list (%lmh-hidden 5) (%lmh-global-macro 7) (%lmh-cycle 3) (%lmh-hides-macro 4))

@@ -422,42 +422,87 @@ public static partial class Runtime
         }
     }
 
-    private static LispObject RunBuiltinOperator(
-        GenericFunction gf, List<LispMethod> combinedMethods, LispObject[] nextArgs)
+    /// <summary>What RunBuiltinOperator needs to know about a generic function's built-in operator combination, worked out once:
+    /// the operator name, whether one method is run without the operator, and a number for the operator (the name is looked up
+    /// in the registries and compared as a string otherwise on every call). Rebuilt when the combination symbol or a
+    /// registration changes (the epoch).</summary>
+    internal sealed class McOp
     {
-        string mcName = gf.MethodCombination!.Name;
-        // Resolve custom method combination to its operator name
-        string operatorName = mcName;
+        internal const int Other = 0, Plus = 1, Times = 2, Min = 3, Max = 4, And = 5, Or = 6, Progn = 7, List = 8, Nconc = 9, Append = 10;
+        internal Symbol Mc = null!;
+        internal int Epoch;
+        internal string Operator = "";
+        internal bool IdentityWithOneArg;
+        internal int Kind;
+    }
+
+    private static int s_mcEpoch;
+
+    private static McOp McOpOf(GenericFunction gf)
+    {
+        var mc = gf.MethodCombination!;
+        var cached = gf.McOpCache;
+        int epoch = System.Threading.Volatile.Read(ref s_mcEpoch);
+        if (cached != null && ReferenceEquals(cached.Mc, mc) && cached.Epoch == epoch)
+            return cached;
+        string operatorName = mc.Name;
         bool identityWithOneArg = operatorName is "AND" or "OR" or "PROGN" or "NCONC" or "MAX" or "MIN" or "+";
-        if (TryGetMC(_methodCombinationRegistry, gf.MethodCombination!, out var regEntry))
+        if (TryGetMC(_methodCombinationRegistry, mc, out var regEntry))
         {
             operatorName = regEntry.Operator;
             identityWithOneArg = regEntry.IdentityWithOneArg;
         }
+        var built = new McOp
+        {
+            Mc = mc, Epoch = epoch, Operator = operatorName, IdentityWithOneArg = identityWithOneArg,
+            Kind = operatorName switch
+            {
+                "+" => McOp.Plus, "*" => McOp.Times, "MIN" => McOp.Min, "MAX" => McOp.Max, "AND" => McOp.And,
+                "OR" => McOp.Or, "PROGN" => McOp.Progn, "LIST" => McOp.List, "NCONC" => McOp.Nconc,
+                "APPEND" => McOp.Append, _ => McOp.Other
+            }
+        };
+        gf.McOpCache = built;
+        return built;
+    }
+
+    private static LispObject RunBuiltinOperator(
+        GenericFunction gf, List<LispMethod> combinedMethods, LispObject[] nextArgs)
+    {
+        var op = McOpOf(gf);
         // :identity-with-one-argument - skip operator when single method
-        if (identityWithOneArg && combinedMethods.Count == 1)
+        if (op.IdentityWithOneArg && combinedMethods.Count == 1)
             return InvokeBuiltinMethod(combinedMethods[0], nextArgs);
         int last = combinedMethods.Count - 1;
-        switch (operatorName)
+        string operatorName = op.Operator;
+        switch (op.Kind)
         {
-            case "+":
+            case McOp.Plus:
             {
                 LispObject result = Fixnum.Make(0);
                 foreach (var m in combinedMethods)
-                    result = Arithmetic.Add(AsNumber(result), AsNumber(PrimaryOf(InvokeBuiltinMethod(m, nextArgs))));
+                {
+                    var v = PrimaryOf(InvokeBuiltinMethod(m, nextArgs));
+                    if (result is Fixnum fa && v is Fixnum fb)
+                    {
+                        long sum = unchecked(fa.Value + fb.Value);
+                        if (((fa.Value ^ sum) & (fb.Value ^ sum)) >= 0) { result = Fixnum.Make(sum); continue; }
+                    }
+                    result = Arithmetic.Add(AsNumber(result), AsNumber(v));
+                }
                 return OneValue(result);
             }
-            case "*":
+            case McOp.Times:
             {
                 LispObject result = Fixnum.Make(1);
                 foreach (var m in combinedMethods)
                     result = Arithmetic.Multiply(AsNumber(result), AsNumber(PrimaryOf(InvokeBuiltinMethod(m, nextArgs))));
                 return OneValue(result);
             }
-            case "MIN":
-            case "MAX":
+            case McOp.Min:
+            case McOp.Max:
             {
-                int sign = operatorName == "MAX" ? 1 : -1;
+                int sign = op.Kind == McOp.Max ? 1 : -1;
                 LispObject result = PrimaryOf(InvokeBuiltinMethod(combinedMethods[0], nextArgs));
                 for (int i = 1; i < combinedMethods.Count; i++)
                 {
@@ -467,7 +512,7 @@ public static partial class Runtime
                 }
                 return OneValue(result);
             }
-            case "AND":
+            case McOp.And:
             {
                 for (int i = 0; i < last; i++)
                     if (PrimaryOf(InvokeBuiltinMethod(combinedMethods[i], nextArgs)) is Nil)
@@ -475,7 +520,7 @@ public static partial class Runtime
                 MultipleValues.Reset();
                 return InvokeBuiltinMethod(combinedMethods[last], nextArgs);
             }
-            case "OR":
+            case McOp.Or:
             {
                 for (int i = 0; i < last; i++)
                 {
@@ -485,14 +530,14 @@ public static partial class Runtime
                 MultipleValues.Reset();
                 return InvokeBuiltinMethod(combinedMethods[last], nextArgs);
             }
-            case "PROGN":
+            case McOp.Progn:
             {
                 for (int i = 0; i < last; i++)
                     InvokeBuiltinMethod(combinedMethods[i], nextArgs);
                 MultipleValues.Reset();
                 return InvokeBuiltinMethod(combinedMethods[last], nextArgs);
             }
-            case "LIST":
+            case McOp.List:
             {
                 var results = new LispObject[combinedMethods.Count];
                 for (int i = 0; i < results.Length; i++)
@@ -502,14 +547,14 @@ public static partial class Runtime
                     result = MakeCons(results[i], result);
                 return OneValue(result);
             }
-            case "NCONC":
+            case McOp.Nconc:
             {
                 LispObject result = Nil.Instance;
                 foreach (var m in combinedMethods)
                     result = NconcTwo(result, PrimaryOf(InvokeBuiltinMethod(m, nextArgs)));
                 return OneValue(result);
             }
-            case "APPEND":
+            case McOp.Append:
             {
                 var results = new LispObject[combinedMethods.Count];
                 for (int i = 0; i < results.Length; i++)
@@ -526,7 +571,7 @@ public static partial class Runtime
                 if (TryGetMC(_methodCombinationOperatorSymbols, gf.MethodCombination!, out var opSym))
                     return CallShortFormOperator(opSym, combinedMethods, nextArgs);
                 throw new LispErrorException(new LispError(
-                    $"Unknown method combination operator: {operatorName} (combination: {mcName})"));
+                    $"Unknown method combination operator: {operatorName} (combination: {gf.MethodCombination!.Name})"));
         }
     }
 
@@ -627,6 +672,10 @@ public static partial class Runtime
                 case 2: return f.InvokeFast2M(args[0], args[1], mode);
                 case 3: return f.InvokeFast3M(args[0], args[1], args[2], mode);
                 case 4: return f.InvokeFast4M(args[0], args[1], args[2], args[3], mode);
+                case 5 when f.HasFixedEntry(5): return f.Invoke5M(args[0], args[1], args[2], args[3], args[4], mode);
+                case 6 when f.HasFixedEntry(6): return f.Invoke6M(args[0], args[1], args[2], args[3], args[4], args[5], mode);
+                case 7 when f.HasFixedEntry(7): return f.Invoke7M(args[0], args[1], args[2], args[3], args[4], args[5], args[6], mode);
+                case 8 when f.HasFixedEntry(8): return f.Invoke8M(args[0], args[1], args[2], args[3], args[4], args[5], args[6], args[7], mode);
             }
         }
         return f.Invoke(args);
@@ -710,18 +759,34 @@ public static partial class Runtime
         /// loose-argument entry points, which have no array to publish. Read only
         /// through <see cref="CurrentGFArgs"/>, and only meaningful while Args is
         /// null; Argc says how many of them are live.</summary>
-        internal LispObject? Arg0, Arg1, Arg2, Arg3;
+        internal LispObject? Arg0, Arg1, Arg2, Arg3, Arg4, Arg5, Arg6, Arg7;
         internal Func<LispObject[], LispObject>? Fallback;
         internal LispObject? CapturedCnm, CapturedNmp;
         internal int Index, Argc;
+        /// <summary>The state this one replaced as the thread's current one (see <see cref="_nmTop"/>), when this
+        /// state lives in a stack frame.</summary>
+        internal nint Prev;
     }
 
     [ThreadStatic] private static NextMethodState[]? _nmRoot;
 
-    private static ref NextMethodState Nm
+    /// <summary>The address of the next-method state of the innermost invocation that keeps it in its
+    /// own stack frame, or 0 when the thread's root state is the current one.</summary>
+    [ThreadStatic] private static nint _nmTop;
+
+    /// <summary>States pushed on this thread by the loose-argument chain entry and CALL-NEXT-METHOD. A
+    /// diagnostic (this thread only): the count of next-method frames a chain of N methods made.</summary>
+    [ThreadStatic] public static long NextMethodFramePushes;
+
+    private static unsafe ref NextMethodState Nm
     {
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        get => ref (_nmRoot ??= new NextMethodState[1])[0];
+        get
+        {
+            var top = _nmTop;
+            if (top != 0) return ref System.Runtime.CompilerServices.Unsafe.AsRef<NextMethodState>((void*)top);
+            return ref (_nmRoot ??= new NextMethodState[1])[0];
+        }
     }
 
     private static ref GenericFunction? _currentGF => ref Nm.Gf;
@@ -754,6 +819,10 @@ public static partial class Runtime
             2 => new[] { _currentGFArg0!, _currentGFArg1! },
             3 => new[] { _currentGFArg0!, _currentGFArg1!, _currentGFArg2! },
             4 => new[] { _currentGFArg0!, _currentGFArg1!, _currentGFArg2!, _currentGFArg3! },
+            5 => new[] { Nm.Arg0!, Nm.Arg1!, Nm.Arg2!, Nm.Arg3!, Nm.Arg4! },
+            6 => new[] { Nm.Arg0!, Nm.Arg1!, Nm.Arg2!, Nm.Arg3!, Nm.Arg4!, Nm.Arg5! },
+            7 => new[] { Nm.Arg0!, Nm.Arg1!, Nm.Arg2!, Nm.Arg3!, Nm.Arg4!, Nm.Arg5!, Nm.Arg6! },
+            8 => new[] { Nm.Arg0!, Nm.Arg1!, Nm.Arg2!, Nm.Arg3!, Nm.Arg4!, Nm.Arg5!, Nm.Arg6!, Nm.Arg7! },
             _ => System.Array.Empty<LispObject>()
         };
     }
@@ -802,7 +871,11 @@ public static partial class Runtime
     /// per-dispatch closure allocation at all. The lazily built closure snapshots
     /// the same values the previous eager version captured, keeping indefinite
     /// extent (CLHS 7.6.6.1).</summary>
-    public static LispObject CapturedCnm()
+    public static LispObject CapturedCnm() => CapturedCnmCore(true);
+
+    public static LispObject CapturedCnmUnchecked() => CapturedCnmCore(false);
+
+    private static LispObject CapturedCnmCore(bool check)
     {
         var cached = _capturedCnm;
         if (cached != null) return cached;
@@ -817,7 +890,7 @@ public static partial class Runtime
         var cnm = new LispFunction(
             cnmArgs => {
                 var actualArgs = cnmArgs.Length > 0 ? cnmArgs : closureArgs;
-                if (cnmArgs.Length > 0 && currentMethod != null
+                if (check && cnmArgs.Length > 0 && currentMethod != null
                     && !IsMethodApplicable(currentMethod, actualArgs))
                     throw new LispErrorException(new LispProgramError(
                         "CALL-NEXT-METHOD: changed arguments are not applicable to the current method"));
@@ -852,52 +925,30 @@ public static partial class Runtime
         return nmp;
     }
 
-    private static LispObject InvokeWithNextMethods(
+    private static unsafe LispObject InvokeWithNextMethods(
         List<LispMethod> methods, int startIdx, LispObject[] args,
         Func<LispObject[], LispObject>? fallback, GenericFunction? gf = null)
     {
         if (methods[startIdx].IgnoresNextMethodState) return methods[startIdx].Function.Invoke(args);
-        ref var nm = ref Nm;
-        var savedGf = nm.Gf;
-        var savedMethod = nm.Method;
-        var savedChain = nm.Chain;
-        var savedIndex = nm.Index;
-        var savedArgs = nm.Args;
-        var savedFallback = nm.Fallback;
-
-        if (gf != null) nm.Gf = gf;
-        nm.Method = methods[startIdx];
-        nm.Chain = methods;
-        nm.Index = startIdx + 1;
-        nm.Args = args;
-        nm.Fallback = fallback;
-
-        // Indefinite-extent NEXT-METHOD-P / CALL-NEXT-METHOD closures (CLHS
-        // 7.6.6.1, 7.6.6.2) are built LAZILY by CapturedNmp/CapturedCnm from the
-        // thread state installed above: clearing the captured slots here marks
-        // "this invocation has not built its closures yet". Method bodies that
-        // never mention CALL-NEXT-METHOD / NEXT-METHOD-P (the defmethod compiler
-        // emits the capture only when the body uses them) thus pay no closure
-        // allocation per dispatch.
-        var savedCapturedNmp = nm.CapturedNmp;
-        var savedCapturedCnm = nm.CapturedCnm;
-        nm.CapturedNmp = null;
-        nm.CapturedCnm = null;
-
+        // The invocation's state lives in this frame and is pushed on _nmTop, as CallNextMethodLoose does:
+        // writing the fields of the thread's current state in place and restoring them afterwards cost a
+        // write barrier per reference field, twice. The captured closures start out unbuilt (null).
+        NextMethodState st = default;
+        st.Gf = gf ?? Nm.Gf;
+        st.Method = methods[startIdx];
+        st.Chain = methods;
+        st.Index = startIdx + 1;
+        st.Args = args;
+        st.Fallback = fallback;
+        st.Prev = _nmTop;
+        _nmTop = (nint)System.Runtime.CompilerServices.Unsafe.AsPointer(ref st);
         try
         {
             return methods[startIdx].Function.Invoke(args);
         }
         finally
         {
-            nm.Gf = savedGf;
-            nm.Method = savedMethod;
-            nm.Chain = savedChain;
-            nm.Index = savedIndex;
-            nm.Args = savedArgs;
-            nm.Fallback = savedFallback;
-            nm.CapturedNmp = savedCapturedNmp;
-            nm.CapturedCnm = savedCapturedCnm;
+            _nmTop = st.Prev;
         }
     }
 
@@ -926,47 +977,67 @@ public static partial class Runtime
     /// invocation that already holds an array, an exhausted chain (where the
     /// fallback runs), or an arity the loose slots do not cover.
     /// </summary>
-    public static LispObject CallNextMethodLoose()
+    public static unsafe LispObject CallNextMethodLoose()
     {
         ref var nm = ref Nm;
         var chain = nm.Chain;
         if (chain == null) return CallNextMethod();
         int idx = nm.Index;
         if (nm.Args != null || idx >= chain.Count
-            || nm.Argc < 1 || nm.Argc > 4)
+            || nm.Argc < 1 || nm.Argc > 8)
             return CallNextMethod();
 
-        var savedIndex = nm.Index;
-        var savedMethod = nm.Method;
-        var savedCapturedNmp = nm.CapturedNmp;
-        var savedCapturedCnm = nm.CapturedCnm;
-        nm.Index = idx + 1;
-        nm.Method = chain[idx];
-        // The next body builds its own closures from the chain state if it
-        // captures, exactly as INVOKEWITHNEXTMETHODS arranges for the array path.
-        // (A store of a reference into the heap-held state costs a write barrier, so an
-        // empty slot is left alone.)
-        if (savedCapturedNmp != null) nm.CapturedNmp = null;
-        if (savedCapturedCnm != null) nm.CapturedCnm = null;
+        // The next body runs on a state of its own, a copy of this one one link further along,
+        // held in this frame: this invocation's state is left as it is for a second call. The
+        // next body builds its own closures from the chain state if it captures, exactly as
+        // INVOKEWITHNEXTMETHODS arranges for the array path.
+        int argc = nm.Argc;
+        NextMethodState st = default;
+        st.Gf = nm.Gf;
+        st.Chain = chain;
+        st.Fallback = nm.Fallback;
+        st.Argc = argc;
+        st.Arg0 = nm.Arg0; st.Arg1 = nm.Arg1; st.Arg2 = nm.Arg2; st.Arg3 = nm.Arg3;
+        if (argc > 4) { st.Arg4 = nm.Arg4; st.Arg5 = nm.Arg5; st.Arg6 = nm.Arg6; st.Arg7 = nm.Arg7; }
+        st.Index = idx + 1;
+        st.Method = chain[idx];
+        NextMethodFramePushes++;
+        st.Prev = _nmTop;
+        _nmTop = (nint)System.Runtime.CompilerServices.Unsafe.AsPointer(ref st);
         try
         {
-            var fn = chain[idx].Function;
-            return nm.Argc switch
-            {
-                1 => fn.Invoke1(nm.Arg0!),
-                2 => fn.Invoke2(nm.Arg0!, nm.Arg1!),
-                3 => fn.Invoke3(nm.Arg0!, nm.Arg1!, nm.Arg2!),
-                _ => fn.Invoke4(nm.Arg0!, nm.Arg1!, nm.Arg2!, nm.Arg3!)
-            };
+            if (argc > 4)
+                return InvokeArgcN(chain[idx].Function, argc, st.Arg0!, st.Arg1!, st.Arg2!, st.Arg3!, st.Arg4!, st.Arg5, st.Arg6, st.Arg7);
+            return InvokePlainArgc(chain[idx].Function, argc, st.Arg0!, argc > 1 ? st.Arg1 : null,
+                                   argc > 2 ? st.Arg2 : null, argc > 3 ? st.Arg3 : null);
         }
         finally
         {
-            nm.Index = savedIndex;
-            nm.Method = savedMethod;
-            if (!ReferenceEquals(nm.CapturedNmp, savedCapturedNmp)) nm.CapturedNmp = savedCapturedNmp;
-            if (!ReferenceEquals(nm.CapturedCnm, savedCapturedCnm)) nm.CapturedCnm = savedCapturedCnm;
+            _nmTop = st.Prev;
         }
     }
+
+    /// <summary>Call FN on ARGC loose arguments the way a loose-cache slot does: a body that records no
+    /// frame of its own is called as the delegate it is, from inside the frame the generic function
+    /// entry linked, with FN kept reachable by the caller's state. Anything else takes the full call.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal static LispObject InvokePlainArgc(LispFunction fn, int argc, LispObject a, LispObject? b, LispObject? c, LispObject? d)
+    {
+        if (argc == 1) { if (fn.PlainFunc1 is { } f1) return f1(a); }
+        else if (argc == 2) { if (fn.PlainFunc2 is { } f2) return f2(a, b!); }
+        return fn.InvokeArgc(argc, a, b, c, d);
+    }
+
+    /// <summary>Call FN on 5 to 8 loose arguments through its fixed entry of that arity.</summary>
+    internal static LispObject InvokeArgcN(LispFunction fn, int argc, LispObject a, LispObject b, LispObject c, LispObject d,
+        LispObject e, LispObject? f, LispObject? g, LispObject? h)
+        => argc switch
+        {
+            5 => fn.Invoke5(a, b, c, d, e),
+            6 => fn.Invoke6(a, b, c, d, e, f!),
+            7 => fn.Invoke7(a, b, c, d, e, f!, g!),
+            _ => fn.Invoke8(a, b, c, d, e, f!, g!, h!),
+        };
 
     /// <summary>Call NO-NEXT-METHOD with the generic function, method and arguments.</summary>
     private static LispObject CallNoNextMethod(
@@ -982,7 +1053,14 @@ public static partial class Runtime
         return nnm.Invoke(nnmArgs);
     }
 
-    public static LispObject CallNextMethod(params LispObject[] args)
+    public static LispObject CallNextMethod(params LispObject[] args) => CallNextMethodCore(args, true);
+
+    /// <summary>CALL-NEXT-METHOD from a method compiled below safety 3: the arguments are passed on as
+    /// given, as SBCL does. CLHS 7.6.6.2 makes a change of the applicable methods an error, which only
+    /// safe code (safety 3) is made to signal.</summary>
+    public static LispObject CallNextMethodUnchecked(params LispObject[] args) => CallNextMethodCore(args, false);
+
+    private static LispObject CallNextMethodCore(LispObject[] args, bool check)
     {
         var chain = _nextMethodChain;
         LispObject[] actualArgs = args.Length > 0 ? args : CurrentGFArgs();
@@ -994,7 +1072,7 @@ public static partial class Runtime
         var currentMethod = _currentMethod
             ?? (chain != null && _nextMethodIndex > 0
                 ? chain[_nextMethodIndex - 1] : null);
-        if (args.Length > 0 && currentMethod != null
+        if (check && args.Length > 0 && currentMethod != null
             && !IsMethodApplicable(currentMethod, actualArgs))
         {
             throw new LispErrorException(new LispError(

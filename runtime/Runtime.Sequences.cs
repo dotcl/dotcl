@@ -30,12 +30,12 @@ public static partial class Runtime
     // Parse keyword args for string comparison functions.
     // Keywords: :start1, :end1, :start2, :end2, :allow-other-keys
     private static void ParseStringCmpArgs(LispObject[] args, string fname,
-        out string s1, out string s2, out int start1, out int end1, out int start2, out int end2)
+        out ReadOnlySpan<char> s1, out ReadOnlySpan<char> s2, out int start1, out int end1, out int start2, out int end2)
     {
         if (args.Length < 2)
             throw new LispErrorException(new LispProgramError($"{fname}: wrong number of arguments: {args.Length} (expected at least 2)"));
-        s1 = ToStringDesignator(args[0], fname);
-        s2 = ToStringDesignator(args[1], fname);
+        s1 = ToStringSpan(args[0], fname);
+        s2 = ToStringSpan(args[1], fname);
         start1 = 0; end1 = s1.Length; start2 = 0; end2 = s2.Length;
         if ((args.Length - 2) % 2 != 0)
             throw new LispErrorException(new LispProgramError($"{fname}: odd number of keyword arguments"));
@@ -51,16 +51,16 @@ public static partial class Runtime
             switch (kwName)
             {
                 case "START1":
-                    if (!start1Seen) { start1 = val is Fixnum fs1 ? Runtime.ClampIndex(fs1.Value) : val is Nil ? 0 : throw new LispErrorException(new LispTypeError($"{fname}: :start1 must be integer", val, Startup.Sym("INTEGER"))); start1Seen = true; }
+                    if (!start1Seen) { start1 = val is Fixnum fs1 ? Runtime.ClampIndex(fs1.Value) : val is Nil ? 0 : throw new LispErrorException(new LispTypeError($"{fname}: :start1 must be integer", val, Startup.Sym("UNSIGNED-BYTE"))); start1Seen = true; }
                     break;
                 case "END1":
-                    if (!end1Seen) { end1 = val is Fixnum fe1 ? Runtime.ClampIndex(fe1.Value) : val is Nil ? s1.Length : throw new LispErrorException(new LispTypeError($"{fname}: :end1 must be integer or nil", val, Startup.Sym("INTEGER"))); end1Seen = true; }
+                    if (!end1Seen) { end1 = val is Fixnum fe1 ? Runtime.ClampIndex(fe1.Value) : val is Nil ? s1.Length : throw new LispErrorException(new LispTypeError($"{fname}: :end1 must be integer or nil", val, EndIndexType())); end1Seen = true; }
                     break;
                 case "START2":
-                    if (!start2Seen) { start2 = val is Fixnum fs2 ? Runtime.ClampIndex(fs2.Value) : val is Nil ? 0 : throw new LispErrorException(new LispTypeError($"{fname}: :start2 must be integer", val, Startup.Sym("INTEGER"))); start2Seen = true; }
+                    if (!start2Seen) { start2 = val is Fixnum fs2 ? Runtime.ClampIndex(fs2.Value) : val is Nil ? 0 : throw new LispErrorException(new LispTypeError($"{fname}: :start2 must be integer", val, Startup.Sym("UNSIGNED-BYTE"))); start2Seen = true; }
                     break;
                 case "END2":
-                    if (!end2Seen) { end2 = val is Fixnum fe2 ? Runtime.ClampIndex(fe2.Value) : val is Nil ? s2.Length : throw new LispErrorException(new LispTypeError($"{fname}: :end2 must be integer or nil", val, Startup.Sym("INTEGER"))); end2Seen = true; }
+                    if (!end2Seen) { end2 = val is Fixnum fe2 ? Runtime.ClampIndex(fe2.Value) : val is Nil ? s2.Length : throw new LispErrorException(new LispTypeError($"{fname}: :end2 must be integer or nil", val, EndIndexType())); end2Seen = true; }
                     break;
                 case "ALLOW-OTHER-KEYS": if (allowOtherKeys == null) allowOtherKeys = IsTruthy(val); break;
                 default: hasUnknown = true; break;
@@ -154,7 +154,12 @@ public static partial class Runtime
     {
         int len1 = end1 - start1, len2 = end2 - start2;
         int minLen = Math.Min(len1, len2);
-        for (int i = 0; i < minLen; i++)
+        int i = 0;
+#if NET7_0_OR_GREATER
+        // The equal prefix, found a vector at a time: equal characters are equal under case folding too.
+        i = MemoryExtensions.CommonPrefixLength(s1.Slice(start1, minLen), s2.Slice(start2, minLen));
+#endif
+        for (; i < minLen; i++)
         {
             char c1 = s1[start1 + i], c2 = s2[start2 + i];
             if (ignoreCase) { c1 = CharCase.Fold(c1); c2 = CharCase.Fold(c2); }
@@ -291,7 +296,16 @@ public static partial class Runtime
 
     // Case-sensitive 2-arg entries
     public static LispObject StringEq2(LispObject a, LispObject b)
-    { var (_, cmp) = CompareFull2(a, b, "STRING=", false); return cmp == 0 ? T.Instance : Nil.Instance; }
+        => StringsEqualTest(a, b) ? T.Instance : Nil.Instance;
+
+    /// <summary>(STRING= A B) as a bool: two strings are compared as spans, with no position or ordering worked out; anything
+    /// else (symbols, characters, errors) takes the general comparison.</summary>
+    internal static bool StringsEqualTest(LispObject a, LispObject b)
+    {
+        if (a is LispString x && b is LispString y)
+            return x.Chars.SequenceEqual(y.Chars);
+        return CompareFull2(a, b, "STRING=", false).cmp == 0;
+    }
     public static LispObject StringNotEq2(LispObject a, LispObject b)
     { var (pos, cmp) = CompareFull2(a, b, "STRING/=", false); return cmp != 0 ? Fixnum.Make(pos) : Nil.Instance; }
     public static LispObject StringLt2(LispObject a, LispObject b)
@@ -407,6 +421,16 @@ public static partial class Runtime
     /// <summary>A .NET one-dimensional array or collection (not a string) that Lisp reads as a
     /// sequence: a LispVector holding a snapshot of its elements. The wrapped object itself is
     /// left alone (a byte[] stays the same buffer); this is for reading, as foreach does.</summary>
+    /// <summary>The length of a .NET one-dimensional array or collection (what TryDotNetSequence would give a snapshot of),
+    /// without making the snapshot; null when OBJ is not one, or has no count of its own.</summary>
+    internal static int? DotNetSequenceLength(LispObject obj)
+    {
+        if (obj is not LispDotNetObject { Value: { } v } || v is string) return null;
+        if (v is System.Array { Rank: 1 } a) return a.Length;
+        if (v is System.Collections.ICollection c && v is not System.Collections.IDictionary) return c.Count;
+        return null;
+    }
+
     internal static bool TryDotNetSequence(LispObject obj, out LispVector snapshot)
     {
         snapshot = null!;
@@ -446,6 +470,21 @@ public static partial class Runtime
         ? List(Startup.Sym("INTEGER"), Fixnum.Make(0), List(Fixnum.Make(0)))
         : List(Startup.Sym("INTEGER"), Fixnum.Make(0), Fixnum.Make(length - 1));
 
+    /// <summary>(ELT SEQ INDEX) with INDEX as a raw integer: a string or a one-dimensional vector at an in-range
+    /// index is read directly, with no Fixnum for the subscript; everything else, and every error, is ELT's.</summary>
+    public static LispObject EltL(LispObject seq, long index)
+    {
+        if (seq is LispString s) { if ((ulong)index < (ulong)s.Length) return LispChar.Make(s[(int)index]); }
+        else if (seq is LispVector { Rank: 1 } v && (ulong)index < (ulong)v.Length) return v[(int)index];
+        else if (seq is Cons && index >= 0)
+        {
+            var cur = seq;
+            for (long j = 0; j < index && cur is Cons cc; j++) cur = cc.Cdr;
+            if (cur is Cons cn) return cn.Car;
+        }
+        return Elt(seq, Fixnum.Make(index));
+    }
+
     public static LispObject Elt(LispObject seq, LispObject index)
     {
         if (index is not Fixnum f)
@@ -460,6 +499,8 @@ public static partial class Runtime
             i = int.MaxValue;
         }
         else i = (int)idx;
+        if (seq is LispVector { Rank: > 1 })
+            throw new LispErrorException(new LispTypeError("ELT: not a sequence", seq, Startup.Sym("SEQUENCE")));
         if (seq is LispVector v)
         {
             if (i >= v.Length) throw new LispErrorException(new LispTypeError($"ELT: index {idx} out of bounds for vector of length {v.Length}", index, EltIndexType(v.Length)));
@@ -482,6 +523,13 @@ public static partial class Runtime
             }
             if (cur is Cons cn) return cn.Car;
             throw new LispErrorException(new LispTypeError($"ELT: index {idx} out of bounds for list", index, EltIndexType(ListPrefixLength(seq))));
+        }
+        // An element of a .NET array or list is read where it is: the snapshot below copies the whole sequence.
+        if (seq is LispDotNetObject { Value: { } dv })
+        {
+            if (dv is byte[] ba) { if (i < ba.Length) return Fixnum.Make(ba[i]); }
+            else if (dv is System.Array { Rank: 1 } arr) { if (i < arr.Length) return DotNetToLisp(arr.GetValue(i)); }
+            else if (dv is System.Collections.IList il && dv is not string) { if (i < il.Count) return DotNetToLisp(il[i]); }
         }
         if (TryDotNetSequence(seq, out var dsnap)) return Elt(dsnap, index);
         throw new LispErrorException(new LispTypeError("ELT: not a sequence", seq));
@@ -528,6 +576,26 @@ public static partial class Runtime
         return len;
     }
 
+    /// <summary>A fresh list of the first COUNT elements of the list at WALK, built in one pass with no
+    /// intermediate array. A list that ends early gives NIL for the missing elements (the caller has checked the
+    /// bounds, so that only happens for a COUNT it has already accepted).</summary>
+    private static LispObject CopyListCells(LispObject walk, int count)
+    {
+        if (count <= 0) return Nil.Instance;
+        Cons head = new Cons(walk is Cons f ? f.Car : Nil.Instance, Nil.Instance);
+        Cons tail = head;
+        if (walk is Cons f0) walk = f0.Cdr;
+        for (int i = 1; i < count; i++)
+        {
+            Cons cell;
+            if (walk is Cons c) { cell = new Cons(c.Car, Nil.Instance); walk = c.Cdr; }
+            else cell = new Cons(Nil.Instance, Nil.Instance);
+            tail.Cdr = cell;
+            tail = cell;
+        }
+        return head;
+    }
+
     public static LispObject Subseq(LispObject seq, LispObject start, LispObject end)
     {
         int s = (start is Fixnum fs) ? Runtime.ClampIndex(fs.Value) : throw new LispErrorException(new LispTypeError("SUBSEQ: start must be integer", start));
@@ -536,7 +604,7 @@ public static partial class Runtime
         if (seq is LispString str)
         {
             int endIdx = e ?? str.Length;
-            CheckBoundingIndices(s, endIdx, str.Length, "SUBSEQ");
+            if ((uint)endIdx > (uint)str.Length || (uint)s > (uint)endIdx) CheckBoundingIndices(s, endIdx, str.Length, "SUBSEQ");
             // Read the live backing in place: Value would build the whole string again for a
             // string a program has written to, whatever the size of the piece asked for.
             return new LispString(str.CharsOrNull is { } live
@@ -547,12 +615,25 @@ public static partial class Runtime
         {
             int endIdx = e ?? vec.Length;
             CheckBoundingIndices(s, endIdx, vec.Length, "SUBSEQ");
+            // A bit vector that owns its storage: the piece is a copy of bit chunks.
+            if (vec._bitData != null && vec._displacedTo == null && vec._dimensions == null)
+            {
+                var bits = new LispVector(endIdx - s, Nil.Instance, "BIT");
+                LispVector.BitCopyRange(vec._bitData, s, bits._bitData!, 0, endIdx - s);
+                SeqBitCopyHits++;
+                return bits;
+            }
+            // A numeric vector that owns its storage: the piece is one block copy, not a boxed element each.
+            if (vec._numData != null && vec._displacedTo == null && vec._dimensions == null && vec._numKind != 0)
+            {
+                // The piece takes the type and storage kind of VEC as they are (no type name looked up again).
+                var piece = new LispVector(endIdx - s, vec);
+                Array.Copy(vec._numData, s, piece._numData!, 0, endIdx - s);
+                return piece;
+            }
             var items = new LispObject[endIdx - s];
-            if (vec.IsPlainObjectVector)
-                Array.Copy(vec._elements, s, items, 0, endIdx - s);   // the piece in one block copy
-            else
-                for (int i = s; i < endIdx; i++) items[i - s] = vec.GetElement(i);
-            return new LispVector(items, vec.ElementTypeName);
+            vec.CopyElementsTo(items, 0, s, endIdx - s);   // one block copy when the elements are in one array, displaced or not
+            return vec.ElementTypeName == "T" ? new LispVector(items) : new LispVector(items, vec.ElementTypeName);
         }
         if (seq is Cons || seq is Nil)
         {
@@ -582,13 +663,7 @@ public static partial class Runtime
                 int present = 0;
                 for (var probe = walk; present < wanted && probe is Cons pc; probe = pc.Cdr) present++;
                 if (present < wanted) CheckBoundingIndices(s, endGiven, s + present, "SUBSEQ");
-                var taken = new LispObject[wanted];
-                for (int i = 0; i < taken.Length; i++)
-                {
-                    var wc = (Cons)walk;
-                    taken[i] = wc.Car; walk = wc.Cdr;
-                }
-                return List(taken);
+                return CopyListCells(walk, wanted);
             }
             int listLen = ListLength(seq);
             CheckBoundingIndices(s, e ?? listLen, listLen, "SUBSEQ");
@@ -599,13 +674,7 @@ public static partial class Runtime
                 else break;
             }
             int count = (e ?? listLen) - s;
-            var items = new LispObject[count];
-            for (int i = 0; i < count; i++)
-            {
-                if (cur is Cons c) { items[i] = c.Car; cur = c.Cdr; }
-                else items[i] = Nil.Instance;
-            }
-            return List(items);
+            return CopyListCells(cur, count);
         }
         if (TryDotNetSequence(seq, out var dsnap)) return Subseq(dsnap, start, end);
         throw new LispErrorException(new LispTypeError("SUBSEQ: not a sequence", seq));
@@ -622,7 +691,7 @@ public static partial class Runtime
                 return fast;
             // Copy elements, preserve ElementTypeName (important for char/bit vectors)
             var items = new LispObject[v.Length];
-            for (int i = 0; i < v.Length; i++) items[i] = v[i];
+            v.CopyElementsTo(items, 0, 0, items.Length);
             return new LispVector(items, v.ElementTypeName);
         }
         if (seq is Nil) return Nil.Instance;
@@ -707,7 +776,7 @@ public static partial class Runtime
         {
             if (seq is Cons) { for (var cur = seq; cur is Cons c; cur = c.Cdr) items[k++] = c.Car; }
             else if (seq is LispString s) { foreach (char ch in s.Value) items[k++] = LispChar.Make(ch); }
-            else if (seq is LispVector v) { for (int i = 0; i < v.Length; i++) items[k++] = v.ElementAt(i); }
+            else if (seq is LispVector v) { int vn = v.Length; v.CopyElementsTo(items, k, 0, vn); k += vn; }
         }
     }
 
@@ -772,8 +841,35 @@ public static partial class Runtime
         return new LispVector(items);
     }
 
+    /// <summary>(CONCATENATE (quote LIST) A B [C]) of lists and NILs: the cells consed in one walk, with no argument
+    /// array, no type-name dispatch and no closure. Null for another shape (the general path answers it, errors included).</summary>
+    private static LispObject? TryConcatLists(LispObject resultType, LispObject a, LispObject b, LispObject? c)
+    {
+        if (resultType is not Symbol { Name: "LIST" }) return null;
+        if (!(a is Cons || a is Nil) || !(b is Cons || b is Nil) || (c is not null && !(c is Cons || c is Nil))) return null;
+        Cons? head = null, tail = null;
+        AppendListCells(a, ref head, ref tail);
+        AppendListCells(b, ref head, ref tail);
+        if (c is not null) AppendListCells(c, ref head, ref tail);
+        return head ?? (LispObject)Nil.Instance;
+    }
+
+    private static void AppendListCells(LispObject seq, ref Cons? head, ref Cons? tail)
+    {
+        var cur = seq;
+        for (; cur is Cons c; cur = c.Cdr)
+        {
+            var cell = new Cons(c.Car, Nil.Instance);
+            if (tail == null) head = cell; else tail.Cdr = cell;
+            tail = cell;
+        }
+        if (cur is not Nil)
+            throw new LispErrorException(new LispTypeError("CONCATENATE: not a proper list", seq, Startup.Sym("LIST")));
+    }
+
     public static LispObject Concatenate2(LispObject resultType, LispObject a, LispObject b)
     {
+        if (TryConcatLists(resultType, a, b, null) is { } lst) return lst;
         if (TryConcatGeneralVectors(resultType, a, b, null) is { } fast) return fast;
         if (resultType is Symbol sym && (sym.Name == "STRING" || sym.Name == "SIMPLE-STRING")
             && a is LispString sa && b is LispString sb)
@@ -783,6 +879,7 @@ public static partial class Runtime
 
     public static LispObject Concatenate3(LispObject resultType, LispObject a, LispObject b, LispObject c)
     {
+        if (TryConcatLists(resultType, a, b, c) is { } lst) return lst;
         if (TryConcatGeneralVectors(resultType, a, b, c) is { } fast) return fast;
         if (resultType is Symbol sym && (sym.Name == "STRING" || sym.Name == "SIMPLE-STRING")
             && a is LispString sa && b is LispString sb && c is LispString sc)
@@ -792,7 +889,28 @@ public static partial class Runtime
 
     public static LispObject Concatenate(LispObject resultType, params LispObject[] sequences)
     {
-        var result = ConcatenateCore(resultType, sequences);
+        // A compound type that is a subtype of LIST, (OR CONS NULL) or (MEMBER NIL) say:
+        // the result is a list, checked against the specifier.
+        // Only the heads that can name a list type are looked at (SUBTYPEP on every call made a
+        // fixed-length vector type about 4 times slower). A CONS type is a list and is not checked
+        // for its element types, as SBCL does not; its emptiness is checked below.
+        var headName = resultType is Cons { Car: Symbol hs } ? hs.Name : null;
+        var consHead = headName == "CONS";
+        var coreType = (consHead
+                        || (headName is "OR" or "MEMBER" or "EQL" or "AND"
+                            && IsTruthy(SubtypepPrimary(resultType, Startup.Sym("LIST")))))
+            ? Startup.Sym("LIST") : resultType;
+        var result = ConcatenateCore(coreType, sequences);
+        if (!consHead && !ReferenceEquals(coreType, resultType) && !IsTruthy(Typep(result, resultType)))
+            throw new LispErrorException(new LispTypeError(
+                "CONCATENATE: the result is not of type " + FormatObject(resultType, true), result, resultType));
+        // (concatenate .cons) of nothing is NIL, which is not a CONS (MAKE-SEQUENCE 'cons 0
+        // already signals this).
+        if (result is Nil && (resultType is Symbol { Name: "CONS" }
+                              || resultType is Cons { Car: Symbol { Name: "CONS" } }))
+            throw new LispErrorException(new LispTypeError(
+                "CONCATENATE: the result is empty, which is not of type " + FormatObject(resultType, true),
+                result, resultType));
         // (concatenate '(string 3) "ab"): a string result type that names its length has to get it.
         if (resultType is Cons spec && spec.Car is Symbol head)
         {
@@ -946,7 +1064,11 @@ public static partial class Runtime
             {
                 var etSpec = (rtc0.Cdr as Cons)?.Car;  // element-type arg
                 if (etSpec != null && !(etSpec is T) && !(etSpec is Symbol wtSym && wtSym.Name == "*"))
+                {
+                    // (simple-vector n) has a length, not an element type, as its argument
+                    if (typeName != "SIMPLE-VECTOR") CheckElementTypeSpecifier(etSpec);
                     elemTypeName = ParseElementTypeName(etSpec);
+                }
                 int required = RequiredSequenceLength(rtc0, "CONCATENATE");
                 if (required >= 0 && count != required)
                     throw new LispErrorException(new LispTypeError($"CONCATENATE: result has {count} elements, type requires {required}", resultType));
@@ -1114,8 +1236,21 @@ public static partial class Runtime
             tmpKeys = new LispObject[tmpItems.Length];
         }
         var top = LispFunction.CurrentTop;
-        try { MergeSortRange(items, keys, tmpItems, tmpKeys, 0, n, fn); }
+        try { if (!ReverseIfDescending(items, keys, fn)) MergeSortRange(items, keys, tmpItems, tmpKeys, 0, n, fn); }
         finally { LispFunction.RestoreTop(top); }
+    }
+
+    // A sequence that is strictly descending under the predicate (each element goes before
+    // the one on its left) is sorted by reversing it: n - 1 questions and no merging. The scan
+    // stops at the first pair that is not descending, so other inputs pay about one question.
+    private static bool ReverseIfDescending(LispObject[] items, LispObject[] keys, LispFunction fn)
+    {
+        int n = items.Length;
+        for (int i = 1; i < n; i++)
+            if (!IsTruthy(LispFunction.Call2(fn, keys[i], keys[i - 1]))) return false;
+        Array.Reverse(items);
+        if (!ReferenceEquals(keys, items)) Array.Reverse(keys);
+        return true;
     }
 
     private const int SortInsertionThreshold = 12;
@@ -1210,7 +1345,13 @@ public static partial class Runtime
             // Count first, then fill: going through a List and ToArray copied the
             // elements twice before the comparator ran once.
             int n = 0;
-            for (var p = seq; p is Cons pc; p = pc.Cdr) n++;
+            LispObject tail = seq;
+            while (tail is Cons tc) { n++; tail = tc.Cdr; }
+            // A dotted list is not a sequence: its last cdr is the datum, as in SBCL.
+            if (tail is not Nil)
+                throw new LispErrorException(new LispTypeError(
+                    (stable ? "STABLE-SORT" : "SORT") + ": not a proper list: " + FormatObject(seq, true),
+                    tail, Startup.Sym("LIST")));
             var arr = new LispObject[n];
             {
                 int i = 0;
@@ -1249,6 +1390,75 @@ public static partial class Runtime
         throw new LispErrorException(new LispTypeError("SORT: not a sequence", seq));
     }
 
+    // List-result MERGE fast path: key results are cached per head.
+    public static LispObject MergeListFast(LispObject seq1, LispObject seq2, LispObject predicate, LispObject key)
+    {
+        var top = LispFunction.CurrentTop;
+        try
+        {
+            LispFunction? fn = null;
+            LispFunction? keyFn = null;
+            bool keyResolved = false;
+            LispObject l1 = seq1, l2 = seq2;
+            LispObject head = Nil.Instance;
+            Cons? tail = null;
+            LispObject e1 = Nil.Instance, e2 = Nil.Instance, k1 = Nil.Instance, k2 = Nil.Instance;
+            bool has1 = false, has2 = false;
+            while (l1 is Cons c1 && l2 is Cons c2)
+            {
+                fn ??= CoerceToFunctionFor(predicate, "MERGE");
+                if (!keyResolved)
+                {
+                    keyFn = key is Nil ? null : SeqKeyFunction(key, "MERGE");
+                    keyResolved = true;
+                }
+                if (!has1)
+                {
+                    e1 = c1.Car;
+                    k1 = keyFn != null ? UnwrapMv(LispFunction.Call1(keyFn, e1)) : e1;
+                    has1 = true;
+                }
+                if (!has2)
+                {
+                    e2 = c2.Car;
+                    k2 = keyFn != null ? UnwrapMv(LispFunction.Call1(keyFn, e2)) : e2;
+                    has2 = true;
+                }
+                if (IsTruthy(LispFunction.Call2(fn!, k2, k1)))
+                {
+                    var cell = new Cons(e2, Nil.Instance);
+                    if (tail == null) head = cell; else tail.Cdr = cell;
+                    tail = cell;
+                    l2 = c2.Cdr;
+                    has2 = false;
+                }
+                else
+                {
+                    var cell = new Cons(e1, Nil.Instance);
+                    if (tail == null) head = cell; else tail.Cdr = cell;
+                    tail = cell;
+                    l1 = c1.Cdr;
+                    has1 = false;
+                }
+            }
+            LispObject rest;
+            if (l1 is Nil) rest = l2;
+            else if (l2 is Nil) rest = l1;
+            else
+            {
+                Runtime.Car(l1 is Cons ? l2 : l1);
+                rest = Nil.Instance;
+            }
+            if (rest is not Nil)
+            {
+                if (tail == null) head = rest;
+                else tail.Cdr = rest;
+            }
+            return MultipleValues.Alone(head);
+        }
+        finally { LispFunction.RestoreTop(top); }
+    }
+
     public static LispObject Reverse(LispObject seq)
     {
         if (seq is Nil) return Nil.Instance;
@@ -1276,6 +1486,8 @@ public static partial class Runtime
             }));
 #endif
         }
+        if (seq is LispVector { Rank: > 1 })
+            throw new LispErrorException(new LispTypeError("REVERSE: not a sequence", seq, Startup.Sym("SEQUENCE")));
         if (seq is LispVector v)
         {
             // A vector that owns its storage: copy the storage as a block, then reverse the copy.
@@ -1326,6 +1538,15 @@ public static partial class Runtime
         throw new LispErrorException(new LispTypeError("COERCE: not a proper list", obj, Startup.Sym("LIST")));
     }
 
+    private static char[] NewUninitializedCharBuffer(int n)
+    {
+#if NET5_0_OR_GREATER
+        return GC.AllocateUninitializedArray<char>(n);
+#else
+        return new char[n];
+#endif
+    }
+
     private static Symbol? s_coerceDoubleSym, s_coerceSimpleStringSym;
     public static LispObject Coerce(LispObject obj, LispObject resultType)
     {
@@ -1354,6 +1575,59 @@ public static partial class Runtime
             return obj;
         if (resultType is Symbol rts && SymbolTypeTest(rts) is { } rtt && rtt.Test(obj))
             return obj;
+        if (obj is Cons list && resultType is Symbol strSym && ReferenceEquals(strSym.HomePackage, Startup.CL)
+            && (strSym.Name == "STRING" || strSym.Name == "SIMPLE-STRING"))
+        {
+            LispObject cur = list;
+            int probe = 0;
+            while (probe < 16 && cur is Cons pc) { probe++; cur = pc._cdr; }
+            if (probe < 16 || cur is Nil)
+            {
+                if (cur is not Nil)
+                    throw new LispErrorException(new LispTypeError("COERCE: not a proper list", list, Startup.Sym("LIST")));
+                var exact = NewUninitializedCharBuffer(probe);
+                int j = 0;
+                for (cur = list; cur is Cons c; cur = c._cdr)
+                {
+                    if (c._car is not LispChar lch)
+                        throw new LispErrorException(new LispTypeError("COERCE: list element not a character", c._car, Startup.Sym("CHARACTER")));
+                    exact[j++] = lch.Value;
+                }
+                return new LispString(exact);
+            }
+            var chars = NewUninitializedCharBuffer(32);
+            int count = 0;
+            // A circular list would otherwise grow the buffer until memory ran out: a second pointer
+            // that advances every other element meets the first one on a cycle.
+            LispObject slow = list;
+            for (cur = list; cur is Cons c; cur = c._cdr)
+            {
+                if ((count & 1) == 1)
+                {
+                    slow = ((Cons)slow)._cdr;
+                    if (ReferenceEquals(slow, c._cdr))
+                        throw new LispErrorException(new LispTypeError("COERCE: not a proper list", list, Startup.Sym("LIST")));
+                }
+                if (c._car is not LispChar lch)
+                    throw new LispErrorException(new LispTypeError("COERCE: list element not a character", c._car, Startup.Sym("CHARACTER")));
+                if (count == chars.Length)
+                {
+                    var grown = NewUninitializedCharBuffer(chars.Length * 2);
+                    Array.Copy(chars, grown, count);
+                    chars = grown;
+                }
+                chars[count++] = lch.Value;
+            }
+            if (cur is not Nil)
+                throw new LispErrorException(new LispTypeError("COERCE: not a proper list", list, Startup.Sym("LIST")));
+            if (count != chars.Length)
+            {
+                var trimmed = NewUninitializedCharBuffer(count);
+                Array.Copy(chars, trimmed, count);
+                chars = trimmed;
+            }
+            return new LispString(chars);
+        }
         if (TryDotNetSequence(obj, out var dseq)) obj = dseq;
         RequireProperListToCoerce(obj, resultType);
 
@@ -1479,7 +1753,14 @@ public static partial class Runtime
             // (matches SBCL: (coerce 2/3 '(double-float 0d0 1d0)) => 0.666d0).
             if (head is "DOUBLE-FLOAT" or "LONG-FLOAT" or "SINGLE-FLOAT"
                      or "SHORT-FLOAT" or "FLOAT")
-                return Coerce(obj, headSym);
+            {
+                // The converted value must lie in the bounds, as SBCL:
+                // (coerce 5 '(float 0.0 1.0)) is a type error.
+                var fres = Coerce(obj, headSym);
+                if (Typep(fres, resultType) is Nil)
+                    throw new LispErrorException(new LispTypeError("COERCE: value is not of the requested float type", fres, resultType));
+                return fres;
+            }
         }
 
         string typeName = resultType switch
@@ -1697,6 +1978,11 @@ public static partial class Runtime
                 if (obj is Cons lambdaCons && lambdaCons.Car is Symbol lambdaSym && lambdaSym.Name == "LAMBDA"
                     && lambdaCons.Cdr is Cons lambdaRest && (lambdaRest.Car is Nil || lambdaRest.Car is Cons))
                     return Eval(obj);
+                // A function name of the form (setf name): the function it names, as SBCL.
+                if (obj is Cons setfName && setfName.Car is Symbol setfHead && setfHead.Name == "SETF"
+                    && ReferenceEquals(setfHead.HomePackage, Startup.CL)
+                    && setfName.Cdr is Cons { Car: Symbol, Cdr: Nil } && Fdefinition(obj) is LispFunction setfFn)
+                    return setfFn;
                 throw new LispErrorException(new LispTypeError($"COERCE: cannot coerce to function", obj));
 
             case "T":
@@ -1716,7 +2002,7 @@ public static partial class Runtime
         }
     }
 
-    private enum SeqTestKind { Eql, Eq, Equal, NumEq, CharEq, General }
+    private enum SeqTestKind { Eql, Eq, Equal, NumEq, CharEq, StringEq, General }
 
     // Helper: parse common sequence keyword args (test, test-not, key, start, end, from-end, count)
     private struct SeqKwArgs
@@ -1860,7 +2146,7 @@ public static partial class Runtime
         return kw;
     }
 
-    static LispObject? s_eqlFn, s_eqFn, s_equalFn, s_numEqFn, s_charEqFn, s_equalpFn;
+    static LispObject? s_eqlFn, s_eqFn, s_equalFn, s_numEqFn, s_charEqFn, s_stringEqFn, s_equalpFn;
 
     /// <summary>The hash-table test name that stands for KW's test (EQL when none, or EQL,
     /// EQUAL, EQUALP), or null when the test is anything else (including :TEST-NOT) and
@@ -1892,8 +2178,12 @@ public static partial class Runtime
         return new LispErrorException(err);
     }
 
+    static LispObject? s_identityFn;
+
     private static void FinishSeqTestKind(ref SeqKwArgs kw, string fnName)
     {
+        // :KEY #'IDENTITY is the default key: drop it so the plain-test fast paths apply.
+        if (kw.Key != null && ReferenceEquals(kw.Key, SeqStandardFunction(ref s_identityFn, "IDENTITY"))) kw.Key = null;
         if (kw.Test != null && kw.TestNot != null) throw TestAndTestNotError(fnName);
         if (kw.TestNot != null || kw.Key != null) { kw.TestKind = SeqTestKind.General; return; }
         var t = kw.Test;
@@ -1903,6 +2193,7 @@ public static partial class Runtime
         else if (ReferenceEquals(t, SeqStandardFunction(ref s_equalFn, "EQUAL"))) kw.TestKind = SeqTestKind.Equal;
         else if (ReferenceEquals(t, SeqStandardFunction(ref s_numEqFn, "="))) kw.TestKind = SeqTestKind.NumEq;
         else if (ReferenceEquals(t, SeqStandardFunction(ref s_charEqFn, "CHAR="))) kw.TestKind = SeqTestKind.CharEq;
+        else if (ReferenceEquals(t, SeqStandardFunction(ref s_stringEqFn, "STRING="))) { kw.TestKind = SeqTestKind.StringEq; StringEqListTestHits++; }
         else kw.TestKind = SeqTestKind.General;
     }
 
@@ -1974,7 +2265,12 @@ public static partial class Runtime
                     return false;
             }
             var et = spec.Car;
-            elemType = et is T || (et is Symbol es && es.Name == "*") ? "T" : ParseElementTypeName(et);
+            if (!(et is T || (et is Symbol es && es.Name == "*")))
+            {
+                // (simple-vector n) has a length, not an element type, as its argument
+                if (head.Name != "SIMPLE-VECTOR") CheckElementTypeSpecifier(et);
+                elemType = ParseElementTypeName(et);
+            }
             // (vector character) is a string to MAP, not a character vector.
             if (elemType is "CHARACTER" or "BASE-CHAR" or "STANDARD-CHAR") return false;
             kind = MapKindVector;
@@ -2002,7 +2298,7 @@ public static partial class Runtime
         {
             var v = UnwrapMv(fn.Invoke1(c.Car));
             if (v is not LispChar lc)
-                throw new LispErrorException(new LispTypeError("COERCE: list element not a character", v));
+                throw new LispErrorException(new LispTypeError("COERCE: list element not a character", v, Startup.Sym("CHARACTER")));
             chars[i++] = lc.Value;
         }
         if (cur is not Nil) throw new LispErrorException(new LispTypeError("MAP: not a proper list", cur, Startup.Sym("LIST")));
@@ -2016,7 +2312,7 @@ public static partial class Runtime
         {
             var v = UnwrapMv(fn.Invoke1(MapElem(seq, i)));
             if (v is not LispChar lc)
-                throw new LispErrorException(new LispTypeError("COERCE: list element not a character", v));
+                throw new LispErrorException(new LispTypeError("COERCE: list element not a character", v, Startup.Sym("CHARACTER")));
             chars[i] = lc.Value;
         }
         return MapCharResult(chars);
@@ -2153,7 +2449,7 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
                 if (b.BadTail) throw new LispErrorException(new LispTypeError("MAP: not a proper list", b.BadTailValue, Startup.Sym("LIST")));
                 var v = UnwrapMv(fn.Invoke2(a.Next(), b.Next()));
                 if (v is not LispChar lc)
-                    throw new LispErrorException(new LispTypeError("COERCE: list element not a character", v));
+                    throw new LispErrorException(new LispTypeError("COERCE: list element not a character", v, Startup.Sym("CHARACTER")));
                 chars[i] = lc.Value;
             }
             CheckMap2BadTails(a, b);
@@ -2232,7 +2528,7 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
                 && source is LispVector sv0 && sv0.IsPlainObjectVector)
             {
                 for (; n < limit; n++)
-                    rv0._elements[n] = UnwrapMv(fn.Invoke1(sv0._elements[n]));
+                    LispVector.StoreElement(rv0._elements, n, UnwrapMv(fn.Invoke1(sv0._elements[n])));
                 return MultipleValues.Alone(result);
             }
             while (n < limit)
@@ -2389,6 +2685,10 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
         return -1;
     }
 
+    /// <summary>How many searches for a character in a string (POSITION, FIND, with the default test or
+    /// CHAR=) went through the vectorized span search. A diagnostic for tests.</summary>
+    public static long StringSpanSearches;
+
     private static int StringCharIndex(LispString str, char c, bool foldCase, int start, int end, bool fromEnd)
     {
         if (foldCase)
@@ -2402,6 +2702,7 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
             for (int i = start; i < end; i++) if (FoldChar(str[i]) == c) return i;
             return -1;
         }
+#if NETSTANDARD2_0
         if (fromEnd)
         {
             for (int i = end - 1; i >= start; i--) if (str[i] == c) return i;
@@ -2410,6 +2711,13 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
         for (int i = start; i < end; i++) if (str[i] == c) return i;
         return -1;
     }
+#else
+        StringSpanSearches++;
+        var window = str.Chars.Slice(start, end - start);
+        int found = fromEnd ? window.LastIndexOf(c) : window.IndexOf(c);
+        return found < 0 ? -1 : start + found;
+    }
+#endif
 
     /// <summary>C already case-folded when FOLDCASE.</summary>
     private static int CharSpanIndex(char[] chars, char c, bool foldCase, int start, int end, bool fromEnd)
@@ -2437,6 +2745,7 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
             case SeqTestKind.Equal: return IsTrueEqual(item, val);
             case SeqTestKind.NumEq: return IsTrueNumEq(item, val);
             case SeqTestKind.CharEq: return IsTruthy(CharEqual(item, val));
+            case SeqTestKind.StringEq: return StringsEqualTest(item, val);
             default:
                 return kw.Test != null ? IsTruthy(kw.Test.Invoke2(item, val)) : IsTrueEql(item, val);
         }
@@ -2490,13 +2799,41 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
         return kw.Test != null || kw.TestNot != null || kw.Key != null ? MultipleValues.Alone(r) : r;
     }
 
+    [ThreadStatic] public static long PlainScanHits;
+    [ThreadStatic] public static long SeqEqualAtomHits;
+
+    /// <summary>The first (the last with :FROM-END) index in [START, END) of the elements array of a plain
+    /// object vector whose element M matches, or -1. The elements are read straight from the array: the
+    /// vector's own indexer re-derives the length and the storage kind for every element.</summary>
+    private static int PlainIndexOf(LispObject[] els, in SeqMatcher m, in SeqKwArgs kw, int start, int end)
+    {
+        if (kw.FromEnd)
+        {
+            for (int i = end - 1; i >= start; i--)
+                if (m.Match(els[i] ?? Nil.Instance, kw)) return i;
+            return -1;
+        }
+        for (int i = start; i < end; i++)
+            if (m.Match(els[i] ?? Nil.Instance, kw)) return i;
+        return -1;
+    }
+
     private static LispObject FindScan(LispObject item, LispObject seq, in SeqKwArgs kw)
     {
         seq = AsSequenceArg(seq);
-        int len = seq is LispVector v ? v.Length : seq is LispString ls ? ls.Length : SeqLengthOf(seq, "FIND");
         int start = kw.Start;
+        bool listOpenEnd = kw.End == null && (seq is Cons || seq is Nil);
+        int len = listOpenEnd ? -1
+            : seq is LispVector v ? v.Length
+            : seq is LispString ls ? ls.Length
+            : SeqLengthOf(seq, "FIND");
         int end = kw.End ?? len;
-        CheckBoundingIndices(start, end, len, "FIND");
+        if (!listOpenEnd) CheckBoundingIndices(start, end, len, "FIND");
+        else if (start < 0)
+        {
+            int slen = SeqLengthOf(seq, "FIND");
+            CheckBoundingIndices(start, slen, slen, "FIND");
+        }
 
         // :FROM-END over something indexable walks backwards and stops at the first
         // match -- the answer is the rightmost one either way, but scanning forward and
@@ -2516,6 +2853,12 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
                 if (at >= -1) return at < 0 ? Nil.Instance : vec[at];
             }
             var m = new SeqMatcher(item, kw);
+            if (vec.PlainElements is { } pels)
+            {
+                PlainScanHits++;
+                int at = PlainIndexOf(pels, m, kw, start, end);
+                return at < 0 ? Nil.Instance : pels[at] ?? Nil.Instance;
+            }
             if (kw.FromEnd)
             {
                 for (int i = end - 1; i >= start; i--)
@@ -2553,15 +2896,21 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
         }
         // List
         var ml = new SeqMatcher(item, kw);
-        var cur = seq;
-        for (int i = 0; i < start && cur is Cons c1; i++) cur = c1.Cdr;
+        var cur = ListScanStart(seq, start, "FIND");
+        int stop = listOpenEnd ? int.MaxValue : end;
         if (kw.FromEnd)
         {
             LispObject result = Nil.Instance;
-            for (int i = start; i < end && cur is Cons c; i++) { if (ml.Match(c.Car, kw)) result = c.Car; cur = c.Cdr; }
+            for (int i = start; i < stop && cur is Cons c; i++) { if (ml.Match(c.Car, kw)) result = c.Car; cur = c.Cdr; }
+            if (listOpenEnd) CheckProperListEnd(cur, "FIND");
             return result;
         }
-        for (int i = start; i < end && cur is Cons c2; i++) { if (ml.Match(c2.Car, kw)) return c2.Car; cur = c2.Cdr; }
+        for (int i = start; i < stop && cur is Cons c2; i++)
+        {
+            if (ml.Match(c2.Car, kw)) return c2.Car;
+            cur = c2.Cdr;
+        }
+        if (listOpenEnd) CheckProperListEnd(cur, "FIND");
         return Nil.Instance;
     }
 
@@ -2641,10 +2990,19 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
                                          bool invert)
     {
         seq = AsSequenceArg(seq);
-        int len = seq is LispVector v ? v.Length : seq is LispString ls ? ls.Length : SeqLengthOf(seq, "FIND-IF");
         int start = kw.Start;
+        bool listOpenEnd = kw.End == null && (seq is Cons || seq is Nil);
+        int len = listOpenEnd ? -1
+            : seq is LispVector v ? v.Length
+            : seq is LispString ls ? ls.Length
+            : SeqLengthOf(seq, "FIND-IF");
         int end = kw.End ?? len;
-        CheckBoundingIndices(start, end, len, "FIND-IF");
+        if (!listOpenEnd) CheckBoundingIndices(start, end, len, "FIND-IF");
+        else if (start < 0)
+        {
+            int slen = SeqLengthOf(seq, "FIND-IF");
+            CheckBoundingIndices(start, slen, slen, "FIND-IF");
+        }
         var kind = SeqPredKindOf(kw, predFn);
 
         if (seq is LispVector vec)
@@ -2684,23 +3042,25 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
             return Nil.Instance;
         }
         // List
-        var cur = seq;
-        for (int i = 0; i < start && cur is Cons c1; i++) cur = c1.Cdr;
+        var cur = ListScanStart(seq, start, "FIND-IF");
+        int stop = listOpenEnd ? int.MaxValue : end;
         if (kw.FromEnd)
         {
             LispObject result = Nil.Instance;
-            for (int i = start; i < end && cur is Cons c; i++)
+            for (int i = start; i < stop && cur is Cons c; i++)
             {
                 if (SeqPredicateMatch(predFn, c.Car, kw, kind) != invert) result = c.Car;
                 cur = c.Cdr;
             }
+            if (listOpenEnd) CheckProperListEnd(cur, "FIND-IF");
             return result;
         }
-        for (int i = start; i < end && cur is Cons c2; i++)
+        for (int i = start; i < stop && cur is Cons c2; i++)
         {
             if (SeqPredicateMatch(predFn, c2.Car, kw, kind) != invert) return c2.Car;
             cur = c2.Cdr;
         }
+        if (listOpenEnd) CheckProperListEnd(cur, "FIND-IF");
         return Nil.Instance;
     }
 
@@ -2711,21 +3071,103 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
         return PositionCore(args[0], args[1], ParseSeqKwArgs(args, 2, "POSITION"));
     }
 
-    // 2-arg direct entry: (position item seq), the shape most call sites have.
-    public static LispObject Position2(LispObject item, LispObject seq) =>
-        PositionCore(item, seq, new SeqKwArgs());
+    /// <summary>(POSITION CHAR STRING) and (POSITION CHAR STRING :START S) answered without the
+    /// keyword parser and general sequence dispatch. A diagnostic for tests.</summary>
+    public static long PositionStringFastPathHits;
 
-    public static LispObject Position4(LispObject item, LispObject seq, LispObject k1, LispObject v1) =>
-        PositionCore(item, seq, ParseSeqKwPairs(k1, v1, "POSITION"));
+    // 2-arg direct entry: (position item seq), the shape most call sites have.
+    public static LispObject Position2(LispObject item, LispObject seq)
+    {
+        if (item is LispChar c && seq is LispString s)
+        {
+            PositionStringFastPathHits++;
+            int at = StringCharIndex(s, c.Value, false, 0, s.Length, false);
+            return at < 0 ? Nil.Instance : Fixnum.Make(at);
+        }
+        return PositionCore(item, seq, new SeqKwArgs());
+    }
+
+    // 4-arg direct entry: (position item seq :start S), the shape a field splitter uses.
+    public static LispObject Position4(LispObject item, LispObject seq, LispObject k1, LispObject v1)
+    {
+        if (item is LispChar c && seq is LispString s && k1 is Symbol { Name: "START" })
+        {
+            int start = SeqBoundIndex(v1, "POSITION") ?? 0;
+            CheckBoundingIndices(start, s.Length, s.Length, "POSITION");
+            PositionStringFastPathHits++;
+            int at = StringCharIndex(s, c.Value, false, start, s.Length, false);
+            return at < 0 ? Nil.Instance : Fixnum.Make(at);
+        }
+        return PositionCore(item, seq, ParseSeqKwPairs(k1, v1, "POSITION"));
+    }
 
     public static LispObject Position8(LispObject item, LispObject seq,
                                        LispObject k1, LispObject v1, LispObject k2, LispObject v2,
-                                       LispObject k3, LispObject v3) =>
-        PositionCore(item, seq, ParseSeqKwPairs(k1, v1, k2, v2, k3, v3, "POSITION"));
+                                       LispObject k3, LispObject v3)
+    {
+        if (TryPlainStringPosition(item, seq, k1, v1, k2, v2, k3, v3, 3, out var fast)) return fast;
+        return PositionCore(item, seq, ParseSeqKwPairs(k1, v1, k2, v2, k3, v3, "POSITION"));
+    }
 
     public static LispObject Position6(LispObject item, LispObject seq,
-                                       LispObject k1, LispObject v1, LispObject k2, LispObject v2) =>
-        PositionCore(item, seq, ParseSeqKwPairs(k1, v1, k2, v2, "POSITION"));
+                                       LispObject k1, LispObject v1, LispObject k2, LispObject v2)
+    {
+        if (TryPlainStringPosition(item, seq, k1, v1, k2, v2, Nil.Instance, Nil.Instance, 2, out var fast)) return fast;
+        return PositionCore(item, seq, ParseSeqKwPairs(k1, v1, k2, v2, "POSITION"));
+    }
+
+    // (position CHAR STRING :start S :key NIL-or-#'identity :test #'eql-equal-char=), in any order and with
+    // any of the three present: a field splitter passes its defaults this way. True with the answer in
+    // RESULT when the call has exactly that shape; anything else (other keywords, other keys and
+    // tests, a repeated keyword, bad bounds) is left to the general parser, which reports the errors.
+    static Symbol? s_plainPosStart, s_plainPosKey, s_plainPosTest;
+
+    private static bool TryPlainStringPosition(LispObject item, LispObject seq,
+        LispObject k1, LispObject v1, LispObject k2, LispObject v2, LispObject k3, LispObject v3,
+        int pairs, out LispObject result)
+    {
+        result = Nil.Instance;
+        if (item is not LispChar c || seq is not LispString s) return false;
+        int start = 0;
+        bool sawStart = false, sawKey = false, sawTest = false, hasTest = false;
+        for (int i = 0; i < pairs; i++)
+        {
+            LispObject k = i == 0 ? k1 : i == 1 ? k2 : k3;
+            LispObject v = i == 0 ? v1 : i == 1 ? v2 : v3;
+            if (k is not Symbol ksym) return false;
+            if (ReferenceEquals(ksym, s_plainPosStart ??= Startup.Keyword("START")))
+            {
+                if (sawStart || v is not Fixnum { Value: >= 0 and <= int.MaxValue } sf) return false;
+                start = (int)sf.Value; sawStart = true;
+            }
+            else if (ReferenceEquals(ksym, s_plainPosKey ??= Startup.Keyword("KEY")))
+            {
+                if (sawKey) return false;
+                if (v is not Nil && !ReferenceEquals((v as Symbol)?.Function ?? v, SeqStandardFunction(ref s_identityFn, "IDENTITY"))) return false;
+                sawKey = true;
+            }
+            else if (ReferenceEquals(ksym, s_plainPosTest ??= Startup.Keyword("TEST")))
+            {
+                if (sawTest) return false;
+                if (v is not Nil)
+                {
+                    hasTest = true;
+                    var f = (v as Symbol)?.Function ?? v;
+                    if (!ReferenceEquals(f, SeqStandardFunction(ref s_eqlFn, "EQL"))
+                        && !ReferenceEquals(f, SeqStandardFunction(ref s_equalFn, "EQUAL"))
+                        && !ReferenceEquals(f, SeqStandardFunction(ref s_charEqFn, "CHAR="))) return false;
+                }
+                sawTest = true;
+            }
+            else return false;
+        }
+        if (start > s.Length) return false;
+        PositionStringFastPathHits++;
+        int at = StringCharIndex(s, c.Value, false, start, s.Length, false);
+        LispObject r = at < 0 ? Nil.Instance : Fixnum.Make(at);
+        result = hasTest ? MultipleValues.Alone(r) : r;
+        return true;
+    }
 
     // (position item seq :test #'NAME) for the standard test functions, the
     // function resolved as #'NAME resolves it.
@@ -2807,6 +3249,25 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
         return (int)((Fixnum)Length(seq)).Value;
     }
 
+    private static LispObject ListScanStart(LispObject seq, int start, string who)
+    {
+        var cur = seq;
+        int i = 0;
+        for (; i < start && cur is Cons c; i++) cur = c.Cdr;
+        if (i < start)
+        {
+            int len = SeqLengthOf(seq, who);
+            CheckBoundingIndices(start, len, len, who);
+        }
+        return cur;
+    }
+
+    private static void CheckProperListEnd(LispObject cur, string who)
+    {
+        if (cur is not Nil)
+            throw new LispErrorException(new LispTypeError($"{who}: not a proper list", cur, Startup.Sym("LIST")));
+    }
+
     private static LispObject PositionCore(LispObject item, LispObject seq, in SeqKwArgs kw)
     {
         var r = PositionScan(item, seq, kw);
@@ -2816,10 +3277,19 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
     private static LispObject PositionScan(LispObject item, LispObject seq, in SeqKwArgs kw)
     {
         seq = AsSequenceArg(seq);
-        int len = seq is LispVector v ? v.Length : seq is LispString ls ? ls.Length : SeqLengthOf(seq, "POSITION");
         int start = kw.Start;
+        bool listOpenEnd = kw.End == null && (seq is Cons || seq is Nil);
+        int len = listOpenEnd ? -1
+            : seq is LispVector v ? v.Length
+            : seq is LispString ls ? ls.Length
+            : SeqLengthOf(seq, "POSITION");
         int end = kw.End ?? len;
-        CheckBoundingIndices(start, end, len, "POSITION");
+        if (!listOpenEnd) CheckBoundingIndices(start, end, len, "POSITION");
+        else if (start < 0)
+        {
+            int slen = SeqLengthOf(seq, "POSITION");
+            CheckBoundingIndices(start, slen, slen, "POSITION");
+        }
 
         if (seq is LispVector vec)
         {
@@ -2835,6 +3305,12 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
                 if (at >= -1) return at < 0 ? Nil.Instance : Fixnum.Make(at);
             }
             var m = new SeqMatcher(item, kw);
+            if (vec.PlainElements is { } pels)
+            {
+                PlainScanHits++;
+                int at = PlainIndexOf(pels, m, kw, start, end);
+                return at < 0 ? Nil.Instance : Fixnum.Make(at);
+            }
             if (kw.FromEnd)
             {
                 for (int i = end - 1; i >= start; i--)
@@ -2866,15 +3342,21 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
         }
         // List
         var ml = new SeqMatcher(item, kw);
-        var cur = seq;
-        for (int i = 0; i < start && cur is Cons c1; i++) cur = c1.Cdr;
+        var cur = ListScanStart(seq, start, "POSITION");
+        int stop = listOpenEnd ? int.MaxValue : end;
         if (kw.FromEnd)
         {
             LispObject result = Nil.Instance;
-            for (int i = start; i < end && cur is Cons c; i++) { if (ml.Match(c.Car, kw)) result = Fixnum.Make(i); cur = c.Cdr; }
+            for (int i = start; i < stop && cur is Cons c; i++) { if (ml.Match(c.Car, kw)) result = Fixnum.Make(i); cur = c.Cdr; }
+            if (listOpenEnd) CheckProperListEnd(cur, "POSITION");
             return result;
         }
-        for (int i = start; i < end && cur is Cons c2; i++) { if (ml.Match(c2.Car, kw)) return Fixnum.Make(i); cur = c2.Cdr; }
+        for (int i = start; i < stop && cur is Cons c2; i++)
+        {
+            if (ml.Match(c2.Car, kw)) return Fixnum.Make(i);
+            cur = c2.Cdr;
+        }
+        if (listOpenEnd) CheckProperListEnd(cur, "POSITION");
         return Nil.Instance;
     }
 
@@ -2952,10 +3434,19 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
                                              bool invert)
     {
         seq = AsSequenceArg(seq);
-        int len = seq is LispVector v ? v.Length : seq is LispString ls ? ls.Length : SeqLengthOf(seq, "POSITION-IF");
         int start = kw.Start;
+        bool listOpenEnd = kw.End == null && (seq is Cons || seq is Nil);
+        int len = listOpenEnd ? -1
+            : seq is LispVector v ? v.Length
+            : seq is LispString ls ? ls.Length
+            : SeqLengthOf(seq, "POSITION-IF");
         int end = kw.End ?? len;
-        CheckBoundingIndices(start, end, len, "POSITION-IF");
+        if (!listOpenEnd) CheckBoundingIndices(start, end, len, "POSITION-IF");
+        else if (start < 0)
+        {
+            int slen = SeqLengthOf(seq, "POSITION-IF");
+            CheckBoundingIndices(start, slen, slen, "POSITION-IF");
+        }
         var kind = SeqPredKindOf(kw, predFn);
 
         if (seq is LispVector vec)
@@ -2989,33 +3480,25 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
             return Nil.Instance;
         }
         // List
-        var cur = seq;
-        for (int i = 0; i < start && cur is Cons c1; i++) cur = c1.Cdr;
+        var cur = ListScanStart(seq, start, "POSITION-IF");
+        int stop = listOpenEnd ? int.MaxValue : end;
         if (kw.FromEnd)
         {
-            for (int i = start; i < end && cur is Cons c; i++)
+            LispObject result = Nil.Instance;
+            for (int i = start; i < stop && cur is Cons c; i++)
             {
-                if (SeqPredicateMatch(predFn, c.Car, kw, kind) != invert)
-                {
-                    // For lists with from-end, continue scanning
-                    LispObject result = Fixnum.Make(i);
-                    cur = c.Cdr;
-                    for (int j = i + 1; j < end && cur is Cons c3; j++)
-                    {
-                        if (SeqPredicateMatch(predFn, c3.Car, kw, kind) != invert) result = Fixnum.Make(j);
-                        cur = c3.Cdr;
-                    }
-                    return result;
-                }
+                if (SeqPredicateMatch(predFn, c.Car, kw, kind) != invert) result = Fixnum.Make(i);
                 cur = c.Cdr;
             }
-            return Nil.Instance;
+            if (listOpenEnd) CheckProperListEnd(cur, "POSITION-IF");
+            return result;
         }
-        for (int i = start; i < end && cur is Cons c2; i++)
+        for (int i = start; i < stop && cur is Cons c2; i++)
         {
             if (SeqPredicateMatch(predFn, c2.Car, kw, kind) != invert) return Fixnum.Make(i);
             cur = c2.Cdr;
         }
+        if (listOpenEnd) CheckProperListEnd(cur, "POSITION-IF");
         return Nil.Instance;
     }
 
@@ -3062,13 +3545,25 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
         return kw.Test != null || kw.TestNot != null || kw.Key != null ? MultipleValues.Alone(r) : r;
     }
 
+    [ThreadStatic] public static long SeqBitCountHits;
+
     private static LispObject CountScan(LispObject item, LispObject seq, in SeqKwArgs kw)
     {
         seq = AsSequenceArg(seq);
-        int len = seq is LispVector v ? v.Length : seq is LispString ls ? ls.Length : SeqLengthOf(seq, "COUNT");
         int start = kw.Start;
+        bool listOpenEnd = kw.End == null && (seq is Cons || seq is Nil)
+            && !(kw.FromEnd && (kw.Key != null || kw.Test != null || kw.TestNot != null));
+        int len = listOpenEnd ? -1
+            : seq is LispVector v ? v.Length
+            : seq is LispString ls ? ls.Length
+            : SeqLengthOf(seq, "COUNT");
         int end = kw.End ?? len;
-        CheckBoundingIndices(start, end, len, "COUNT");
+        if (!listOpenEnd) CheckBoundingIndices(start, end, len, "COUNT");
+        else if (start < 0)
+        {
+            int slen = SeqLengthOf(seq, "COUNT");
+            CheckBoundingIndices(start, slen, slen, "COUNT");
+        }
         int count = 0;
 
         if (seq is LispVector vec)
@@ -3078,7 +3573,22 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
                 int c = vec.NumCountOf(numCount, start, end);
                 if (c >= 0) return Fixnum.Make(c);
             }
+            if (vec._bitData != null && IsPlainFixnumQuery(item, kw, out long bitCount))
+            {
+                int c = vec.BitCountOf(bitCount, start, end);
+                if (c >= 0) { SeqBitCountHits++; return Fixnum.Make(c); }
+            }
             var m = new SeqMatcher(item, kw);
+            if (vec.PlainElements is { } pels)
+            {
+                PlainScanHits++;
+                // The order the :key and :test functions are called in follows :from-end.
+                if (kw.FromEnd)
+                    for (int i = end - 1; i >= start; i--) { if (m.Match(pels[i] ?? Nil.Instance, kw)) count++; }
+                else
+                    for (int i = start; i < end; i++) { if (m.Match(pels[i] ?? Nil.Instance, kw)) count++; }
+                return Fixnum.Make(count);
+            }
             if (kw.FromEnd)
                 for (int i = end - 1; i >= start; i--) { if (m.Match(vec[i], kw)) count++; }
             else
@@ -3115,7 +3625,13 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
         var ml = new SeqMatcher(item, kw);
         // The default EQL test cannot observe order, so :FROM-END needs no
         // reversed copy; a caller's :TEST or :KEY still walks from the right.
-        if (kw.FromEnd && (kw.Key != null || kw.Test != null || kw.TestNot != null))
+        if (listOpenEnd)
+        {
+            var cur = ListScanStart(seq, start, "COUNT");
+            for (; cur is Cons c; cur = c.Cdr) { if (ml.Match(c.Car, kw)) count++; }
+            CheckProperListEnd(cur, "COUNT");
+        }
+        else if (kw.FromEnd && (kw.Key != null || kw.Test != null || kw.TestNot != null))
         {
             if (end - start <= ReverseListScanLimit)
             {
@@ -3199,10 +3715,19 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
                                           bool invert)
     {
         seq = AsSequenceArg(seq);
-        int len = seq is LispVector v ? v.Length : seq is LispString ls ? ls.Length : SeqLengthOf(seq, "COUNT-IF");
         int start = kw.Start;
+        bool listOpenEnd = kw.End == null && (seq is Cons || seq is Nil) && !kw.FromEnd;
+        int len = listOpenEnd ? -1
+            : seq is LispVector v ? v.Length
+            : seq is LispString ls ? ls.Length
+            : SeqLengthOf(seq, "COUNT-IF");
         int end = kw.End ?? len;
-        CheckBoundingIndices(start, end, len, "COUNT-IF");
+        if (!listOpenEnd) CheckBoundingIndices(start, end, len, "COUNT-IF");
+        else if (start < 0)
+        {
+            int slen = SeqLengthOf(seq, "COUNT-IF");
+            CheckBoundingIndices(start, slen, slen, "COUNT-IF");
+        }
         var kind = SeqPredKindOf(kw, predFn);
         int count = 0;
 
@@ -3223,7 +3748,13 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
             return Fixnum.Make(count);
         }
         // List - for from-end, visit in reverse; a long list is copied.
-        if (kw.FromEnd)
+        if (listOpenEnd)
+        {
+            var cur = ListScanStart(seq, start, "COUNT-IF");
+            for (; cur is Cons c; cur = c.Cdr) { if (SeqPredicateMatch(predFn, c.Car, kw, kind) != invert) count++; }
+            CheckProperListEnd(cur, "COUNT-IF");
+        }
+        else if (kw.FromEnd)
         {
             if (end - start <= ReverseListScanLimit)
             {
@@ -3253,7 +3784,7 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
     private struct ListKwArgs
     {
         public LispFunction? Test, TestNot, Key;
-        public bool IsEqTest, IsEqlTest, IsEqualTest; // fast path flags
+        public bool IsEqTest, IsEqlTest, IsEqualTest, IsStringEqTest; // fast path flags
     }
 
     private struct ListKwSeen { public bool Test, TestNot, Key, Unknown, IfForm; }
@@ -3283,7 +3814,17 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
 
     // EQ and EQL are looked up once. FindSymbol is a hash lookup, and it ran on
     // every MEMBER/ASSOC call that passed a :test.
-    private static Symbol? s_eqlSym, s_eqSym, s_equalLSym;
+    private static Symbol? s_eqlSym, s_eqSym, s_equalLSym, s_stringEqLSym;
+
+    /// <summary>Counts the calls of a list or sequence function whose :TEST was STRING= and so compared the strings directly,
+    /// with no call of the function per element; a test reads it.</summary>
+    [ThreadStatic] public static long StringEqListTestHits;
+    private static Symbol? s_kwTest;
+
+    /// <summary>Calls of MEMBER, ASSOC, ADJOIN and the like with one or two keyword pairs that were parsed key by key
+    /// (not answered from the prebuilt (:test #'equal) record). A diagnostic.</summary>
+    public static long ListKwParses;
+    public static long GetListKwParses() => ListKwParses;
 
     /// <summary>Work out which comparison fast path the parsed keywords allow.</summary>
     private static void FinishListKw(ref ListKwArgs kw, string fnName)
@@ -3296,6 +3837,7 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
         if (kw.Test == s_eqlSym?.Function) kw.IsEqlTest = true;
         else if (kw.Test == s_eqSym?.Function) kw.IsEqTest = true;
         else if (kw.Test == (s_equalLSym ??= Startup.CL.FindSymbol("EQUAL").symbol)?.Function) kw.IsEqualTest = true;
+        else if (kw.Test == (s_stringEqLSym ??= Startup.CL.FindSymbol("STRING=").symbol)?.Function) { kw.IsStringEqTest = true; StringEqListTestHits++; }
     }
 
     private static ListKwArgs ParseListKwArgs(LispObject[] args, int kwStart, string fnName,
@@ -3327,6 +3869,26 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
                                                bool hasSecond, string fnName,
                                                bool ifForm = false)
     {
+        // The commonest keyword shape, (:test #'equal) or #'eql / #'eq alone, is answered from
+        // three prebuilt records: no keyword names compared, nothing parsed.
+        if (!hasSecond && !ifForm && v1 is LispFunction tf && ReferenceEquals(k1, s_kwTest ??= Startup.Keyword("TEST")))
+        {
+            s_eqlSym ??= Startup.CL.FindSymbol("EQL").symbol;
+            s_eqSym ??= Startup.CL.FindSymbol("EQ").symbol;
+            s_equalLSym ??= Startup.CL.FindSymbol("EQUAL").symbol;
+            if (ReferenceEquals(tf, s_equalLSym?.Function))
+                return new ListKwArgs { Test = tf, IsEqualTest = true };
+            if (ReferenceEquals(tf, s_eqSym?.Function))
+                return new ListKwArgs { Test = tf, IsEqTest = true };
+            if (ReferenceEquals(tf, s_eqlSym?.Function))
+                return new ListKwArgs { Test = tf, IsEqlTest = true };
+            if (ReferenceEquals(tf, (s_stringEqLSym ??= Startup.CL.FindSymbol("STRING=").symbol)?.Function))
+            {
+                StringEqListTestHits++;
+                return new ListKwArgs { Test = tf, IsStringEqTest = true };
+            }
+        }
+        ListKwParses++;
         var kw = new ListKwArgs();
         bool? allowOtherKeys = null;
         if (k1 is Symbol a1 && a1.Name == "ALLOW-OTHER-KEYS") allowOtherKeys = IsTruthy(v1);
@@ -3348,6 +3910,8 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
             return !IsTruthy(kw.TestNot.Invoke2(item, k));
         if (kw.IsEqualTest)
             return IsTrueEqual(item, k);
+        if (kw.IsStringEqTest)
+            return StringsEqualTest(item, k);
         if (kw.Test != null)
             return IsTruthy(kw.Test.Invoke2(item, k));
         return IsTrueEql(item, k);
@@ -3557,11 +4121,11 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
         AssocCore(item, alist, ParseListKwPairs(k1, v1, k2, v2, true, "ASSOC"));
 
     /// NIL is a legal (skipped) alist element; any other non-cons is a type error.
-    private static void CheckAssocEntry(LispObject entry)
+    private static void CheckAssocEntry(LispObject entry, string fnName = "ASSOC")
     {
         if (entry is not Nil)
             throw new LispErrorException(new LispTypeError(
-                "ASSOC: alist entry is not a cons", entry, Startup.Sym("LIST")));
+                fnName + ": alist entry is not a cons", entry, Startup.Sym("LIST")));
     }
 
     private static LispObject AssocCore(LispObject item, LispObject alist, in ListKwArgs kw)
@@ -3599,6 +4163,24 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
         if (kw.IsEqlTest)
         {
             var cur = alist;
+            item = Primary(item);
+            if (EqlIsIdentity(item))
+            {
+                for (; cur is Cons c; cur = c.Cdr)
+                {
+                    if (c.Car is Cons pair) { if (ReferenceEquals(item, pair.Car) || pair.Car is MvReturn && ReferenceEquals(item, Primary(pair.Car))) return pair; }
+                    else CheckAssocEntry(c.Car);
+                }
+            }
+            else if (item is LispChar ic)
+            {
+                for (; cur is Cons c; cur = c.Cdr)
+                {
+                    if (c.Car is Cons pair) { if (pair.Car is LispChar pc ? pc.Value == ic.Value : pair.Car is MvReturn && IsTrueEql(item, pair.Car)) return pair; }
+                    else CheckAssocEntry(c.Car);
+                }
+            }
+            else
             for (; cur is Cons c; cur = c.Cdr)
             {
                 if (c.Car is Cons pair) { if (IsTrueEql(item, pair.Car)) return pair; }
@@ -3628,6 +4210,8 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
                 var k = ApplySeqKey(kw, pair.Car);
                 if (kw.TestNot != null)
                 { if (!IsTruthy(kw.TestNot.Invoke2(item, k))) return pair; }
+                else if (kw.IsStringEqTest)
+                { if (StringsEqualTest(item, k)) return pair; }
                 else if (kw.Test != null)
                 { if (IsTruthy(kw.Test.Invoke2(item, k))) return pair; }
                 else
@@ -3680,7 +4264,7 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
         {
             if (c.Car is Nil) continue; // nil entries are allowed
             if (c.Car is not Cons pair)
-                throw new LispErrorException(new LispTypeError("ASSOC-IF: alist entry is not a cons or nil", c.Car));
+                throw new LispErrorException(new LispTypeError("ASSOC-IF: alist entry is not a cons or nil", c.Car, Startup.Sym("LIST")));
             var elem = ApplySeqKey(kw, pair.Car);
             if (IsTruthy(predFn.Invoke1(elem)) != invert) return MultipleValues.Alone(pair);
         }
@@ -3723,8 +4307,29 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
         if (kw.IsEqlTest)
         {
             var cur = alist;
+            item = Primary(item);
+            if (EqlIsIdentity(item))
+            {
+                for (; cur is Cons c; cur = c.Cdr)
+                {
+                    if (c.Car is Cons pair) { if (ReferenceEquals(item, pair.Cdr) || pair.Cdr is MvReturn && ReferenceEquals(item, Primary(pair.Cdr))) return pair; }
+                    else CheckAssocEntry(c.Car, "RASSOC");
+                }
+            }
+            else if (item is LispChar ic)
+            {
+                for (; cur is Cons c; cur = c.Cdr)
+                {
+                    if (c.Car is Cons pair) { if (pair.Cdr is LispChar pc ? pc.Value == ic.Value : pair.Cdr is MvReturn && IsTrueEql(item, pair.Cdr)) return pair; }
+                    else CheckAssocEntry(c.Car, "RASSOC");
+                }
+            }
+            else
             for (; cur is Cons c; cur = c.Cdr)
-                if (c.Car is Cons pair && IsTrueEql(item, pair.Cdr)) return pair;
+            {
+                if (c.Car is Cons pair) { if (IsTrueEql(item, pair.Cdr)) return pair; }
+                else CheckAssocEntry(c.Car, "RASSOC");
+            }
             if (cur is not Nil) throw new LispErrorException(new LispTypeError("RASSOC: not a proper list", cur));
             return Nil.Instance;
         }
@@ -3733,10 +4338,12 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
             var cur = alist;
             for (; cur is Cons c; cur = c.Cdr)
             {
-                if (c.Car is not Cons pair) continue;
+                if (c.Car is not Cons pair) { CheckAssocEntry(c.Car, "RASSOC"); continue; }
                 var k = ApplySeqKey(kw, pair.Cdr);
                 if (kw.TestNot != null)
                 { if (!IsTruthy(kw.TestNot.Invoke2(item, k))) return pair; }
+                else if (kw.IsStringEqTest)
+                { if (StringsEqualTest(item, k)) return pair; }
                 else if (kw.Test != null)
                 { if (IsTruthy(kw.Test.Invoke2(item, k))) return pair; }
                 else
@@ -3789,7 +4396,7 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
         {
             if (c.Car is Nil) continue;
             if (c.Car is not Cons pair)
-                throw new LispErrorException(new LispTypeError("RASSOC-IF: alist entry is not a cons or nil", c.Car));
+                throw new LispErrorException(new LispTypeError("RASSOC-IF: alist entry is not a cons or nil", c.Car, Startup.Sym("LIST")));
             var elem = ApplySeqKey(kw, pair.Cdr);
             if (IsTruthy(predFn.Invoke1(elem)) != invert) return MultipleValues.Alone(pair);
         }
@@ -3884,6 +4491,13 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
                                          int? startOpt, int? endOpt)
         => MultipleValues.Alone(ReduceScan(fn, seq, keyFn, fromEnd, hasIV, iv, startOpt, endOpt));
 
+    /// <summary>Counts the reductions taken by the raw double-float sum path; a test reads it.</summary>
+    [ThreadStatic] public static long ReduceRawHits;
+
+    private static LispFunction? s_plusFunction;
+    private static bool IsPlusFunction(LispFunction fn)
+        => ReferenceEquals(fn, s_plusFunction ??= Startup.Sym("+").Function as LispFunction);
+
     private static LispObject ReduceScan(LispFunction fn, LispObject seq, LispFunction? keyFn,
                                          bool fromEnd, bool hasIV, LispObject iv,
                                          int? startOpt, int? endOpt)
@@ -3895,6 +4509,27 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
         CheckBoundingIndices(start, end, len, "REDUCE");
         int count = end - start;
         var empty = false;
+
+        // (REDUCE #'+ V) over a double-float vector, with no :KEY: the same additions in the same order on the raw
+        // doubles, with no box per element and no call of +. An initial value that is not a double goes the general way.
+        if (keyFn == null && count > 0 && seq is LispVector dv && dv._numData is double[] dd && (!hasIV || iv is DoubleFloat) && IsPlusFunction(fn))
+        {
+            double dacc;
+            if (fromEnd)
+            {
+                int i;
+                if (hasIV) { dacc = ((DoubleFloat)iv).Value; i = end - 1; } else { dacc = dd[end - 1]; i = end - 2; }
+                for (; i >= start; i--) dacc = dd[i] + dacc;
+            }
+            else
+            {
+                int i;
+                if (hasIV) { dacc = ((DoubleFloat)iv).Value; i = start; } else { dacc = dd[start]; i = start + 1; }
+                for (; i < end; i++) dacc = dacc + dd[i];
+            }
+            ReduceRawHits++;
+            return new DoubleFloat(dacc);
+        }
 
         if (seq is LispVector vec)
         {
@@ -3985,7 +4620,8 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
         {
             var chars = new char[elems.Count];
             for (int i = 0; i < elems.Count; i++)
-                chars[i] = ((LispChar)elems[i]).Value;
+                chars[i] = elems[i] is LispChar ec ? ec.Value
+                    : throw new LispErrorException(new LispTypeError("a string holds characters, not " + FormatObject(elems[i], true), elems[i], Startup.Sym("CHARACTER")));
             return new LispString(new string(chars));
         }
         if (origSeq is LispVector ov)
@@ -4035,6 +4671,16 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
                 if (it is Fixnum f) { _item = it; _mode = 2; _fx = f.Value; }
                 else if (it is LispChar lc) { _item = it; _mode = 4; _fx = lc.Value; }
                 else if (it is Symbol or Nil or T or Cons or LispString) { _item = it; _mode = 1; }
+            }
+            else if (kw.Key == null && kw.TestNot == null && kw.TestKind == SeqTestKind.Equal
+                     && UnwrapMv(item) is var eit && (eit is Fixnum or LispChar or Symbol or Nil or T))
+            {
+                // EQUAL of a fixnum, a character or a symbol is EQL (CLHS EQUAL): the same value or pointer
+                // compare; every other item (bignum, float, ratio, string, cons, ...) keeps EQUAL.
+                SeqEqualAtomHits++;
+                if (eit is Fixnum ef) { _item = eit; _mode = 2; _fx = ef.Value; }
+                else if (eit is LispChar ec) { _item = eit; _mode = 4; _fx = ec.Value; }
+                else { _item = eit; _mode = 1; }
             }
         }
         [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
@@ -4723,6 +5369,11 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
         where TMatch : struct, IElemMatch
         => MultipleValues.Alone(SubstituteScan(newitem, seq, kw, matches));
 
+    /// <summary>The character a SUBSTITUTE into a string puts in: NEWITEM must be a character.</summary>
+    private static char SubstituteChar(LispObject newitem) =>
+        newitem is LispChar c ? c.Value
+            : throw new LispErrorException(new LispTypeError("SUBSTITUTE: a string holds characters, not " + FormatObject(newitem, true), newitem, Startup.Sym("CHARACTER")));
+
     private static LispObject SubstituteScan<TMatch>(LispObject newitem, LispObject seq,
                                                      SeqKwArgs kw, TMatch matches)
         where TMatch : struct, IElemMatch
@@ -4795,7 +5446,7 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
                         char ch = sstr[i];
                         if (ch == itemChar && i >= fstart && i < fend && (!maxSub.HasValue || subbed < maxSub.Value))
                         {
-                            if (!haveNew) { newChar = ((LispChar)newitem).Value; haveNew = true; }
+                            if (!haveNew) { newChar = SubstituteChar(newitem); haveNew = true; }
                             subbed++;
                             chars[i] = newChar;
                         }
@@ -4813,7 +5464,7 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
                     // The cast is what makes a non-character NEWITEM an error, as
                     // it was when the coercion did it -- and, as there, only when
                     // something actually matched.
-                    chars[i] = ((LispChar)(take ? newitem : elem)).Value;
+                    chars[i] = take ? SubstituteChar(newitem) : sstr[i];
                 }
                 return new LispString(chars.ToString());
             }
@@ -5191,6 +5842,23 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
         // SBCL does, instead of compared pairwise: linear instead of quadratic. The result is
         // the same: from-end keeps the first of equal elements, otherwise the last.
         var hashTest = end - start > 16 ? HashableSeqTest(kw) : null;
+        // :TEST #'STRING= on keys that are all strings is the EQUAL table too (EQUAL compares strings by their
+        // characters, case-sensitively, exactly as STRING= does). A key that is not a string (a symbol or a
+        // character is a string designator, anything else an error) leaves the pairwise scan to decide.
+        LispObject[]? stringKeys = null;
+        if (hashTest == null && end - start > 16 && kw.TestNot == null && kw.Test != null
+            && ReferenceEquals(kw.Test, SeqStandardFunction(ref s_stringEqFn, "STRING=")))
+        {
+            var ks = new LispObject[end - start];
+            bool allStrings = true;
+            for (int i = start; i < end && allStrings; i++)
+            {
+                var ki = ApplySeqKey(kw, At(i));
+                ks[i - start] = ki;
+                if (ki is not LispString) allStrings = false;
+            }
+            if (allStrings) { stringKeys = ks; hashTest = "EQUAL"; }
+        }
         if (hashTest != null)
         {
             var seen = new LispHashTable(hashTest);
@@ -5198,7 +5866,7 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
             {
                 for (int i = start; i < end; i++)
                 {
-                    var ki = ApplySeqKey(kw, At(i));
+                    var ki = stringKeys != null ? stringKeys[i - start] : ApplySeqKey(kw, At(i));
                     if (seen.Get(ki, Nil.Instance) is not Nil) { dup[i >> 6] |= 1UL << (i & 63); removed++; }
                     else seen.Set(ki, T.Instance);
                 }
@@ -5207,7 +5875,7 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
             {
                 for (int i = end - 1; i >= start; i--)
                 {
-                    var ki = ApplySeqKey(kw, At(i));
+                    var ki = stringKeys != null ? stringKeys[i - start] : ApplySeqKey(kw, At(i));
                     if (seen.Get(ki, Nil.Instance) is not Nil) { dup[i >> 6] |= 1UL << (i & 63); removed++; }
                     else seen.Set(ki, T.Instance);
                 }
@@ -5937,6 +6605,14 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
         return testFn != null || testNotFn != null || keyFn != null ? MultipleValues.Alone(r) : r;
     }
 
+    private static bool TryCharSpan(LispObject seq, out ReadOnlySpan<char> chars)
+    {
+        if (seq is LispString s) { chars = s.Chars; return true; }
+        if (seq is LispVector v && v.IsCharVector) { chars = v.CharSpan; return true; }
+        chars = default;
+        return false;
+    }
+
     private static LispObject SearchScan(LispObject seq1, LispObject seq2, bool fromEnd,
                                          LispFunction? testFn, LispFunction? testNotFn, LispFunction? keyFn,
                                          int start1, int? end1, int start2, int? end2)
@@ -5955,6 +6631,17 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
         if (patLen > searchLen) return Nil.Instance;
 
         int limit = start2 + searchLen - patLen;
+
+        // Two strings, or character vectors (an adjustable string with a fill pointer is one), with the default test:
+        // the vectorized ordinal search over the two ranges.
+        if (keyFn == null && testFn == null && testNotFn == null
+            && TryCharSpan(seq1, out var pat1) && TryCharSpan(seq2, out var hay2))
+        {
+            var patSpan = pat1.Slice(start1, patLen);
+            var haySpan = hay2.Slice(start2, searchLen);
+            int at = fromEnd ? haySpan.LastIndexOf(patSpan) : haySpan.IndexOf(patSpan);
+            return at < 0 ? Nil.Instance : Fixnum.Make(start2 + at);
+        }
 
         // Fast path: string-to-string search with default EQL test
         if (seq1 is LispString searchStr1 && seq2 is LispString searchStr2 && keyFn == null && testFn == null && testNotFn == null)
@@ -6352,9 +7039,36 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
             return Runtime.MakeString(size, initChar);
         }
         static LispObject MakeString3(LispObject size, LispObject key, LispObject value)
-            => key is Symbol kw && kw.Name == "INITIAL-ELEMENT"
-                ? Runtime.MakeString(size, value)
-                : MakeStringVariadic(new[] { size, key, value });
+        {
+            if (key is Symbol kw)
+            {
+                if (kw.Name == "INITIAL-ELEMENT") return Runtime.MakeString(size, value);
+                // (make-string n :element-type 'character) and the BASE-CHAR twin: no argument array, no type parse.
+                if (kw.Name == "ELEMENT-TYPE" && value is Symbol et && ReferenceEquals(et.HomePackage, Startup.CL))
+                {
+                    if (et.Name == "CHARACTER") { Runtime.MakeStringElementTypeHits++; return Runtime.MakeString(size, Nil.Instance); }
+                    if (et.Name == "BASE-CHAR")
+                    {
+                        Runtime.MakeStringElementTypeHits++;
+                        var s = (LispString)Runtime.MakeString(size, Nil.Instance);
+                        return Runtime.MakeBaseString(s.Value);
+                    }
+                }
+            }
+            // A DEFTYPE alias of CHARACTER or BASE-CHAR (closure-common's (make-string n :element-type 'rune)): the answer is kept
+            // per symbol and DEFTYPE epoch, so the check of the type and the argument array are skipped on a repeat.
+            if (key is Symbol kw2 && kw2.Name == "ELEMENT-TYPE" && value is Symbol alias && !ReferenceEquals(alias.HomePackage, Startup.CL))
+            {
+                int kind = Runtime.MakeStringAliasKind(alias);
+                if (kind != 0)
+                {
+                    Runtime.MakeStringElementTypeHits++;
+                    var s = (LispString)Runtime.MakeString(size, Nil.Instance);
+                    return kind == 2 ? Runtime.MakeBaseString(s.Value) : s;
+                }
+            }
+            return MakeStringVariadic(new[] { size, key, value });
+        }
         var makeStringFn = new LispFunction(MakeStringVariadic, "MAKE-STRING", -1);
         makeStringFn.SetDirectDelegate((Func<LispObject, LispObject>)(size => Runtime.MakeString(size, Nil.Instance)));
         makeStringFn.SetDirectDelegate((Func<LispObject, LispObject, LispObject, LispObject>)MakeString3);
@@ -6447,6 +7161,10 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
         sortFn.SetDirectDelegate((Func<LispObject, LispObject, LispObject>)Runtime.Sort);
         sortFn.SetDirectDelegate((Func<LispObject, LispObject, LispObject, LispObject, LispObject>)Runtime.Sort4);
         Emitter.CilAssembler.RegisterFunction("SORT", sortFn);
+        var mergeListFastFn = new LispFunction(args => Runtime.MergeListFast(args[0], args[1], args[2], args[3]),
+                                               "%MERGE-LIST-FAST", 4);
+        mergeListFastFn.SetDirectDelegate((Func<LispObject, LispObject, LispObject, LispObject, LispObject>)Runtime.MergeListFast);
+        Emitter.CilAssembler.RegisterFunction("%MERGE-LIST-FAST", mergeListFastFn);
         var stableSortFn = new LispFunction(args => { Runtime.CheckArityMin("STABLE-SORT", args, 2); return Runtime.StableSortFull(args); });
         stableSortFn.SetDirectDelegate((Func<LispObject, LispObject, LispObject>)Runtime.StableSort);
         stableSortFn.SetDirectDelegate((Func<LispObject, LispObject, LispObject, LispObject, LispObject>)Runtime.StableSort4);
@@ -6473,6 +7191,10 @@ public static LispObject Map1Fast(LispObject resultType, LispObject function, Li
         Emitter.CilAssembler.RegisterFunction("CONCATENATE",
             new LispFunction(args => {
                 Runtime.CheckArityMin("CONCATENATE", args, 1);
+                // (apply #'concatenate 'string list) and (funcall #'concatenate ...) with one or two sequences take the same direct
+                // entries as the compiled call does, with no copy of the argument array.
+                if (args.Length == 3) return Runtime.Concatenate2(args[0], args[1], args[2]);
+                if (args.Length == 4) return Runtime.Concatenate3(args[0], args[1], args[2], args[3]);
                 var seqs = new LispObject[args.Length - 1];
                 Array.Copy(args, 1, seqs, 0, seqs.Length);
                 return Runtime.Concatenate(args[0], seqs);

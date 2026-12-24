@@ -105,7 +105,7 @@
         (%adc-both '(lambda (x) (flet ((f (y) (declare (fixnum y)) y)) (f x))) 1.5)
         (%adc-both '(lambda (x) (declare (optimize (safety 0)) (fixnum x)) x) 1.5)
         (%adc-both '(lambda (x y) (declare (type t x)) (list x y)) 1.5 :a)
-        (%adc-both '(lambda (x &aux (y x)) (declare (fixnum y)) y) 1.5))
+        (%adc-both '(lambda (x &aux (y x)) (declare (fixnum y)) y) 1))
   (((:type-error 1.5) (:type-error 1.5))
    ((:type-error 1.5) (:type-error 1.5))
    ((:type-error 1.5) (:type-error 1.5))
@@ -114,7 +114,15 @@
    ((:type-error 1.5) (:type-error 1.5))
    ((:value 1.5) (:value 1.5))
    ((:value (1.5 :a)) (:value (1.5 :a)))
-   ((:value 1.5) (:value 1.5))))
+   ((:value 1) (:value 1))))
+
+;;; The &AUX variable's declaration is checked once it is bound by the compiled code only: the
+;;; tree-walk evaluator does not check a LET / LET* / &AUX declaration (it cannot tell a literal
+;;; NIL / 0 init, which LOOP binds whatever the declared type, from a real one).
+(deftest-emitting-only arg-decl-check.aux-compiled
+  (handler-case (funcall (compile nil '(lambda (x &aux (y x)) (declare (fixnum y)) y)) 1.5)
+    (type-error (c) (list :type-error (type-error-datum c))))
+  (:type-error 1.5))
 
 (declaim (ftype (function (fixnum) t) %adc-ftype-interp))
 (deftest arg-decl-check.interpreted-defun

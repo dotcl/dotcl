@@ -55,8 +55,8 @@
 
 ;;; ... and the declaration it stayed quiet about actually works.
 (deftest-compiled-only declared-type-warning-dotcl-decimal-native
-  (princ-to-string (%dtw-6 #m1.50 #m2.25))
-  "#m3.75")
+  (princ-to-string (%dtw-6 1.50m0 2.25m0))
+  "3.75m0")
 
 ;;; A bare DECIMAL is a different symbol, so the compiler's decimal path does not
 ;;; fire: which is exactly the case worth reporting.

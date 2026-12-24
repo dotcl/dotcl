@@ -121,3 +121,22 @@
 (deftest-compiled-only multiple-values-direct.values-list-costs-nothing
   (<= (%mvd-per-call %mvd-vl (values-list *mvd-l3*)) 50000)
   t)
+
+;;; (VALUES (call)) is single-valued, so its call takes the primary mode.
+(defun %mvd-v2 () (values 1 2))
+(defun %mvd-v1-tail () (values (%mvd-v2)))
+(defun %mvd-v1-mvb ()
+  (multiple-value-bind (a) (values (%mvd-v2)) a))
+
+(deftest multiple-values-direct.values-of-one-call-values
+  (list (multiple-value-list (%mvd-v1-tail))
+        (%mvd-v1-mvb))
+  ((1) 1))
+
+(deftest-compiled-only multiple-values-direct.values-of-one-call-tail-allocates-nothing
+  (= 0 (%mvd-per-call %mvd-v1-tail-call (%mvd-v1-tail)))
+  t)
+
+(deftest-compiled-only multiple-values-direct.values-of-one-call-capture-allocates-nothing
+  (= 0 (%mvd-per-call %mvd-v1-mvb-call (%mvd-v1-mvb)))
+  t)

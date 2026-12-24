@@ -73,9 +73,13 @@ public static class Compare
     private static List<Instr> FindLisp(Dictionary<string, List<Instr>> asm, string lispName)
     {
         // A dotcl function compiles to an entry thunk and a body method named
-        // <NAME>_body_<n>. The body is what has the code in it.
-        string prefix = "CompiledModule." + lispName.Replace('-', '_') + "_body_";
-        var hit = asm.Where(kv => kv.Key.StartsWith(prefix, StringComparison.Ordinal))
+        // <NAME>_body_<n>. The body is what has the code in it. A function with a typed entry
+        // (declared integer / double parameters) has its body in <NAME>_typed_<n>, behind the
+        // boxed entry <NAME>_shell_<n>.
+        string stem = "CompiledModule." + lispName.Replace('-', '_');
+        string prefix = stem + "_body_", typedPrefix = stem + "_typed_";
+        var hit = asm.Where(kv => kv.Key.StartsWith(prefix, StringComparison.Ordinal)
+                                  || kv.Key.StartsWith(typedPrefix, StringComparison.Ordinal))
                      .OrderByDescending(kv => kv.Value.Count)
                      .Select(kv => kv.Value)
                      .FirstOrDefault();

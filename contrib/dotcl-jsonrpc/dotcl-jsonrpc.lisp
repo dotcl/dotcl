@@ -142,20 +142,43 @@
 ;;; Framing: a Content-Length header, a blank line, then that many bytes of
 ;;; UTF-8 JSON.
 
-(defun read-message (stream)
-  "The next message on the binary STREAM, decoded, or NIL at end of input."
-  (let ((length nil))
+(defparameter *default-max-length* (* 16 1024 1024)
+  "The largest Content-Length READ-MESSAGE accepts unless the caller says otherwise: the body is
+allocated before it is read, so a header alone could take all of the memory.")
+
+(defparameter *max-header-line* 8192
+  "The longest header line, and *MAX-HEADER-LINES* the most header lines, of one message.")
+(defparameter *max-header-lines* 64)
+
+(defun read-message (stream &key (max-length *default-max-length*) on-first-byte)
+  "The next message on the binary STREAM, decoded, or NIL at end of input. A Content-Length above
+MAX-LENGTH (default *DEFAULT-MAX-LENGTH*; NIL for no limit), a negative one, a header line longer
+than *MAX-HEADER-LINE* or more than *MAX-HEADER-LINES* of them is an error, and nothing is
+allocated for the body. ON-FIRST-BYTE, a function of no arguments, is called once the first byte of
+the message has arrived (so a caller can wait long for a message to begin and little for the rest)."
+  (let ((length nil) (lines 0) (started nil))
     (loop
       (let ((line (with-output-to-string (out)
-                    (loop for b = (read-byte stream nil nil)
-                          do (cond ((null b) (return-from read-message nil))
-                                   ((= b 10) (return))
-                                   ((/= b 13) (write-char (code-char b) out)))))))
+                    (let ((n 0))
+                      (loop for b = (read-byte stream nil nil)
+                            do (when (and on-first-byte (not started) b)
+                                 (setf started t)
+                                 (funcall on-first-byte))
+                               (cond ((null b) (return-from read-message nil))
+                                     ((= b 10) (return))
+                                     ((/= b 13)
+                                      (when (> (incf n) *max-header-line*)
+                                        (error "a header line longer than ~D bytes" *max-header-line*))
+                                      (write-char (code-char b) out))))))))
         (when (zerop (length line)) (return))
+        (when (> (incf lines) *max-header-lines*)
+          (error "more than ~D header lines" *max-header-lines*))
         (let ((colon (position #\: line)))
           (when (and colon (string-equal "Content-Length" (subseq line 0 colon)))
             (setf length (parse-integer line :start (1+ colon)))))))
     (unless length (error "a message without Content-Length"))
+    (when (or (minusp length) (and max-length (> length max-length)))
+      (error "Content-Length ~D is not acceptable" length))
     (let ((bytes (make-array length :element-type '(unsigned-byte 8))))
       (when (< (read-sequence bytes stream) length)
         (return-from read-message nil))

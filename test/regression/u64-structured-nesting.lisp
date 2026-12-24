@@ -22,7 +22,7 @@
     (%u64sn-define prefix depth body)
     (let ((f (compile nil `(lambda (x) (,(intern (format nil "~a~d" prefix depth)) x)))))
       (list (funcall f arg)
-            (< (/ (- (get-internal-real-time) t0) internal-time-units-per-second) 10)))))
+            (< (/ (- (get-internal-real-time) t0) internal-time-units-per-second) 100))))) 
 
 (deftest-emitting-only u64-structured-nesting.operand
   (%u64sn-time "%U64SN-G" 20

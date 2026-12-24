@@ -94,14 +94,10 @@
             `((:declare-local ,key "LispObject[]")
               (:declare-local ,tmp "LispObject")
               ,@value-instrs (:stloc ,tmp)
-              (:ldc-i4 1) (:newarr "LispObject") (:dup)
-              (:ldc-i4 0) (:ldloc ,tmp)
-              (:stelem-ref) (:stloc ,key)
+              (:ldloc ,tmp) (:call "Runtime.NewBox") (:stloc ,key)
               ,@(%local-var-marker key var :box)))
           `((:declare-local ,key "LispObject[]")
-            (:ldc-i4 1) (:newarr "LispObject") (:dup)
-            (:ldc-i4 0) ,@value-instrs
-            (:stelem-ref) (:stloc ,key)
+            ,@value-instrs (:call "Runtime.NewBox") (:stloc ,key)
             ,@(%local-var-marker key var :box)))))
 
 (defun emit-long-box-create (key value-instrs var)
@@ -205,11 +201,41 @@
     (when prefix
       (return-from compile-and-pop
         (let ((*form-prefixed* form)) (append prefix (compile-and-pop form))))))
-  (let ((op (and (consp form) (symbolp (car form)) (car form))))
+  (let ((op (and (consp form) (symbolp (car form)) (car form)))
+        (inline-body nil))
     (cond
       ;; Direct vector-push-extend in for-effect position: use void variant (no Fixnum.Make)
       ((and (eq op 'vector-push-extend) (= (length (cdr form)) 2))
        (compile-binary-call (cdr form) "Runtime.VectorPushExtendVoid2"))
+      ;; (INCF (ACCESSOR X)) / (DECF ...) whose expansion is the structure-slot primitive: compile the
+      ;; expansion, so the discarded value reaches the void entry below.
+      ((and (member op '(incf decf))
+            (not *at-toplevel*)
+            (not (local-function-entry op))
+            (not (macrolet-shadowed-p op))
+            (find-macro-expander op)
+            (let ((expanded (%macroexpand-for-compile form (find-macro-expander op))))
+              (and (consp expanded) (member (car expanded) '(%struct-incf %struct-decf))
+                   (progn (setf op expanded) t))))
+       ;; The object and the delta are plain variables (that is when the expansion has no
+       ;; temporaries): the same update as an ordinary SETF of the slot, which the typed slot
+       ;; paths compile to a raw read, add and store.
+       (let ((place (cadr form)) (delta (if (cddr form) (caddr form) 1)))
+         (if (and (consp place) (symbolp (car place)))
+             (compile-and-pop `(setf ,place (,(if (eq (car form) 'incf) '+ '-) ,place ,delta)))
+             (compile-and-pop op))))
+      ;; INCF / DECF of a FIXNUM structure slot, its value discarded: the void entry, which does not
+      ;; box the new value.
+      ((and (member op '(%struct-incf %struct-decf)) (= (length (cdr form)) 5))
+       (destructuring-bind (obj idx delta type info) (cdr form)
+         (flet ((unq (q) (if (and (consp q) (eq (car q) 'quote)) (cadr q) q)))
+           `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil))
+                 `(,@(compile-value-arg obj)
+                   ,@(compile-value-arg idx)
+                   ,@(compile-value-arg delta)))
+             ,@(compile-quoted (unq type))
+             ,@(compile-quoted (unq info))
+             (:call ,(if (eq op '%struct-incf) "Runtime.StructIncfVoid" "Runtime.StructDecfVoid"))))))
       ;; (FUNCALL #'(SETF F) ...) storing a word of adjacent octets, its value
       ;; discarded: the wide store only.
       ((and (eq op 'funcall) (not *at-toplevel*) (octet-word-store-info form))
@@ -262,6 +288,17 @@
          (if (%discard-transparent-form-p expanded)
              `(,@(%source-line-marker form) ,@(compile-and-pop expanded))
              `(,@(compile-expr form) (:pop)))))
+      ;; A CASE / ECASE / TYPECASE / ETYPECASE whose value is discarded: its expansion (a LET around a COND) is discarded as a whole, so the last
+      ;; form of a clause (an (INCF N) that nobody reads) is not boxed.
+      ((and (member op '(case ecase typecase etypecase))
+            (not *at-toplevel*)
+            (not (local-function-entry op))
+            (not (macrolet-shadowed-p op))
+            (find-macro-expander op))
+       (let ((expanded (%macroexpand-for-compile form (find-macro-expander op))))
+         (if (%discard-transparent-form-p expanded)
+             `(,@(%source-line-marker form) ,@(compile-and-pop expanded))
+             `(,@(compile-expr form) (:pop)))))
       ;; A LET / LET* whose value is discarded discards its last form too.
       ;; Not with a SPECIAL binding: that body runs inside a try/finally whose
       ;; shape expects the value.
@@ -283,6 +320,15 @@
       ((and (not *at-toplevel*) (%discard-inline-expansion form))
        (let ((*at-toplevel* nil))
          (compile-and-pop (%discard-inline-expansion form))))
+      ;; A call of a local function whose body is substituted at the call site, its value discarded: the
+      ;; substituted body is discarded as a whole, so its last form (an (INCF I) that nobody reads) is not boxed.
+      ((and (not *at-toplevel*) op (symbolp op)
+            (not (special-operator-name-p op))
+            (local-function-entry op)
+            (not (%lexical-macro-p op))
+            (setq inline-body (maybe-expand-local-inline op form)))
+       (let ((*inlining-stack* (cons op *inlining-stack*)))
+         (compile-and-pop inline-body)))
       (t `(,@(compile-expr form) (:pop))))))
 
 (defun %source-line-marker (form)
@@ -437,6 +483,9 @@
    and none publishes values. MultipleValues.Reset only empties the channel."
   (member method
           '("Fixnum.Make" "MultipleValues.Reset" "MultipleValues.ResetOnExit"
+            ;; Element reads of arrays and reads of special variables return what was stored.
+            "Runtime.ArefL" "Runtime.Aref2DL" "Runtime.Aref3DL" "Runtime.Aref" "Runtime.Aref2D" "Runtime.Aref3D"
+            "DynamicBindings.GetLazy" "DynamicBindings.Get"
             "Runtime.ArefNumL" "Runtime.ArefSetNumL"
             "Runtime.ArefNumLCold" "Runtime.ArefSetNumLCold" "Runtime.ArefNum2DLCold"
             "Runtime.ArefSetNum2DLCold" "Runtime.ArefNum3DLCold" "Runtime.ArefSetNum3DLCold"
@@ -446,7 +495,7 @@
             "Runtime.CheckStoreU8" "Runtime.CheckStoreU16" "Runtime.CheckStoreI32"
             "Runtime.CheckStoreUnsigned" "Runtime.CheckStoreSigned"
             "Runtime.StructRefL" "Runtime.StructSetL" "Runtime.StructOf"
-            "Runtime.StructRefLK" "Runtime.StructSetLK"
+            "Runtime.StructRefLK" "Runtime.StructRefLKT" "Runtime.StructSetLK"
             "Runtime.RawInlineAt" "Runtime.RawInlineSet"
             "Runtime.StructOfMasked"
             "Runtime.ReadU16LE" "Runtime.ReadU16BE" "Runtime.ReadU32LE"
@@ -462,7 +511,7 @@
           :test #'equal))
 
 (defun %mv-neutral-op-p (op)
-  (or (member op '(:declare-local :label :pop :dup :nop
+  (or (member op '(:declare-local :label :pop :dup :nop :castclass :load-sym-pkg :load-sym
                    :add :sub :mul :div :rem :div-un :rem-un :neg :not
                    :and :or :xor :shl :shr :shr-un
                    :ceq :clt :cgt :clt-un :cgt-un
@@ -646,6 +695,41 @@
                        (and (eq ty 'single-float) (single-float-typed-p a))
                        (and (eq ty 'fixnum) (fixnum-typed-p a)))))))
 
+(defun %boa-guarded-form (name entry args)
+  "For a BOA constructor call whose typed fixnum / double-float / single-float slots receive values not known
+   statically to be of their type: the values go to temporaries in the order written, and when every one of them
+   is of its slot's type the call is built where it stands (each value then known to be of its type, so the raw
+   slots are written unboxed); otherwise the constructor is called as it was, so a wrong value is reported by the
+   constructor as always, and a structure redefined since this call was compiled is reported by it too. Else NIL."
+  (let ((slots (fourth entry)))
+    (when (and slots (every #'consp slots)
+               (loop for kw in (fifth entry)
+                     always (let* ((slot (find kw slots :key (lambda (s) (intern (symbol-name (car s)) "KEYWORD"))))
+                                   (ty (and slot (getf (cddr slot) :type))))
+                              (or (null ty) (eq ty t) (member ty '(fixnum double-float single-float))))))
+      (let* ((temps (loop for a in args collect (gensym "BA")))
+             (tests (loop for kw in (fifth entry) for a in args for tmp in temps
+                          for ty = (let ((slot (find kw slots :key (lambda (s) (intern (symbol-name (car s)) "KEYWORD")))))
+                                     (and slot (getf (cddr slot) :type)))
+                          when (and (member ty '(fixnum double-float single-float))
+                                    (not (case ty
+                                           (double-float (double-float-typed-p a))
+                                           (single-float (single-float-typed-p a))
+                                           (fixnum (fixnum-typed-p a)))))
+                            collect `(typep ,tmp ',ty)))
+             (typed-args (loop for kw in (fifth entry) for tmp in temps
+                               for ty = (let ((slot (find kw slots :key (lambda (s) (intern (symbol-name (car s)) "KEYWORD")))))
+                                          (and slot (getf (cddr slot) :type)))
+                               collect (if (member ty '(fixnum double-float single-float)) `(the ,ty ,tmp) tmp)))
+             (direct (%struct-ctor-direct-form
+                      (subseq entry 0 4)
+                      (loop for k in (fifth entry) for a in typed-args append (list k a)))))
+        (when (and direct tests)
+          `(let* ,(loop for tmp in temps for a in args collect (list tmp a))
+             (if (and ,@tests)
+                 ,direct
+                 (locally (declare (notinline ,name)) (,name ,@temps)))))))))
+
 (defun %struct-ctor-key-args (keywords args)
   "ARGS parsed as a keyword argument list for KEYWORDS: an alist of
    (KEYWORD . VALUE-FORM) in the order written, or :DECLINE when the call is not
@@ -664,6 +748,28 @@
                           (setf rest (cddr rest)))
                    (setf ok nil))))
     (if ok (nreverse supplied) :decline)))
+
+(defun %slot-type-in-int64-p (ty &optional (depth 0))
+  "True when every value of the slot type TY is an integer of the int64 range, so a value that passed
+   its slot check can be taken as a fixnum: FIXNUM, an INTEGER range or (UNSIGNED-BYTE N) within int64,
+   or a DEFTYPE that expands to one."
+  (and ty (< depth 8)
+       (or (eq ty 'fixnum)
+           (and (%typep-int64-range ty) t)
+           (and (symbolp ty)
+                *known-type-name-p-fn* *typexpand-1-fn*
+                (eq (funcall *known-type-name-p-fn* ty) :deftype)
+                (null (find-class ty nil))
+                (multiple-value-bind (e expanded)
+                    (handler-case (funcall *typexpand-1-fn* ty) (error () (values nil nil)))
+                  (and expanded (not (eq e ty)) (%slot-type-in-int64-p e (1+ depth))))))))
+
+(defun %ctor-special-read-init-p (init)
+  "True when INIT is a read of a globally special variable the constructor and its call site see alike:
+   no symbol macro of that name is in scope here. The value is the one the constructor would read."
+  (and init (symbolp init) (not (keywordp init)) (not (eq init t))
+       (or (gethash init *global-specials*) (%runtime-special-p init))
+       (not (nth-value 1 (lookup-symbol-macro init)))))
 
 (defun %struct-ctor-direct-form (entry args)
   "The form a keyword-constructor call rewrites to, or NIL to leave the call alone.
@@ -685,7 +791,7 @@
             (usable t))
         (loop for k in keywords
               for init in initforms
-              do (unless (or (assoc k supplied) (constantp init))
+              do (unless (or (assoc k supplied) (constantp init) (%ctor-special-read-init-p init))
                    (setf usable nil)))
         (when usable
           (let* ((slots (fourth entry))
@@ -701,6 +807,11 @@
                  (checked (and slots
                                (not (compiling-at-safety-0-p))
                                (some (lambda (s) (getf (cddr s) :type)) slots)))
+                 ;; An omitted slot whose initform reads a global special is read after the supplied
+                 ;; values are evaluated, as the constructor does: they go through temporaries first.
+                 (special-inits (loop for k in keywords
+                                      for init in initforms
+                                      thereis (and (not (assoc k supplied)) (not (constantp init)))))
                  (reordered (not (equal written
                                         (remove-if-not (lambda (k) (member k written))
                                                        keywords))))
@@ -710,7 +821,7 @@
                  ;; arguments were written, which is the order they must be
                  ;; evaluated in; the checks then run in slot order, as they do
                  ;; inside the DEFUN.
-                 (temps (when (or reordered checked)
+                 (temps (when (or reordered checked special-inits)
                           (loop for s in supplied
                                 collect (cons (car s) (gensym "SV")))))
                  (values (loop for k in keywords
@@ -720,6 +831,20 @@
                                                (temps (cdr (assoc k temps)))
                                                (t (cdr cell))))))
                  (kind (fifth entry))
+                 ;; A value that passed its slot check is known to be of the slot's type. Saying so lets a
+                 ;; slot stored raw take the value unboxed (the raw plan of %MAKE-STRUCT) instead of going through
+                 ;; the boxed constructor, which checks every raw slot again and costs twice the allocation.
+                 ;; Only the call gets these; the checks above still test the plain temporaries.
+                 (call-values (if checked
+                                  (loop for v in values
+                                        for s in slots
+                                        collect (let ((ty (getf (cddr s) :type)))
+                                                  (cond ((not (and (symbolp v) (rassoc v temps))) v)
+                                                        ((member ty '(double-float single-float)) `(the ,ty ,v))
+                                                        ((%slot-type-in-int64-p ty)
+                                                         `(the fixnum ,v))
+                                                        (t v))))
+                                  values))
                  (call (if kind
                            ;; A (:TYPE VECTOR) / (:TYPE LIST) structure: the elements its
                            ;; constructor builds, with this call's values in the slot positions.
@@ -729,7 +854,7 @@
                                                ((eq (car e) :quote) (list 'quote (cadr e)))
                                                ((eq (car e) :s) (nth (cadr e) values))))
                                        (sixth entry)))
-                           `(%make-struct ',struct-name ,@values)))
+                           `(%make-struct ',struct-name ,@call-values)))
                  (body (if checked
                            `(progn
                               ,@(remove nil
@@ -811,7 +936,7 @@
 (defun %invoke-instrs (n-args mode-instrs)
   "The call of a LispFunction whose N-ARGS arguments are on the stack: InvokeN,
    or InvokeNM with the value mode MODE-INSTRS push (see %CALL-SITE-MV-MODE)."
-  (if (and mode-instrs (<= n-args 6))
+  (if (and mode-instrs (<= n-args 8))
       `(,@mode-instrs (:callvirt ,(invoke-mode-name n-args)))
       `((:callvirt ,(invoke-name n-args)))))
 
@@ -907,6 +1032,7 @@
   (let ((alt (%renamed-callee name)))
     (when alt
       (return-from compile-named-call (compile-named-call alt args))))
+  (%note-unknown-call)
   (xref-record-call name)
   (block compile-named-call
     ;; Self-TCO: if in tail position and calling current function, emit loop
@@ -1005,8 +1131,7 @@
                              ;; through it would change what that closure sees.
                              append (if *emit-source-lines*
                                         `((:ldloc ,tmp) (:newobj "LispBox") (:stloc ,key))
-                                        `((:ldc-i4 1) (:newarr "LispObject") (:dup)
-                                          (:ldc-i4 0) (:ldloc ,tmp) (:stelem-ref)
+                                        `((:ldloc ,tmp) (:call "Runtime.NewBox")
                                           (:stloc ,key)))
                            else if (%float-slot-kind key)
                              append `((:ldloc ,tmp) (:stloc ,key)
@@ -1174,13 +1299,16 @@
                (not (member name *notinline-functions*)))
       (let ((entry (gethash name *struct-boa-ctors*)))
         (when (and entry (not (%global-notinline-p name))
-                   (listp args) (= (length args) (length (fifth entry)))
-                   (%boa-args-need-no-check-p entry args))
-          (let ((form (%struct-ctor-direct-form
-                       (subseq entry 0 4)
-                       (loop for k in (fifth entry) for a in args append (list k a)))))
-            (when form
-              (return-from compile-named-call (compile-expr form)))))))
+                   (listp args) (= (length args) (length (fifth entry))))
+          (if (%boa-args-need-no-check-p entry args)
+              (let ((form (%struct-ctor-direct-form
+                           (subseq entry 0 4)
+                           (loop for k in (fifth entry) for a in args append (list k a)))))
+                (when form
+                  (return-from compile-named-call (compile-expr form))))
+              (let ((form (%boa-guarded-form name entry args)))
+                (when form
+                  (return-from compile-named-call (compile-expr form))))))))
     ;; Inline CLOS simple-reader accessor: (reader obj) -> Runtime.ReaderIC(obj, cell),
     ;; a per-call-site monomorphic inline cache. On a warm hit it reads the slot straight
     ;; from the instance vector (no GF resolution, no dispatch, no name->index lookup); any
@@ -1549,6 +1677,19 @@
          (list :u64-cmp
                (ecase op (< :lt) (> :gt) (<= :le) (>= :ge) (= :eq) (/= :ne))
                args))
+        ;; Two operands that are (unsigned-byte 64) words whatever their values (an element or a local
+        ;; of that type, a constant below 2^64, a LOGAND / LDB with such a mask): an unsigned machine
+        ;; compare of the words, the sums and masks of the operands computed in the 64-bit lane.
+        ((and (= nargs 2)
+              (member op '(< > <= >= = /=))
+              (not *cross-compiling*)
+              (not *u64-word-cmp-off*)
+              (%u64-word-operand-p (first args))
+              (%u64-word-operand-p (second args))
+              (not (and (integerp (first args)) (integerp (second args)))))
+         (list :u64w-cmp
+               (ecase op (< :lt) (> :gt) (<= :le) (>= :ge) (= :eq) (/= :ne))
+               args))
         ;; EQL / EQUAL / EQUALP of two fixnum-typed operands is =: on integers
         ;; all three compare by value. The generic entries take objects, so a
         ;; raw slot or an Int64 local was boxed only to be compared; for EQUALP
@@ -1573,6 +1714,15 @@
                  (char< :lt) (char> :gt) (char<= :le)
                  (char>= :ge) (char= :eq) (char/= :ne))
                args))
+        ;; CHAR-EQUAL / CHAR-NOT-EQUAL of operands whose codes are reachable (a literal, a CHARACTER
+        ;; local, a string reference, a CHAR-UPCASE / CHAR-DOWNCASE of one of those): the two codes
+        ;; are case-folded as raw integers and compared, with no character object built for either.
+        ((and (= nargs 2)
+              (member op '(char-equal char-not-equal))
+              (not (local-function-entry op))
+              (char-code-operand (first args))
+              (char-code-operand (second args)))
+         (list :char-cmp (if (eq op 'char-equal) :eq-ci :ne-ci) args))
         ;; CHAR= / CHAR/= / EQL / EQ with a character literal on one side and an operand whose code
         ;; is not reachable without building a character (an untyped local, a call result): the
         ;; literal's code goes in as an immediate and the call returns a bool, so there is no
@@ -1588,6 +1738,14 @@
                    (char= "Runtime.IsTrueCharEqCode") (char/= "Runtime.IsTrueCharNeCode")
                    ((eq eql) "Runtime.IsTrueEqlCode"))
                  (list other (char-code lit)))))
+        ;; (CHAR<= #\0 x #\9): the range test of one operand against two literal ends, one call with both
+        ;; ends as immediates (a reachable code is read raw and compared as an unsigned offset).
+        ((%char-between-plan op args)
+         (list :char-lit "Runtime.IsTrueCharBetweenCode" (%char-between-plan op args)))
+        ;; (CHAR<= x #\9) and the like: the operand against the literal's code.
+        ((%char-literal-cmp-plan op args)
+         (let ((plan (%char-literal-cmp-plan op args)))
+           (list :char-lit (first plan) (list (second plan) (third plan)))))
         ;; The ordering comparisons, two operands whose codes are not both reachable, and the chained
         ;; three-operand forms ((char<= #\0 c #\9) is the usual one): one bool call each.
         ((and (= nargs 2) (member op '(char< char> char<= char>=)) (not (local-function-entry op)))
@@ -1629,6 +1787,17 @@
          (list :fixnum-cmp
                (ecase op (zerop :eq) (minusp :lt) (plusp :gt))
                (list (first args) 0)))
+        ;; (evenp x) / (oddp x) of a fixnum: the low bit of the raw value against 0, no T / NIL object.
+        ((and (= nargs 1)
+              (member op '(evenp oddp))
+              (let ((x (first args)))
+                (or (fixnum-typed-p x) (and (symbolp x) (u64-native-local-p x)))))
+         (compile-if-fused-comparison-p
+          (list '= (if (eq op 'evenp) 0 1) (list 'logand (first args) 1))))
+        ;; An evenp / oddp the typed paths cannot take raw: the bool entry, not the integerp test, the call that
+        ;; answers T or NIL and the truth test of that.
+        ((and (= nargs 1) (member op (quote (evenp oddp))))
+         (list :unary (if (eq op (quote evenp)) "Runtime.IsTrueEvenp" "Runtime.IsTrueOddp") args))
         ;; Unary predicates: zerop, minusp, plusp
         ((and (= nargs 1)
               (member op '(zerop minusp plusp)))
@@ -1650,6 +1819,16 @@
               (or (literal-symbol-operand (first args))
                   (literal-symbol-operand (second args))))
          (list :sym-eq nil args))
+        ;; (eql x 5) with a fixnum literal and an operand not known to be a fixnum: the literal goes in as an
+        ;; immediate and the call returns a bool, as for a character literal. CASE on integer keys is a
+        ;; chain of these.
+        ((and (= nargs 2) (eq op 'eql) (not (local-function-entry op))
+              (let ((l1 (%int32-literal-operand (first args))) (l2 (%int32-literal-operand (second args))))
+                (or (and l2 (not l1)) (and l1 (not l2)))))
+         (let* ((l1 (%int32-literal-operand (first args)))
+                (lit (or l1 (%int32-literal-operand (second args))))
+                (other (if l1 (second args) (first args))))
+           (list :char-lit "Runtime.IsTrueEqlInt" (list other lit))))
         ((and (= nargs 2)
               (member op '(eq eql equal equalp)))
          (list :binary (cdr (assoc op '((eq . "Runtime.IsTrueEq")
@@ -1659,10 +1838,11 @@
         ;; Unary type predicates: consp, atom, null (as predicate, not as not)
         ((and (= nargs 1)
               (member op '(consp atom listp numberp integerp symbolp stringp simple-vector-p
-                           characterp functionp endp
+                           characterp functionp endp %hash-walk-next
                            alpha-char-p upper-case-p lower-case-p alphanumericp)))
          (list :unary (cdr (assoc op '((consp . "Runtime.IsTrueConsp")
                                        (endp . "Runtime.IsTrueEndp")
+                                       (%hash-walk-next . "Runtime.IsTrueHashWalkNext")
                                        (atom . "Runtime.IsTrueAtom")
                                        (listp . "Runtime.IsTrueListp")
                                        (numberp . "Runtime.IsTrueNumberp")
@@ -1685,6 +1865,17 @@
                 (and (consp type-arg) (eq (car type-arg) 'quote) (consp (cadr type-arg))
                      (%typep-int64-range (cadr type-arg)))))
          (list :fixnum-range (%typep-int64-range (cadr (second args))) (list (first args))))
+        ;; (typep x '(simple-vector N)): the sized simple-vector test, with no TYPEP of the specifier.
+        ((and (eq op 'typep) (= nargs 2)
+              (let ((type-arg (second args)))
+                (and (consp type-arg) (eq (car type-arg) 'quote)
+                     (let ((spec (cadr type-arg)))
+                       (and (consp spec) (eq (car spec) 'simple-vector)
+                            (consp (cdr spec)) (null (cddr spec))
+                            (typep (cadr spec) '(integer 0 2147483647))))))
+              (not (local-function-entry 'typep)))
+         (list :binary "Runtime.IsSimpleVectorLength"
+               (list (first args) (cadr (cadr (second args))))))
         ;; (typep x 'struct) -> inline structure name / :INCLUDE test
         ((and (eq op 'typep) (= nargs 2)
               (let ((type-arg (second args)))
@@ -1700,10 +1891,22 @@
                 (predicate (cdr (assoc type-name
                                   '((cons . "Runtime.IsTrueConsp")
                                     (list . "Runtime.IsTrueListp")
+                                    (null . "Runtime.IsNilObj")
                                     (number . "Runtime.IsTrueNumberp")
                                     (integer . "Runtime.IsTrueIntegerp")
+                                    (fixnum . "Runtime.IsTrueFixnump")
+                                    (bignum . "Runtime.IsTrueBignump")
+                                    (ratio . "Runtime.IsTrueRatiop")
+                                    (single-float . "Runtime.IsTrueSingleFloatp")
+                                    (short-float . "Runtime.IsTrueSingleFloatp")
+                                    (double-float . "Runtime.IsTrueDoubleFloatp")
+                                    (long-float . "Runtime.IsTrueDoubleFloatp")
                                     (symbol . "Runtime.IsTrueSymbolp")
                                     (string . "Runtime.IsTrueStringp")
+                                    (simple-string . "Runtime.IsTrueSimpleStringp")
+                                    (simple-vector . "Runtime.IsTrueSimpleVectorp")
+                                    (structure-object . "Runtime.IsTrueStructureObjectp")
+                                    (condition . "Runtime.IsTrueConditionp")
                                     (character . "Runtime.IsTrueCharacterp")
                                     (function . "Runtime.IsTrueFunctionp")
                                     (hash-table . "Runtime.IsTrueHashTable")
@@ -1954,9 +2157,18 @@
   (let ((hit (struct-backing-entry obj idx type)))
     (if (and hit (eql (cddr hit) 0))
         (%struct-backing-read hit obj idx type)
-        `(,@(compile-struct-object obj type)
-          (:ldc-i4 ,idx)
-          ,@(%raw-struct-call "Runtime.StructRefL" (or owner type))))))
+        (let ((mask (and type (%struct-known-mask type)))
+              (omask (and (or owner type) (%struct-known-mask (or owner type)))))
+          (if (and mask omask (= mask omask) (logtest mask #x60))
+              ;; One call for the type test and the read (see Runtime.StructRefLKT).
+              `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil))
+                    (compile-expr obj))
+                (:ldc-i4 ,idx)
+                ,@(compile-quoted type) (:ldc-i4 ,mask)
+                (:call "Runtime.StructRefLKT"))
+              `(,@(compile-struct-object obj type)
+                (:ldc-i4 ,idx)
+                ,@(%raw-struct-call "Runtime.StructRefL" (or owner type))))))))
 
 (defun compile-progn-boolean-tail (forms label branch-on-true)
   "FORMS as statements except the last, which is compiled as a branch to LABEL.
@@ -1999,7 +2211,31 @@
                (:label ,else-label)
                ,@(compile-long-tail-form (cadddr x))
                (:label ,end-label))))
-          (t `(,@(compile-expr x) (:unbox-fixnum))))))
+          ;; (cond (test form...) ... (t form...)) is the same chain of IFs.
+          ((let ((chain (%cond-as-if-chain x)))
+             (and chain (compile-long-tail-form chain))))
+          (t `(,@(compile-expr x)
+               ,@(if *slot-init-checked*
+                     '((:call "Runtime.UnboxFixnumChecked"))
+                     '((:unbox-fixnum))))))))
+
+(defun %cond-as-if-chain (x)
+  "(COND (T1 F1...) ... (T FN...)) as nested IFs and PROGNs, when every clause has a body
+   and the last one is a T clause; else NIL."
+  (and (consp x) (eq (car x) 'cond) (not (local-function-entry 'cond))
+       (not (macrolet-shadowed-p 'cond))
+       (consp (cdr x))
+       (every (lambda (c) (and (consp c) (consp (cdr c)))) (cdr x))
+       (let ((last (car (last (cdr x)))))
+         (eq (car last) t))
+       (labels ((chain (clauses)
+                  (let ((c (car clauses)))
+                    (if (null (cdr clauses))
+                        (if (null (cddr c)) (cadr c) (cons 'progn (cdr c)))
+                        (list 'if (car c)
+                              (if (null (cddr c)) (cadr c) (cons 'progn (cdr c)))
+                              (chain (cdr clauses)))))))
+         (chain (cdr x)))))
 
 (defun compile-as-long-structured (expr)
   "Instructions leaving EXPR's value as a raw int64 when EXPR is a binding form
@@ -2022,6 +2258,11 @@
       ((and (member (car expr) '(let let*)) (consp (cdr expr)) (listp (cadr expr))
             (%boolean-branchable-let-p (cadr expr) (cddr expr)))
        (compile-let (cadr expr) (cddr expr) (eq (car expr) 'let*) :long))
+      ;; A block RETURN-FROMs reach by name: the value is an int64 at every exit, so the
+      ;; block's result is a raw Int64 local and a local RETURN-FROM stores into it.
+      ((and (eq (car expr) 'block) (consp (cdr expr)) (symbolp (cadr expr)) (cadr expr) (cddr expr)
+            (or (%block-opaque-p expr) (%block-returns-to-p (cadr expr) (cddr expr)))
+            (%compile-block-long-returns expr)))
       ((and (eq (car expr) 'block) (consp (cdr expr)) (symbolp (cadr expr)) (cddr expr)
             (not (%block-opaque-p expr))
             (not (%block-returns-to-p (cadr expr) (cddr expr))))
@@ -2036,7 +2277,9 @@
                           (compile-progn-long-tail (cddr expr))))))
          (if (eq result :transparent-block-aborted)
              (progn (%note-block-opaque expr)
-                    `(,@(compile-expr expr) (:unbox-fixnum)))
+                    ;; a macro in the body expanded into a RETURN-FROM to this block
+                    (or (%compile-block-long-returns expr)
+                        `(,@(compile-expr expr) (:unbox-fixnum))))
              result)))
       ((and (eq (car expr) 'progn) (cdr expr))
        (compile-progn-long-tail (cdr expr)))
@@ -2210,6 +2453,76 @@
                             (cdr f))))
                body)))
 
+;; Whether evaluating FORMS can leave a block named NAME by a RETURN-FROM. A
+;; decision that drops a BLOCK, or takes its value or type from the form at its
+;; end, asks this. The forms are macroexpanded, and whatever cannot be followed
+;; counts as an exit. (%BLOCK-RETURNS-TO-P reads the source only; it serves the
+;; callers that find a hidden RETURN-FROM while compiling and start over.)
+(defun %may-exit-block-p (name forms)
+  (labels ((any (list depth)
+             (loop
+               (cond ((null list) (return nil))
+                     ((atom list) (return (walk list depth)))
+                     ((walk (car list) depth) (return t))
+                     (t (setq list (cdr list))))))
+           (lambdas (lambda-list body depth)
+             (or (any body depth)
+                 (and (consp lambda-list)
+                      (some (lambda (p) (and (consp p) (any (cdr p) depth))) lambda-list))))
+           (expansion (x op depth)
+             (let ((expander (find-macro-expander op)))
+               (let ((e (if (%global-macro-takes-environment-p op expander)
+                            (%walker-macroexpand-env x expander :none)
+                            (%walker-macroexpand x expander :none))))
+                 (or (null e) (eq e x) (walk e (1+ depth))))))
+           (walk (x depth)
+             (cond
+               ((symbolp x) (and x (%symbol-macro-name-p x) t))
+               ((atom x) nil)
+               ((> depth 60) t)
+               (t
+                (let ((op (car x)))
+                  (cond
+                    ((consp op) (any x (1+ depth)))
+                    ((not (symbolp op)) t)
+                    ((member op '(quote go declare loop-finish)) nil)
+                    ((eq op 'return-from)
+                     (or (eq (cadr x) name) (any (cddr x) (1+ depth))))
+                    ((eq op 'function)
+                     (let ((f (cadr x)))
+                       (and (consp f)
+                            (eq (car f) 'lambda)
+                            (lambdas (cadr f) (cddr f) (1+ depth)))))
+                    ((eq op 'the) (any (cddr x) (1+ depth)))
+                    ((eq op 'block) (any (cddr x) (1+ depth)))
+                    ((member op '(let let*))
+                     (or (some (lambda (b) (and (consp b) (any (cdr b) (1+ depth)))) (cadr x))
+                         (any (cddr x) (1+ depth))))
+                    ((eq op 'tagbody)
+                     (some (lambda (s) (and (consp s) (walk s (1+ depth)))) (cdr x)))
+                    ((member op '(flet labels))
+                     (or (some (lambda (d)
+                                 (or (and (symbolp (car d)) (find-macro-expander (car d)))
+                                     (lambdas (cadr d) (cddr d) (1+ depth))))
+                               (cadr x))
+                         (any (cddr x) (1+ depth))))
+                    ((member op '(macrolet symbol-macrolet)) t)
+                    ((special-operator-name-p op) (any (cdr x) (1+ depth)))
+                    ((macrolet-shadowed-p op) t)
+                    ((local-function-entry op) (any (cdr x) (1+ depth)))
+                    ((find-macro-expander op) (expansion x op depth))
+                    ((member op '(when unless and or)) (any (cdr x) (1+ depth)))
+                    ((eq op 'cond)
+                     (some (lambda (clause) (any clause (1+ depth))) (cdr x)))
+                    ((and (eq (symbol-package op) (find-package "COMMON-LISP"))
+                          (macro-function op))
+                     t)
+                    (t
+                     (let ((e (maybe-expand-compiler-macro op x)))
+                       (or (and e (walk e (1+ depth)))
+                           (any (cdr x) (1+ depth)))))))))))
+    (any forms 0)))
+
 (defun %block-returns-to-p (name forms)
   "True when FORMS contain a RETURN-FROM naming NAME. Conservative: a nested
    BLOCK of the same name shadows the outer one, but this does not model that --
@@ -2261,17 +2574,24 @@
   "EXPR's value and the test of it for not being NIL. A lexical variable never
    holds a multiple-values return, and neither does a value that has been through
    UnwrapMv, so their test is the reference comparison."
-  (let ((code (let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr expr))))
-    `(,@code
-      ,(if (or (%plain-local-load-p expr code) (code-ends-unwrapped-p code))
-           '(:call "Runtime.IsNotNil")
-           '(:call "Runtime.IsTruthy")))))
+  (let* ((code (let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr expr)))
+         ;; Nothing in CODE can publish values or read them: a local, or element and special-variable
+         ;; reads and arithmetic (%MV-NEUTRAL-INSTRS-P). Its value is then a single value, the test is the
+         ;; reference comparison, and the channel is as it was: no reset to follow.
+         (neutral (or (%plain-local-load-p expr code) (%mv-neutral-instrs-p code))))
+    (values
+     `(,@code
+       ,(if (or neutral (code-ends-unwrapped-p code))
+            '(:call "Runtime.IsNotNil")
+            '(:call "Runtime.IsTruthy")))
+     neutral)))
 
 (defun %boolean-branch-default (expr label branch-on-true)
   "EXPR's value, asked IsTruthy, then the branch."
-  `(,@(%truth-test-instrs expr)
-    (:call "MultipleValues.Reset")
-    (,(if branch-on-true :brtrue :brfalse) ,label)))
+  (multiple-value-bind (test neutral) (%truth-test-instrs expr)
+    `(,@test
+      ,@(unless neutral '((:call "MultipleValues.Reset")))
+      (,(if branch-on-true :brtrue :brfalse) ,label))))
 
 (defun %test-value-form (expr)
   "EXPR without the wrappers a test can branch through: those of
@@ -2280,7 +2600,9 @@
     (let ((s (strip-value-wrappers expr nil)))
       (cond ((not (eq s expr)) (setq expr s))
             ((and (consp expr) (eq (car expr) 'the) (consp (cdr expr)) (consp (cddr expr))
-                  (null (cdddr expr)))
+                  (null (cdddr expr))
+                  ;; SAFETY 3 checks what THE asserts, so the check stays in the way.
+                  (not (and (compiling-at-safety-3-p) (not (member (cadr expr) '(t *))))))
              (setq expr (caddr expr)))
             (t (return expr))))))
 
@@ -2308,6 +2630,7 @@
 
 (defun %control-boolean-branch (expr label branch-on-true)
   (flet ((if-branch (test then else)
+           (multiple-value-setq (then else) (%typep-narrow-if-arms test then else))
            (let ((else-label (gen-label "BIFELSE"))
                  (done (gen-label "BIFEND")))
              `(,@(compile-boolean-branch test else-label nil)
@@ -2330,10 +2653,40 @@
                 (t (if-branch (caar clauses) `(progn ,@(cdar clauses))
                               `(cond ,@(cdr clauses))))))))))
 
+(defun %integer-spec-inclusive (spec)
+  "SPEC, an (INTEGER lo hi) whose bounds may be exclusive, (INTEGER 0 (1000)) or (INTEGER (0) *), as the
+   same set with inclusive integer bounds, (INTEGER 0 999); any other SPEC, and a spec with a bound
+   that is no integer, is returned as it is."
+  (if (and (consp spec) (eq (car spec) 'integer) (listp (cdr spec)) (null (cdr (last (cdr spec))))
+           (<= (length (cdr spec)) 2)
+           (some #'consp (cdr spec)))
+      (let ((lo (if (cdr spec) (cadr spec) '*))
+            (hi (if (cddr spec) (caddr spec) '*)))
+        (flet ((bound (b delta)
+                 (cond ((integerp b) b)
+                       ((eq b '*) b)
+                       ((and (consp b) (null (cdr b)) (integerp (car b))) (+ (car b) delta))
+                       (t :bad))))
+          (let ((l (bound lo 1)) (h (bound hi -1)))
+            (if (or (eq l :bad) (eq h :bad)) spec (list 'integer l h)))))
+      spec))
+
 (defun %typep-int64-range (spec)
   "(LO . HI) when the compound type SPEC names a set of integers that all lie in
    the range of a fixnum object, else NIL."
+  (setf spec (%integer-spec-inclusive spec))
   (and (consp spec) (member (car spec) '(integer unsigned-byte signed-byte mod))
+       ;; Only the well-formed shapes: (INTEGER [lo [hi]]) with each bound an integer or *, and
+       ;; (UNSIGNED-BYTE [n]) / (SIGNED-BYTE [n]) / (MOD n) with an integer n. Anything else
+       ;; ((INTEGER 1 2 3), (INTEGER 1.5 7), (INTEGER (1) 5)) is left to the general TYPEP,
+       ;; which reports it.
+       (let ((args (cdr spec)))
+         (and (listp args) (null (cdr (last args)))
+              (every (lambda (a) (or (integerp a) (eq a '*))) args)
+              (ecase (car spec)
+                (integer (<= (length args) 2))
+                ((unsigned-byte signed-byte) (and (<= (length args) 1) (not (eq (car args) '*))))
+                (mod (and (= (length args) 1) (integerp (car args)))))))
        (let ((r (ignore-errors (declared-integer-range spec))))
          (and r (integerp (car r)) (integerp (cdr r))
               (<= (car r) (cdr r))
@@ -2351,7 +2704,11 @@
             `((:ldc-i4 1))
             `(,@(compile-as-long x)
               (:ldc-i8 ,(car range)) (:sub)
-              (:ldc-i8 ,(- (cdr range) (car range))) (:cgt-un)
+              ;; The width as the unsigned 64-bit pattern: a range wider than int64 holds (INTEGER * 5)
+              ;; is a negative IL constant that CGT.UN reads as its unsigned value.
+              (:ldc-i8 ,(let ((w (- (cdr range) (car range))))
+                          (if (> w 9223372036854775807) (- w 18446744073709551616) w)))
+              (:cgt-un)
               (:ldc-i4 0) (:ceq))))))
   `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr x))
     (:ldc-i8 ,(car range)) (:ldc-i8 ,(cdr range))
@@ -2403,6 +2760,64 @@
     `(,@(compile-as-long a) ,@(compile-as-long b) ,@(compile-as-long c)
       (:ldc-i4 ,code) (:call "Runtime.CmpSum"))))
 
+(defparameter *boolean-valued-functions*
+  '(< > <= >= = /= eq eql equal equalp not null atom consp listp symbolp numberp integerp characterp
+    stringp functionp zerop plusp minusp evenp oddp char= char< char> char<= char>=)
+  "Functions whose value is T or NIL, exactly, in dotcl (the regression test of this list checks it).")
+
+(defun %boolean-valued-p (expr &optional (depth 0))
+  "True when the value of EXPR is always T or NIL itself, never another true object: a call of one of
+   *BOOLEAN-VALUED-FUNCTIONS*, an AND whose last form is, an OR / IF / COND-free tree of such forms, a LET /
+   PROGN / BLOCK (nothing returns from it) ending in one, or a call of an inline function whose body does.
+   Conservative: NIL when in doubt."
+  (cond
+    ((> depth 6) nil)
+    ((or (eq expr t) (eq expr nil)) t)
+    ((atom expr) nil)
+    ((not (symbolp (car expr))) nil)
+    (t
+     (let ((op (car expr)))
+       (cond
+         ((or (local-function-entry op) (macrolet-shadowed-p op)
+              (member op *notinline-functions* :test #'equal)) nil)
+         ((member op *boolean-valued-functions*) t)
+         ((eq op 'and) (or (null (cdr expr)) (%boolean-valued-p (car (last expr)) (1+ depth))))
+         ((eq op 'or) (and (cdr expr) (every (lambda (f) (%boolean-valued-p f (1+ depth))) (cdr expr))))
+         ((eq op 'if) (and (consp (cdr expr)) (consp (cddr expr)) (cdddr expr)
+                           (%boolean-valued-p (caddr expr) (1+ depth))
+                           (%boolean-valued-p (cadddr expr) (1+ depth))))
+         ((eq op 'progn) (and (cdr expr) (%boolean-valued-p (car (last expr)) (1+ depth))))
+         ((member op '(let let*))
+          (and (consp (cdr expr)) (cddr expr)
+               (let ((body (cddr expr)))
+                 (loop while (and (consp (car body)) (eq (caar body) 'declare)) do (pop body))
+                 (and body (%boolean-valued-p (car (last body)) (1+ depth))))))
+         ((eq op 'block)
+          (and (consp (cdr expr)) (cddr expr)
+               (%boolean-valued-p (car (last expr)) (1+ depth))
+               (not (%may-exit-block-p (cadr expr) (cddr expr)))))
+         ((and (not *cross-compiling*) (gethash op *inline-defs*)
+               (not (%global-notinline-p op)))
+          (let* ((def (gethash op *inline-defs*)) (body (cdr def)))
+            (loop while (and (consp (car body)) (eq (caar body) 'declare)) do (pop body))
+            (and (= (length (car def)) (length (cdr expr)))
+                 (not (member '&rest (car def))) (not (member '&optional (car def)))
+                 (not (member '&key (car def)))
+                 body (null (cdr body)) (consp (car body))
+                 (not (eq op (car (car body))))
+                 (%boolean-valued-p (car body) (1+ depth))
+                 (not (%may-exit-block-p op body)))))
+         (t nil))))))
+
+(defun %setq-boolean-test-p (expr)
+  "True when EXPR is (SETQ V TEST) with TEST's value always T or NIL itself (see %BOOLEAN-VALUED-P): a test
+   position can then branch on TEST and store T or NIL on the arms."
+  (and (consp expr) (eq (car expr) 'setq) (consp (cdr expr)) (consp (cddr expr)) (null (cdddr expr))
+       (symbolp (cadr expr)) (cadr expr) (not (keywordp (cadr expr))) (not (eq (cadr expr) t))
+       (not (nth-value 1 (lookup-symbol-macro (cadr expr))))
+       (not (local-function-entry 'setq)) (not *cross-compiling*)
+       (%boolean-valued-p (caddr expr))))
+
 (defun compile-boolean-branch (expr label branch-on-true)
   "Compile expr as a boolean condition and emit a branch to label.
    If branch-on-true, branch when condition is true (brtrue).
@@ -2410,6 +2825,7 @@
    Handles fused comparisons, (not x), nested (and ...) / (or ...) recursively."
   (let ((fused (compile-if-fused-comparison-p
                 (setq expr (or (%typep-constant-rewrite expr)
+                               (%nary-compare-rewrite expr)
                                (%member-literal-rewrite expr)
                                (%logbit-rewrite expr)
                                expr)))))
@@ -2427,6 +2843,7 @@
                (:unary (compile-unary-call (third fused) (second fused)))
                (:fixnum-cmp (compile-fixnum-cmp (third fused) (second fused)))
                (:u64-cmp (compile-u64-cmp (third fused) (second fused)))
+               (:u64w-cmp (compile-u64-word-cmp (third fused) (second fused)))
                (:char-cmp (compile-char-cmp (third fused) (second fused)))
                (:sym-eq (compile-sym-eq (third fused)))
                (:char-lit (compile-char-lit-test (third fused) (second fused)))
@@ -2436,6 +2853,13 @@
                (:sum-cmp (compile-sum-cmp (second fused)))
                (:struct-typep (compile-struct-typep (first (third fused)) (second fused)))))
          (,(if branch-on-true :brtrue :brfalse) ,label)))
+      ;; (SETQ V TEST) of a test whose value is T or NIL itself: branch on the test and store T or NIL on
+      ;; the arms, instead of building the object, storing it and asking IsTruthy about it
+      ;; (LOOP ... THEREIS TEST expands to (WHEN (SETQ IT TEST) (RETURN IT))).
+      ((%setq-boolean-test-p expr)
+       (compile-boolean-branch
+        `(if ,(caddr expr) (progn (setq ,(cadr expr) t) t) (progn (setq ,(cadr expr) nil) nil))
+        label branch-on-true))
       ;; The value passed through unchanged: branch on it.
       ((%locally-wrapper-p expr)
        (let ((*lexical-decl-frames* (%push-decl-frame :locally nil (cdr expr))))
@@ -2541,6 +2965,81 @@
       ;; Default: IsTruthy
       (t (%boolean-branch-default expr label branch-on-true)))))
 
+(defvar *typep-narrow-off* nil)
+
+;;; A TYPEP guard on a variable types the variable in the arm it proves it for:
+;;; (if (typep m '(unsigned-byte 64)) THEN ELSE) takes THEN as
+;;; (let ((m m)) (declare (type (unsigned-byte 64) m)) THEN), the form a declared
+;;; variable has, so the arithmetic on M in THEN runs on a raw word. Only a guard
+;;; read as it stands is used: the TEST itself, or a conjunct of an AND test (for THEN),
+;;; or of a NOT of such a test (for ELSE). Under OR / NOT / anything else nothing is
+;;; known, and nothing is done.
+
+(defun %narrowable-type-spec-p (spec)
+  "True for the TYPEP specifiers that give a variable an unboxed slot: FIXNUM, DOUBLE-FLOAT, BIT,
+   (UNSIGNED-BYTE n) / (SIGNED-BYTE n) with n <= 64 and (INTEGER lo hi) inside [-2^63, 2^64)."
+  (or (member spec '(fixnum double-float bit))
+      (and (consp spec) (member (car spec) '(unsigned-byte signed-byte))
+           (consp (cdr spec)) (null (cddr spec)) (integerp (cadr spec)) (<= 1 (cadr spec) 64))
+      (and (consp spec) (eq (car spec) 'integer) (consp (cdr spec)) (consp (cddr spec))
+           (null (cdddr spec)) (integerp (cadr spec)) (integerp (caddr spec))
+           (<= (- (ash 1 63)) (cadr spec) (caddr spec) (1- (ash 1 64))))))
+
+(defun %typep-guard-of (form)
+  "(V . SPEC) when FORM is (TYPEP V 'SPEC) on a lexical variable V that a declaration can type: not a
+   special variable, not a symbol macro, not a variable a closure assigns (a box), SPEC narrowable."
+  (and (consp form) (eq (car form) 'typep) (consp (cdr form)) (consp (cddr form)) (null (cdddr form))
+       (not (local-function-entry 'typep)) (not (macrolet-shadowed-p 'typep))
+       (let ((v (cadr form)) (q (caddr form)))
+         (and (symbolp v) v (not (eq v t)) (not (keywordp v))
+              (consp q) (eq (car q) 'quote) (consp (cdr q)) (null (cddr q))
+              (%narrowable-type-spec-p (cadr q))
+              (lookup-local v)
+              (not (global-special-p v))
+              (not (assoc v *symbol-macros*))
+              (not (boxed-var-p v))
+              (cons v (cadr q))))))
+
+(defun %typep-guard-conjuncts (test)
+  (if (and (consp test) (eq (car test) 'and) (not (local-function-entry 'and))
+           (not (macrolet-shadowed-p 'and)))
+      (cdr test)
+      (list test)))
+
+(defun %typep-guarded-body (conjuncts body)
+  "BODY wrapped in the typed rebinding of every variable a conjunct of CONJUNCTS guards, when nothing
+   after that conjunct (the conjuncts that follow, BODY) assigns it; else BODY itself."
+  (if (or *cross-compiling* (null body))
+      body
+      (let ((bindings '()) (seen '()))
+        (loop for rest on conjuncts
+              for g = (%typep-guard-of (car rest))
+              when (and g (not (member (var-name (car g)) seen :test #'string=)))
+                do (push (var-name (car g)) seen)
+                   (unless (member (var-name (car g))
+                                   (find-mutated-and-captured-vars (cons body (cdr rest))
+                                                                   (list (var-name (car g))))
+                                   :test #'string=)
+                     (push g bindings)))
+        (if bindings
+            `(let ,(mapcar (lambda (g) (list (car g) (car g))) (reverse bindings))
+               (declare ,@(mapcar (lambda (g) `(type ,(cdr g) ,(car g))) (reverse bindings)))
+               ,body)
+            body))))
+
+(defun %typep-narrow-if-arms (test then else)
+  "(values THEN ELSE) of (IF TEST THEN ELSE) with the arms the guards of TEST prove a type for typed."
+  (if (or *cross-compiling* *typep-narrow-off*)
+      (values then else)
+      (let ((then2 (%typep-guarded-body (%typep-guard-conjuncts test) then))
+            (else2 (if (and (consp test) (eq (car test) 'not) (consp (cdr test)) (null (cddr test))
+                            (not (local-function-entry 'not))
+                            ;; a COND's rest is the continuation COMPILE-COND recognises by identity
+                            (not (and *cond-continuation* (consp else) (eq (car else) 'cond))))
+                       (%typep-guarded-body (%typep-guard-conjuncts (cadr test)) else)
+                       else)))
+        (values then2 else2))))
+
 (defun compile-if (args &optional for-effect)
   "Compile (IF test then [else]).
    FOR-EFFECT: the value is discarded, so compile each arm for effect too and
@@ -2548,10 +3047,14 @@
    have to leave a value at the branch merge, and an arm that assigns to a
    native-slot variable boxes it to do so -- for a value nobody reads. A SETQ
    inside a WHEN in a loop body is where that costs the most."
+  (multiple-value-bind (narrowed-then narrowed-else)
+      (%typep-narrow-if-arms (first args) (second args) (third args))
+    (setq args (list (first args) narrowed-then narrowed-else)))
   (let ((else-label (gen-label "ELSE"))
         (end-label (gen-label "END"))
         (cond-expr (let ((c (%test-value-form (first args))))
-                     (or (%typep-constant-rewrite c) c)))
+                     (or (%typep-constant-rewrite c) (%nary-compare-rewrite c)
+                         (%member-literal-rewrite c) c)))
         (fused-method nil))
    (flet ((then-arm ()
             (if for-effect
@@ -2582,6 +3085,7 @@
                (:unary (compile-unary-call (third fused-method) (second fused-method)))
                (:fixnum-cmp (compile-fixnum-cmp (third fused-method) (second fused-method)))
                (:u64-cmp (compile-u64-cmp (third fused-method) (second fused-method)))
+               (:u64w-cmp (compile-u64-word-cmp (third fused-method) (second fused-method)))
                (:char-cmp (compile-char-cmp (third fused-method) (second fused-method)))
                (:sym-eq (compile-sym-eq (third fused-method)))
                (:char-lit (compile-char-lit-test (third fused-method) (second fused-method)))
@@ -2605,6 +3109,9 @@
                    else
                      append (compile-boolean-branch sub else-label nil))
            (:label ,or-true)))))
+      ;; (setq v TEST) of a T-or-NIL test: COMPILE-BOOLEAN-BRANCH branches on TEST (LOOP THEREIS).
+      ((%setq-boolean-test-p cond-expr)
+       (arms `(,@(compile-boolean-branch cond-expr else-label nil))))
       ;; A binding form or a transparent BLOCK as the test. COMPILE-BOOLEAN-BRANCH
       ;; knows how to push the test inward; without this clause the test's value
       ;; is built and handed to IsTruthy, which is what an inlined predicate
@@ -2639,6 +3146,7 @@
                      (:unary (compile-unary-call (third inner-fused) (second inner-fused)))
                      (:fixnum-cmp (compile-fixnum-cmp (third inner-fused) (second inner-fused)))
                      (:u64-cmp (compile-u64-cmp (third inner-fused) (second inner-fused)))
+               (:u64w-cmp (compile-u64-word-cmp (third inner-fused) (second inner-fused)))
                      (:char-cmp (compile-char-cmp (third inner-fused) (second inner-fused)))
                      (:sym-eq (compile-sym-eq (third inner-fused)))
                (:char-lit (compile-char-lit-test (third inner-fused) (second inner-fused)))
@@ -2649,14 +3157,13 @@
                      (:struct-typep (compile-struct-typep
                                      (first (third inner-fused)) (second inner-fused)))))
                (:brtrue ,else-label))))  ;; Negate: branch to else when TRUE
-          ;; Default: IsTruthy + negate
+          ;; Default: the test of X as a branch (the rewrites of a test position, nested AND / OR / LET, a 3-operand
+          ;; comparison), taken when X is true. It was X as a value, a T or NIL object, then IsTruthy.
           (t
-             (arms `(,@(%truth-test-instrs (cadr cond-expr))
-               (:call "MultipleValues.Reset")
-               (:brtrue ,else-label)))))))  ;; Negate: branch to else when TRUE (meaning (not x) is false)
+             (arms `(,@(compile-boolean-branch (cadr cond-expr) else-label t)))))))  ;; (not x) is false when X is true
       ;; Default: general condition
       (t
-       (let ((test (%truth-test-instrs cond-expr)))
+       (multiple-value-bind (test neutral) (%truth-test-instrs cond-expr)
          (if (%invoke-test-p test)
              (let ((then (then-arm)) (else (else-arm)))
                (flet ((reset-unless-loops (arm)
@@ -2669,7 +3176,7 @@
                                (reset-unless-loops else)
                                (list `(:label ,end-label)))))
              (arms `(,@test
-               ,@(unless (and (consp cond-expr) (eq (car cond-expr) '%hash-walk-next))
+               ,@(unless (or neutral (and (consp cond-expr) (eq (car cond-expr) '%hash-walk-next)))
                    '((:call "MultipleValues.Reset")))
                (:brfalse ,else-label)))))))))))
 
@@ -2950,3 +3457,10 @@
                          instrs))))
         ;; Last form: inherits outer *in-tail-position*
         (compile-expr (car (last forms)))))))
+
+(defun %fused-value-form (expr)
+  "The code of EXPR, a comparison the test position compiles to one fused compare, as a value: T or NIL.
+   NIL when the test position has no such compare for it (the caller makes the call), so this cannot loop."
+  (and (consp expr) (symbolp (car expr))
+       (compile-if-fused-comparison-p expr)
+       (compile-expr (list 'if expr t nil))))

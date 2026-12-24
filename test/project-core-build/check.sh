@@ -18,7 +18,7 @@
 # packaging rather than the targets. The paths are the ones the targets compute
 # from MSBuildThisFileDirectory, so a change to that layout breaks this too.
 #
-# Six cases. The first two go together, and the second is the one worth
+# The first two cases go together, and the second is the one worth
 # having. A build that fails must say what to do next: a dependency that cannot
 # be found is the first wall a new user hits, and the remedy (DotclAsdSearchPath)
 # is a build property they have no reason to know about. [2b] rebuilds that
@@ -29,6 +29,10 @@
 # publishes that with PublishReadyToRun: the fasls must ship as native code.
 # The sixth publishes through DotCL.Runtime.targets, which copies the whole
 # contrib tree: only the modules the manifest requires may be published.
+# The seventh builds projects with the same system and package names in one
+# process: each must be built from its own sources. The eighth builds one project
+# against one package, then another, then the first again, all with the 1980 dates
+# of a released package: nothing of the other version may remain.
 #
 # Usage: check.sh <repo-root>
 set -eu
@@ -174,6 +178,27 @@ if dotnet build "$(win "$WORK/app/app.csproj")" -c Debug --nologo > "$WORK/build
       echo "  PASS: editing a root source recompiles the root"
     else
       note "editing a root source did not recompile the root"
+    fi
+
+    echo "=== [2c] a source replaced by a copy with an older date is rebuilt ==="
+    # A restored backup, or another release of a library unpacked from its
+    # archive: the content changes and the date goes backwards, so no file is
+    # newer than the fasl built from the content being replaced.
+    dep_fasl="$(find "$WORK/app" -name pcbext.fasl -path '*deps*' | head -1)"
+    for f in "$WORK/ext/pcbext.lisp" "$WORK/app/app.lisp"; do
+      cp -p "$f" "$f.orig"
+      sleep 1; echo ';; edited' >> "$f"
+    done
+    dotnet build "$(win "$WORK/app/app.csproj")" -c Debug --nologo > "$WORK/build2d.log" 2>&1 \
+      || { note "the build of the edited sources failed"; tail -20 "$WORK/build2d.log"; }
+    sleep 1; touch "$stamp"; sleep 1
+    for f in "$WORK/ext/pcbext.lisp" "$WORK/app/app.lisp"; do mv "$f.orig" "$f"; done
+    if dotnet build "$(win "$WORK/app/app.csproj")" -c Debug --nologo > "$WORK/build2e.log" 2>&1 \
+       && [ -n "$dep_fasl" ] && [ -n "$(find "$dep_fasl" -newer "$stamp")" ] \
+       && [ -n "$(find "$root_fasl" -newer "$stamp")" ]; then
+      echo "  PASS: the dependency and the root are rebuilt from the restored sources"
+    else
+      note "restoring older sources left the fasls of the edited ones"
     fi
   else
     note "the second build failed"
@@ -495,6 +520,234 @@ if dotnet publish "$(win "$WORK/sel/selapp.csproj")" -c Release -r "$RID" -p:Dot
 else
   note "the publish with DotclPublishAllContribs=true failed"
   tail -20 "$WORK/publish6b.log"
+fi
+
+echo "=== [7] several projects with the same names in one build process ==="
+# An MSBuild worker runs the build tasks of one project after another in one
+# Lisp image (and is reused by later builds). Two copies of a project, with a
+# root system, a dependency and a package of the same names but different code,
+# are built a, b, then a again in one node: each must hold its own sources.
+emit_two() { # $1 = project dir (also the value its code carries), $2 = extra items
+  d="$WORK/two/$1"
+  mkdir -p "$d/lib"
+  printf '%s\n' '(defsystem "greeter" :depends-on ("mylib") :components ((:file "greeter")))' > "$d/greeter.asd"
+  printf '%s\n' '(defsystem "mylib" :components ((:file "mylib")))' > "$d/lib/mylib.asd"
+  cat > "$d/lib/mylib.lisp" <<EOF
+(defpackage :mylib (:use :cl) (:export #:who #:tag))
+(in-package :mylib)
+(defconstant +tag+ (list "$1"))
+(defmacro who () "$1")
+(defun tag () (first +tag+))
+EOF
+  cat > "$d/greeter.lisp" <<EOF
+(defpackage :greeter (:use :cl) (:export #:run))
+(in-package :greeter)
+(defun run () (format nil "~a ~a ~a" "$1" (mylib:who) (mylib:tag)))
+EOF
+  cat > "$d/Program.cs" <<'EOF'
+static class P
+{
+    static void Main()
+    {
+        DotCL.DotclHost.Initialize();
+        DotCL.DotclHost.LoadFromManifest(System.IO.Path.Combine(
+            System.AppContext.BaseDirectory, "dotcl-fasl", "dotcl-deps.txt"));
+        System.Console.WriteLine("result: " + DotCL.DotclHost.Call("GREETER:RUN"));
+    }
+}
+EOF
+  cat > "$d/greeter.csproj" <<CSPROJEOF
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <AssemblyName>pcbtwo</AssemblyName>
+    <DotclProjectAsd>\$(MSBuildProjectDirectory)/greeter.asd</DotclProjectAsd>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(win "$ROOT/runtime/DotCL.Runtime.csproj")" />
+    <DotclAsdSearchPath Include="\$(MSBuildProjectDirectory)/lib" />
+    $2
+  </ItemGroup>
+  <Import Project="$(win "$PKG/build/DotCL.Runtime.ProjectCore.targets")" />
+</Project>
+CSPROJEOF
+}
+emit_two a ""
+emit_two b ""
+# d depends on mylib and names no directory for it: what a's build registered
+# must not supply it.
+emit_two d ""
+grep -v 'DotclAsdSearchPath' "$WORK/two/d/greeter.csproj" > "$WORK/two/d/greeter.tmp"
+mv "$WORK/two/d/greeter.tmp" "$WORK/two/d/greeter.csproj"
+cat > "$WORK/two/build.proj" <<'EOF'
+<Project>
+  <Target Name="Build">
+    <MSBuild Projects="a/greeter.csproj" Targets="Build" />
+    <MSBuild Projects="d/greeter.csproj" Targets="Build" ContinueOnError="true" />
+    <MSBuild Projects="b/greeter.csproj" Targets="Build" />
+    <Touch Files="a/greeter.lisp" />
+    <MSBuild Projects="a/greeter.csproj" Targets="Build" Properties="Round=2" />
+  </Target>
+</Project>
+EOF
+run_two() { # $1 = project dir
+  exe="$WORK/two/$1/bin/Debug/net10.0/pcbtwo"
+  [ -f "$exe.exe" ] && exe="$exe.exe"
+  "$exe" < /dev/null 2>&1 || true
+}
+if dotnet restore "$(win "$WORK/two/a/greeter.csproj")" --nologo > "$WORK/build7.log" 2>&1 \
+   && dotnet restore "$(win "$WORK/two/b/greeter.csproj")" --nologo >> "$WORK/build7.log" 2>&1 \
+   && dotnet restore "$(win "$WORK/two/d/greeter.csproj")" --nologo >> "$WORK/build7.log" 2>&1; then
+  # d's expected error fails the whole build, so the exit status says nothing.
+  dotnet build "$(win "$WORK/two/build.proj")" --no-restore -m:1 -nodeReuse:false --nologo >> "$WORK/build7.log" 2>&1 || true
+  if grep -E ': error ' "$WORK/build7.log" | grep -qv 'two/d/greeter.csproj'; then
+    note "a project other than d failed"
+    grep -E ': error ' "$WORK/build7.log" | grep -m5 -v 'two/d/greeter.csproj'
+  fi
+  for p in a b; do
+    out="$(run_two $p)"
+    case "$out" in
+      *"result: \"$p $p $p\""*) echo "  PASS: project $p holds its own sources" ;;
+      *) note "project $p was built from something else"; echo "$out" | head -5 ;;
+    esac
+  done
+  if grep -q 'depends on "mylib", which cannot be found' "$WORK/build7.log"; then
+    echo "  PASS: the search path of another project is not used"
+  else
+    note "a project found a dependency through another project's search path"
+  fi
+else
+  note "restoring the projects failed"
+  tail -20 "$WORK/build7.log"
+fi
+# Two .asd files really in reach of one build are still refused.
+emit_two c '<DotclAsdSearchPath Include="$(MSBuildProjectDirectory)/other" />'
+mkdir -p "$WORK/two/c/other"
+printf '%s\n' '(defsystem "greeter" :components ())' > "$WORK/two/c/other/greeter.asd"
+if dotnet build "$(win "$WORK/two/c/greeter.csproj")" --nologo > "$WORK/build7c.log" 2>&1; then
+  note "a build with a second greeter.asd on the search path succeeded"
+elif grep -q 'Two .asd files in reach' "$WORK/build7c.log"; then
+  echo "  PASS: a second .asd on the search path is still an error"
+else
+  note "the duplicate .asd did not give the expected error"
+  grep -m5 error "$WORK/build7c.log"
+fi
+
+echo "=== [8] another version of the package replaces what an earlier build left ==="
+# A released package stamps every entry 1980-01-01 (scripts/normalize-nupkg.lisp),
+# so no file of another version looks newer than the copy already in the output.
+# Two package layouts with one date for all files and different contents stand for
+# two versions; the project file is the same for both, as it is when the version
+# is set in Directory.Packages.props.
+V="$WORK/versions"
+mkdir -p "$V/app" "$V/dep"
+cp -R "$PKG" "$V/one"
+cp -R "$PKG" "$V/two"
+# Trailing bytes change the file without changing what it loads as.
+printf 'two' >> "$V/two/dotclassets/dotcl.core"
+echo one > "$V/one/dotclassets/contrib/pcb-version.txt"
+echo two > "$V/two/dotclassets/contrib/pcb-version.txt"
+find "$V/one" "$V/two" -type f -exec touch -t 198001010000 {} +
+cat > "$V/dep/pcbverdep.asd" <<'LISPEOF'
+(defsystem "pcbverdep" :components ((:file "pcbverdep")))
+LISPEOF
+cat > "$V/dep/pcbverdep.lisp" <<'LISPEOF'
+(defpackage :pcbverdep (:use :cl) (:export #:twice))
+(in-package :pcbverdep)
+(defmacro twice (x) (list 'list x x))
+LISPEOF
+cat > "$V/app/verapp.asd" <<'LISPEOF'
+(defsystem "verapp" :depends-on ("pcbverdep") :components ((:file "verapp")))
+LISPEOF
+cat > "$V/app/verapp.lisp" <<'LISPEOF'
+(defpackage :verapp (:use :cl) (:export #:run))
+(in-package :verapp)
+(defun run () (format nil "~{~A~}" (pcbverdep:twice "ab")))
+LISPEOF
+sed 's/CTRAPP:RUN/VERAPP:RUN/' "$WORK/r2r/Program.cs" > "$V/app/Program.cs"
+cat > "$V/app/verapp.csproj" <<CSPROJEOF
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net10.0</TargetFramework>
+    <Nullable>disable</Nullable>
+    <AssemblyName>pcbver</AssemblyName>
+    <DotclProjectAsd>\$(MSBuildProjectDirectory)/verapp.asd</DotclProjectAsd>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="$(win "$ROOT/runtime/DotCL.Runtime.csproj")" />
+    <DotclAsdSearchPath Include="$(win "$V/dep")" />
+  </ItemGroup>
+  <Import Project="\$(PcbPkg)/build/DotCL.Runtime.props" />
+  <Import Project="\$(PcbPkg)/build/DotCL.Runtime.targets" />
+</Project>
+CSPROJEOF
+for round in one two one; do
+  log="$WORK/version-$round.log"
+  if ! dotnet build "$(win "$V/app/verapp.csproj")" -c Debug --nologo "-p:PcbPkg=$(win "$V/$round")" > "$log" 2>&1 \
+     || ! dotnet publish "$(win "$V/app/verapp.csproj")" -c Release -r "$RID" --self-contained false \
+            -p:PublishReadyToRun=true -p:DotclPublishAllContribs=true --nologo "-p:PcbPkg=$(win "$V/$round")" -o "$(win "$V/pub")" >> "$log" 2>&1; then
+    note "building against package '$round' failed"
+    tail -20 "$log"
+    continue
+  fi
+  stale=""
+  for f in dotcl.core dotcl-fasl/dotcl.core; do
+    cmp -s "$V/app/bin/Debug/net10.0/$f" "$V/$round/dotclassets/dotcl.core" || stale="$stale $f"
+  done
+  cmp -s "$V/app/bin/Debug/net10.0/contrib/pcb-version.txt" "$V/$round/dotclassets/contrib/pcb-version.txt" \
+    || stale="$stale contrib"
+  # The published core is compiled to native code, so compare what it was made from.
+  cmp -s "$V/app/obj/Release/net10.0/$RID/dotcl-r2r/il/dotcl.core.dll" "$V/$round/dotclassets/dotcl.core" \
+    || stale="$stale publish-input"
+  if [ -f "$V/mark" ]; then
+    [ -z "$(find "$V/app/obj/Release" -name dotcl.core -path '*dotcl-r2r/dotcl.core' ! -newer "$V/mark" 2>/dev/null)" ] \
+      || stale="$stale published-image"
+  fi
+  # Everything that was removed has been copied again.
+  (cd "$V/$round/dotclassets" && find contrib -type f) | while read -r f; do
+    cmp -s "$V/$round/dotclassets/$f" "$V/app/bin/Debug/net10.0/$f" || echo "output:$f"
+    [ -f "$V/pub/$f" ] || echo "publish:$f"
+  done > "$WORK/version-missing.txt"
+  [ -s "$WORK/version-missing.txt" ] && stale="$stale $(head -3 "$WORK/version-missing.txt" | tr '\n' ' ')"
+  for f in dotcl.core dotcl-fasl/dotcl.core DotCL.Runtime.dll; do
+    [ -f "$V/pub/$f" ] || stale="$stale publish:$f"
+  done
+  # A runtime assembly left by another version, dated so that the SDK keeps it.
+  if [ -f "$V/runtime.saved" ]; then
+    cmp -s "$V/pub/DotCL.Runtime.dll" "$V/runtime.saved" || stale="$stale publish:runtime-assembly"
+  else
+    cp "$V/pub/DotCL.Runtime.dll" "$V/runtime.saved"
+  fi
+  printf 'other' >> "$V/pub/DotCL.Runtime.dll"
+  touch -t 203001010000 "$V/pub/DotCL.Runtime.dll"
+  if [ -z "$stale" ]; then
+    echo "  PASS: package '$round' is what the output and the publish hold"
+  else
+    note "after building against package '$round', another version's files remain:$stale"
+  fi
+  out="$(r2r_run_exe "$V/pub/pcbver")"
+  case "$out" in
+    *'result: "abab"'*) ;;
+    *) note "the application built against package '$round' does not run"; echo "$out" | head -5 ;;
+  esac
+  sleep 1; touch "$V/mark"; sleep 1
+done
+# With the same package a build leaves the copies alone (a running program can
+# be holding them).
+echo local >> "$V/app/bin/Debug/net10.0/contrib/pcb-version.txt"
+echo local >> "$V/pub/contrib/pcb-version.txt"
+cp "$V/runtime.saved" "$V/pub/DotCL.Runtime.dll"
+if dotnet build "$(win "$V/app/verapp.csproj")" -c Debug --nologo "-p:PcbPkg=$(win "$V/one")" > "$WORK/version-same.log" 2>&1 \
+   && dotnet publish "$(win "$V/app/verapp.csproj")" -c Release -r "$RID" --self-contained false \
+        -p:PublishReadyToRun=true -p:DotclPublishAllContribs=true --nologo "-p:PcbPkg=$(win "$V/one")" -o "$(win "$V/pub")" >> "$WORK/version-same.log" 2>&1 \
+   && grep -q local "$V/app/bin/Debug/net10.0/contrib/pcb-version.txt" \
+   && grep -q local "$V/pub/contrib/pcb-version.txt"; then
+  echo "  PASS: a build and a publish with the same package do not rewrite what is there"
+else
+  note "a build or publish with the same package rewrote what was there"
 fi
 
 if [ "$fail" -eq 0 ]; then

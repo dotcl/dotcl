@@ -55,6 +55,20 @@ public static partial class Runtime
     };
 
     /// <summary>Render a function format control on a string stream; null if it signals.</summary>
+    /// <summary>Render a function format control on a string stream, as the report of a condition being
+    /// printed: an error the function signals is the printer's error, as in (FORMAT NIL FN ...), and
+    /// is not turned into the default report.</summary>
+    internal static string RenderFormatControlFunctionStrict(LispFunction fn, LispObject[] formatArgs)
+    {
+        var sw = new System.IO.StringWriter();
+        var stream = new LispStringOutputStream(sw);
+        var callArgs = new LispObject[formatArgs.Length + 1];
+        callArgs[0] = stream;
+        Array.Copy(formatArgs, 0, callArgs, 1, formatArgs.Length);
+        fn.Invoke(callArgs);
+        return stream.GetString();
+    }
+
     internal static string? RenderFormatControlFunction(LispFunction fn, LispObject[] formatArgs)
     {
         var sw = new System.IO.StringWriter();
@@ -69,16 +83,38 @@ public static partial class Runtime
     public static LispObject LispErrorFormat(LispObject[] args)
         => throw ConditionSystem.ErrorExit(ErrorCondition(args));
 
+    private static string RenderErrorCondition(string fmtText, LispObject[] args)
+    {
+        if (fmtText == "~A" && args.Length == 2 && args[1] is LispString sa) return sa.Value;
+        if (fmtText.IndexOf('~') < 0) return fmtText;
+        if (TryFormatSimpleString(fmtText, args, 1, args.Length - 1) is string fastText)
+            return fastText;
+        try { return ((LispString)Format(Nil.Instance, args)).Value; }
+        catch { return fmtText; }
+    }
+
     /// <summary>The condition (ERROR datum . arguments) signals.</summary>
     private static LispCondition ErrorCondition(LispObject[] args)
     {
         if (args.Length == 0)
             return new LispError("Unknown error");
-        // (error condition-object): pass through
+        // (error condition-object): pass through, but CLHS ERROR forbids extra arguments.
         if (args[0] is LispCondition cond)
+        {
+            if (args.Length > 1)
+                throw new LispErrorException(new LispTypeError(
+                    "ERROR: extra arguments with condition object",
+                    Runtime.List(args.SubArray(1)), Startup.Sym("NULL")));
             return cond;
+        }
         if (args[0] is LispInstance errInst)
+        {
+            if (args.Length > 1)
+                throw new LispErrorException(new LispTypeError(
+                    "ERROR: extra arguments with condition object",
+                    Runtime.List(args.SubArray(1)), Startup.Sym("NULL")));
             return new LispInstanceCondition(errInst);
+        }
         // (error <.NET exception object>): throw it. The condition keeps the CLR exception
         // and its type, so dotnet:exception-typep / dotnet:handler-bind see it as if a .NET
         // call had thrown it, and (error (dotnet:exception-object c)) rethrows a caught one.
@@ -109,13 +145,20 @@ public static partial class Runtime
                 $"{args[0]} is not a condition designator", args[0],
                 List(Startup.Sym("OR"), Startup.Sym("STRING"), Startup.Sym("FUNCTION"),
                      Startup.Sym("SYMBOL"), Startup.Sym("CONDITION"))));
-        string message;
-        try { message = ((LispString)Format(Nil.Instance, args)).Value; }
-        catch { message = fmtText; }
-        var err = new LispError(message);
+        LispError err;
+        if (fmtText.IndexOf('~') < 0)
+            err = new LispError(fmtText);
+        else if (fmtText == "~A" && args.Length == 2 && args[1] is LispString sa)
+            err = new LispError(sa.Value);
+        else
+            err = new LispError(() => RenderErrorCondition(fmtText, args));
+        err.RawFormatArgs = args;
         err.ConditionTypeName = "SIMPLE-ERROR";
         err.FormatControl = args[0];
-        err.FormatArguments = Runtime.List(args.SubArray(1));
+        LispObject formatArgs = Nil.Instance;
+        for (int i = args.Length - 1; i >= 1; i--)
+            formatArgs = new Cons(args[i], formatArgs);
+        err.FormatArguments = formatArgs;
         return err;
     }
 
@@ -240,6 +283,11 @@ public static partial class Runtime
     {
         if (args.Length == 0)
             return ConditionSystem.Signal(new LispCondition("Unknown signal"));
+        // As for ERROR and WARN: a condition object takes no arguments (SBCL signals a TYPE-ERROR too).
+        if (args.Length > 1 && args[0] is LispCondition or LispInstance)
+            throw new LispErrorException(new LispTypeError(
+                "SIGNAL: extra arguments with condition object",
+                Runtime.List(args.SubArray(1)), Startup.Sym("NULL")));
         if (args[0] is LispCondition c)
             return ConditionSystem.Signal(c);
         if (args[0] is LispInstance inst)
@@ -352,7 +400,7 @@ public static partial class Runtime
                 return FindIntersectionConditionType(types);
             }
         }
-        throw new LispErrorException(new LispTypeError("MAKE-CONDITION: cannot resolve compound type", typeSpec));
+        throw new LispErrorException(new LispTypeError("MAKE-CONDITION: cannot resolve compound type", typeSpec, TypeSpecifierType()));
     }
 
     private static Symbol FindIntersectionConditionType(System.Collections.Generic.List<Symbol> types)
@@ -635,9 +683,11 @@ public static partial class Runtime
                 var datum = args[1];
                 var restArgs = args.Length > 2 ? args.SubArray(2) : Array.Empty<LispObject>();
 
-                // Same construction and validation as ERROR.
-                var condition = ErrorCondition(
-                    new LispObject[] { datum }.Concat(restArgs).ToArray());
+                // CLHS CERROR: with a condition datum the arguments belong to the
+                // continue-format-control, not to the condition.
+                var condition = datum is LispCondition or LispInstance
+                    ? ErrorCondition(new LispObject[] { datum })
+                    : ErrorCondition(new LispObject[] { datum }.Concat(restArgs).ToArray());
 
                 var reportControl = continueFormatString;
                 var reportArgs = restArgs;

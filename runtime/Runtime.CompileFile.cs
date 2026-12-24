@@ -1168,7 +1168,7 @@ public static partial class Runtime
             // Read source, compile each form, and write instrList to .sil
             var source = ReadSourceText(inputPath, externalFormatArg, "COMPILE-FILE");
             var trackingReader = new PositionTrackingReader(new StringReader(source));
-            var reader = new Reader(trackingReader) { LineSource = source };
+            var reader = new Reader(trackingReader) { LineSource = source, SourceName = inputPath };
             var compileStream = new LispStringInputStream(trackingReader, 0, source, source.Length);
             if (LispStringInputStream.Utf8Preamble(inputPath) is int compilePre && compilePre >= 0)
                 compileStream.ReportFileBytes(compilePre);
@@ -1405,6 +1405,14 @@ public static partial class Runtime
                     }
                     catch (CompileFileReadAbort abort)
                     {
+                        // The handler above took the error first, so no handler outside
+                        // COMPILE-FILE has seen it. Tell them, as SBCL's INPUT-ERROR-IN-COMPILE-FILE
+                        // does, so a tool (SLIME's compiler notes) can report it. The cluster is
+                        // left first: it would catch the error again.
+                        HandlerClusterStack.PopCluster();
+                        readCluster = Array.Empty<HandlerBinding>();
+                        try { HandlerClusterStack.SignalToHandlers(abort.Condition); }
+                        finally { HandlerClusterStack.PushCluster(readCluster); }
                         var ew = GetTextWriter(DynamicBindings.Get(Startup.Sym("*ERROR-OUTPUT*")));
                         ew.WriteLine();
                         ew.WriteLine("; caught ERROR:");

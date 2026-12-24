@@ -149,6 +149,14 @@ public static partial class Runtime
         CheckArgType(v, spec);
     }
 
+    /// <summary>The same check for a native double: a value in range is compared as it is, and boxed
+    /// only to report the failure.</summary>
+    public static void CheckArgDoubleRangeRaw(double v, double lo, double hi, LispObject spec)
+    {
+        if (v >= lo && v <= hi) return;
+        CheckArgType(DoubleFloat.Box(v), spec);
+    }
+
     static readonly ConditionalWeakTable<LispObject, TypeTest> ArgTypeTests = new();
 
     public static void CheckArgType(LispObject v, LispObject spec)
@@ -251,8 +259,20 @@ public static partial class Runtime
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static void CheckArgSimpleVector(LispObject v, LispObject spec, string et)
     {
+        // A LispString is always a simple vector of CHARACTER (TYPEP answers the same).
         if (!(v is LispVector lv && lv._dimensions == null && lv.IsSimple
-              && lv.ElementTypeName == et))
+              && lv.ElementTypeName == et)
+            && !(v is LispString && et == "CHARACTER"))
+            CheckArgType(v, spec);
+    }
+
+    /// <summary>The argument check of a parameter declared (ARRAY et (*)) or (VECTOR et): a one-dimensional
+    /// array, simple or not, whose element type name is ET. Anything else is decided by CheckArgType.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static void CheckArgVector1(LispObject v, LispObject spec, string et)
+    {
+        if (!(v is LispVector lv && lv._dimensions == null && lv.ElementTypeName == et)
+            && !(v is LispString && et == "CHARACTER"))
             CheckArgType(v, spec);
     }
 
@@ -260,7 +280,8 @@ public static partial class Runtime
     public static void CheckArgSimpleVectorN(LispObject v, LispObject spec, string et, int length)
     {
         if (!(v is LispVector lv && lv._dimensions == null && lv.IsSimple
-              && lv.Length == length && lv.ElementTypeName == et))
+              && lv.Length == length && lv.ElementTypeName == et)
+            && !(v is LispString ls && ls.Length == length && et == "CHARACTER"))
             CheckArgType(v, spec);
     }
 

@@ -138,22 +138,27 @@
             (:dup) (:call "ControlFlowFilters.IsExitToken") (:brfalse ,ok)
             (:declare-local ,tok "LispObject")
             (:stloc ,tok)
+            ;; A block of this frame the token names is left first: the token of a function
+            ;; whose own body holds the call and the block (a block of the same name as
+            ;; one outside, say) must not be handed on past the block it names, where the
+            ;; function's caller has nothing to match it with. The entries are looked at one
+            ;; by one, innermost first, up to the body block of the function when this is one:
+            ;; a same-named block further out is a different block.
+            ,@(unless *in-finally-block*
+                (loop for e in (cstate-block-tags)
+                      until (and pf (eq e pf))
+                      when (and (car e) (member (car e) (cdr info)) (fourth (cdr e)))
+                        append (let ((next (gen-label "XNEXT")))
+                                 `((:ldloc ,tok) (:ldloc ,(first (cdr e)))
+                                   (:call "ControlFlowFilters.TokenTagIs")
+                                   (:brfalse ,next)
+                                   (:ldloc ,tok) (:call "ControlFlowFilters.TokenValue")
+                                   (:stloc ,(fourth (cdr e)))
+                                   (:leave ,(fifth (cdr e)))
+                                   (:label ,next)))))
             ,@(cond
                 (pf `((:ldloc ,tok) (:stloc ,(fourth (cdr pf))) (:leave ,(fifth (cdr pf)))))
-                (t (append
-                    (unless *in-finally-block*
-                      (loop for b in (cdr info)
-                            for e = (assoc b (cstate-block-tags))
-                            when (and e (fourth (cdr e)))
-                              append (let ((next (gen-label "XNEXT")))
-                                       `((:ldloc ,tok) (:ldloc ,(first (cdr e)))
-                                         (:call "ControlFlowFilters.TokenTagIs")
-                                         (:brfalse ,next)
-                                         (:ldloc ,tok) (:call "ControlFlowFilters.TokenValue")
-                                         (:stloc ,(fourth (cdr e)))
-                                         (:leave ,(fifth (cdr e)))
-                                         (:label ,next)))))
-                    `((:ldloc ,tok) (:call "ControlFlowFilters.TokenException") (:throw)))))
+                (t `((:ldloc ,tok) (:call "ControlFlowFilters.TokenException") (:throw))))
             (:label ,ok))))))
 
 (defun %compile-unknown-block-error (name &optional (what "return for unknown block") (op "RETURN-FROM"))
@@ -172,6 +177,16 @@
              :format-control "Execution of a form compiled with errors.~%Form:~%  (~A ~A)~%Compile-time error:~%  ~A"
              :format-arguments (list ,op ',name ,text)))))
 
+(defun %exit-by-leave-p (entry kind)
+  "True when a RETURN-FROM (KIND :BLOCK) or GO (KIND :GO) to ENTRY may leave to the target: outside
+   an UNWIND-PROTECT cleanup, or when the block / tagbody was established inside the cleanup being
+   compiled, so that its label lies in the same finally handler (leaving out of a finally is what a
+   .NET exception is needed for; leaving to a label inside it is not). *IN-FINALLY-BLOCK* holds the
+   block tags and the go tags in force where the cleanup began."
+  (or (not *in-finally-block*)
+      (not (member entry (if (eq kind :block) (car *in-finally-block*) (cdr *in-finally-block*))
+                   :test (function eq)))))
+
 (defun compile-return-from (name value-expr)
   "Compile (return-from name value).
    Local return (same compilation unit, not in finally block) uses leave.
@@ -183,13 +198,22 @@
     ;; HANDLER-CASE of the same toplevel form still sees it.
     (unless entry
       (return-from compile-return-from (%compile-unknown-block-error name)))
+    ;; A block compiled for a raw int64 result (%COMPILE-BLOCK-LONG-RETURNS): a local exit stores
+    ;; the value raw; any other exit gives the attempt up.
+    (when (eq (ninth (cdr entry)) :long)
+      (return-from compile-return-from
+        (if (and value-expr (fourth (cdr entry)) (%exit-by-leave-p entry :block))
+            `(,@(compile-long-tail-form value-expr)
+              (:stloc ,(fourth (cdr entry)))
+              (:leave ,(fifth (cdr entry))))
+            (throw (tenth (cdr entry)) :long-block-aborted))))
     (let ((tag-key (first (cdr entry)))
           (local-result-key (fourth (cdr entry)))
           (local-end-label (fifth (cdr entry))))
       (let ((needs-catch (sixth (cdr entry))))
         ;; value-expr's multiple values become the block's return values;
         ;; preserve MvReturn wrapping so the block's caller sees MV.
-        (if (and local-result-key (not *in-finally-block*))
+        (if (and local-result-key (%exit-by-leave-p entry :block))
             ;; Local return: store result and leave to block end
             `(,@(%reset-before-neutral
                  (if value-expr
@@ -270,6 +294,24 @@
                        ("LispFunction.Invoke4" . "ThrowReturn.Call4S"))
                      :test #'equal)))))
 
+(defun %quoted-constant-tag (expr)
+  "Whether EXPR is a quoted constant, and its value when it is."
+  (if (and (consp expr) (eq (car expr) 'quote)
+           (consp (cdr expr)) (null (cddr expr)))
+      (values t (cadr expr))
+      (values nil nil)))
+
+(defun %local-catch-jump (tag-expr)
+  "The catch frame a THROW of the quoted constant TAG-EXPR branches to, or NIL."
+  (when (not *in-finally-block*)
+    (multiple-value-bind (constant-p tag) (%quoted-constant-tag tag-expr)
+      (when constant-p
+        (find-if (lambda (frame)
+                   (and (symbolp tag)
+                        (eq (first frame) tag)
+                        (eql (fifth frame) *unknown-call-serial*)))
+                 (cstate-catch-tags))))))
+
 (defun compile-catch (tag-expr body)
   "Compile (catch tag body...).
    Uses try/filter/finally for CatchThrowException with EQ tag matching.
@@ -288,11 +330,31 @@
          (result-key (gen-local "CRES"))
          (end-label (gen-label "CEND"))
          (ex-key (gen-local "CEX"))
+         (quoted (multiple-value-list (%quoted-constant-tag tag-expr)))
+         (frame (and (first quoted)
+                     (list (second quoted) tag-key result-key end-label
+                           *unknown-call-serial*)))
          ;; Body in MV-propagating position: catch returns body's values (CL spec).
          (body-instrs (let ((*in-tail-position* nil) (*in-mv-context* t)
-                            (*throw-return-forward* nil))
+                            (*throw-return-forward* nil)
+                            ;; A CATCH whose tag is not a constant may catch any tag, so
+                            ;; no THROW inside it may jump to a CATCH outside it.
+                            (*cstate* (cond (frame
+                                             (cstate-with *cstate* +cs-catch-tags+
+                                               (cons frame (cstate-catch-tags))))
+                                            ((cstate-catch-tags)
+                                             (cstate-with *cstate* +cs-catch-tags+ nil))
+                                            (t *cstate*))))
                         (compile-progn body)))
          (call (%throw-return-call body-instrs))
+         ;; A self-call of a typed entry that returns an object is armed the same way: the callee claims
+         ;; the CATCH (its THROW leaves the method by returning, see ThrowReturn.ArmTyped).
+         (typed-arm (and (not call)
+                         (equal (car (last body-instrs)) (quote (:call-typed-self)))
+                         (cstate-typed-self)
+                         (eq (car (third (cstate-typed-self))) :object)
+                         (cstate-throw-return)
+                         (not *in-finally-block*)))
          (state-key (gen-local "CST")))
     `((:declare-local ,tag-key "LispObject")
       ;; The tag is one value: the first of several, NIL for none (CLHS 3.1.7).
@@ -308,7 +370,10 @@
       (:begin-exception-block)
       ,@(if call
             `(,@(butlast body-instrs) (:ldloc ,state-key) (:call ,call))
-            body-instrs)
+            (if typed-arm
+                `(,@(butlast body-instrs) (:ldarg 0) (:ldloc ,state-key) (:call "ThrowReturn.ArmTyped")
+                  (:call-typed-self) (:ldloc ,state-key) (:call "ThrowReturn.FinishTyped"))
+                body-instrs))
       (:stloc ,result-key)
       (:leave ,end-label)
       ;; Filter: exception on the stack, answer 1 (mine) / 0 (keep unwinding).
@@ -341,34 +406,41 @@
    Converting it later -- at the EVAL or LOAD boundary -- is too late for a
    HANDLER-CASE around the THROW, and where no boundary did it the .NET exception
    left the process."
-  (let ((tag-key (gen-local "TTAG"))
-        (res-key (gen-local "TRES")))
-    `((:declare-local ,tag-key "LispObject")
-      (:declare-local ,res-key "LispObject")
-      ,@(let ((*in-tail-position* nil) (*in-mv-context* nil))
-          (compile-expr tag-expr))
-      (:stloc ,tag-key)
-      ;; result-expr's multiple values become the catch's return values
-      ;; regardless of where the throw form sits (CLHS 5.2); preserve
-      ;; MvReturn wrapping like return-from does. This must not depend on
-      ;; the ambient MV context of the position the throw appears in.
-      ,@(let ((*in-tail-position* nil) (*in-mv-context* t))
-          (compile-expr result-expr))
-      (:stloc ,res-key)
-      ,@(let ((tr (and (not *in-finally-block*) (cstate-throw-return))))
-          (when tr
-            (destructuring-bind (claim-key exit-label value-key used state-key) tr
-              (setf (car used) t)
-              (let ((throw-label (gen-label "TTHROW")))
-                `((:ldloc ,tag-key) (:ldloc ,claim-key) (:ldloc ,state-key)
-                  (:call "ThrowReturn.CanReturnS")
-                  (:brfalse ,throw-label)
-                  (:ldloc ,res-key) (:stloc ,value-key)
-                  (:leave ,exit-label)
-                  (:label ,throw-label))))))
-      (:ldloc ,tag-key) (:ldloc ,res-key)
-      (:call "Runtime.MakeCatchThrow")
-      (:throw))))
+  (let ((frame (%local-catch-jump tag-expr)))
+    (if frame
+        ;; Constant tag, no call between: leave to the CATCH end (cleanups run).
+        `(,@(let ((*in-tail-position* nil) (*in-mv-context* t))
+              (compile-expr result-expr))
+          (:stloc ,(third frame))
+          (:leave ,(fourth frame)))
+        (let ((tag-key (gen-local "TTAG"))
+              (res-key (gen-local "TRES")))
+          `((:declare-local ,tag-key "LispObject")
+            (:declare-local ,res-key "LispObject")
+            ,@(let ((*in-tail-position* nil) (*in-mv-context* nil))
+                (compile-expr tag-expr))
+            (:stloc ,tag-key)
+            ;; result-expr's multiple values become the catch's return values
+            ;; regardless of where the throw form sits (CLHS 5.2); preserve
+            ;; MvReturn wrapping like return-from does. This must not depend on
+            ;; the ambient MV context of the position the throw appears in.
+            ,@(let ((*in-tail-position* nil) (*in-mv-context* t))
+                (compile-expr result-expr))
+            (:stloc ,res-key)
+            ,@(let ((tr (and (not *in-finally-block*) (cstate-throw-return))))
+                (when tr
+                  (destructuring-bind (claim-key exit-label value-key used state-key) tr
+                    (setf (car used) t)
+                    (let ((throw-label (gen-label "TTHROW")))
+                      `((:ldloc ,tag-key) (:ldloc ,claim-key) (:ldloc ,state-key)
+                        (:call "ThrowReturn.CanReturnS")
+                        (:brfalse ,throw-label)
+                        (:ldloc ,res-key) (:stloc ,value-key)
+                        (:leave ,exit-label)
+                        (:label ,throw-label))))))
+            (:ldloc ,tag-key) (:ldloc ,res-key)
+            (:call "Runtime.MakeCatchThrow")
+            (:throw))))))
 
 ;;; ============================================================
 ;;; tagbody / go
@@ -455,6 +527,50 @@ leave a protected region, and balance means the GO is not inside one."
                     (equal last-ins '(:pop)))
             (second (car mine))))))))
 
+(defun %narrow-induction-forms (forms)
+  "FORMS, the forms of a TAGBODY, with the body statements of a plain counting loop wrapped in
+   (%NARROW-INT-RANGE VAR LO HI STATEMENT...), or NIL when FORMS is not one or nothing is gained.
+   The loop has the shape the counting macros make: TAG (IF|WHEN (<cmp> VAR LIMIT) EXIT...) BODY...
+   (SETQ VAR step) (GO TAG) [END-TAG]. Inside BODY the variable has not taken its last step: it is
+   below the limit (or at most the limit, for an inclusive loop). The range the declaration gives VAR
+   also covers the value that last step leaves, which only the exit test reads, so the statements
+   are compiled with the narrower range: (1+ VAR) is then a fixnum. Not when the body assigns VAR or a
+   closure captures it, or the exit forms read it (they see the value past the limit)."
+  (when (and (boundp '*cstate*) (consp forms) (consp (cdr forms)))
+    (destructuring-bind (tag test &rest rest) forms
+      (let* ((end (car (last rest)))
+             (rest (if (and end (atom end)) (butlast rest) rest))
+             (n (length rest))
+             (step (and (>= n 2) (nth (- n 2) rest)))
+             (go (and (>= n 2) (nth (- n 1) rest)))
+             (body (and (>= n 3) (subseq rest 0 (- n 2))))
+             (cmp (and (consp test) (member (car test) '(if when)) (consp (cdr test)) (cadr test)))
+             (var (and (consp cmp) (member (car cmp) '(>= > <= <)) (= (length cmp) 3) (cadr cmp))))
+        (when (and tag (atom tag) var (symbolp var) (not (keywordp var))
+                   (every #'consp body)
+                   (consp step) (eq (car step) 'setq) (= (length step) 3) (eq (second step) var)
+                   (%induction-step-value-p (third step) var)
+                   (equal go (list 'go tag))
+                   (not (boxed-var-p var))
+                   (lookup-local var))
+          (let ((ri (small-int-local-range var))
+                (rl (let ((limit (caddr cmp))) (and (or (integerp limit) (and (symbolp limit) limit))
+                                                    (expr-int-range limit)))))
+            (when (and (consp ri) (consp rl)
+                       (not (%form-references-p (cons 'progn (cddr test)) var))
+                       (multiple-value-bind (mutated captured)
+                           (find-mutated-and-captured-vars body (list (var-name var)))
+                         (and (null mutated) (null captured))))
+              (let ((lo (car ri)) (hi (cdr ri)))
+                (ecase (car cmp)
+                  (>= (setf hi (min hi (1- (cdr rl)))))
+                  (>  (setf hi (min hi (cdr rl))))
+                  (<= (setf lo (max lo (1+ (car rl)))))
+                  (<  (setf lo (max lo (car rl)))))
+                (when (and (<= lo hi) (or (/= lo (car ri)) (/= hi (cdr ri))))
+                  `(,tag ,test (%narrow-int-range ,var ,lo ,hi ,@body)
+                    ,step ,go ,@(and end (atom end) (list end))))))))))))
+
 (defun compile-tagbody (forms)
   (let ((cand *bounded-loop-candidate*)
         (*bounded-loop-candidate* nil))
@@ -462,7 +578,7 @@ leave a protected region, and balance means the GO is not inside one."
              (eq forms (cdr (first cand)))
              (%compile-bounded-loop forms (second cand) (third cand) (fourth cand)
                                     (fifth cand) (sixth cand)))
-        (%compile-tagbody forms nil))))
+        (%compile-tagbody (or (%narrow-induction-forms forms) forms) nil))))
 
 (defun %bounded-loop-body (forms var limit inclusive)
   "The forms of the counting loop FORMS between its end test and its step, when
@@ -788,7 +904,7 @@ leave a protected region, and balance means the GO is not inside one."
       ;; Any go makes the target tagbody a potential loop -> it places an
       ;; interrupt safepoint on its dispatch label (see compile-tagbody).
       (when has-go (setf (car has-go) t))
-      (if (and local-index-key (not *in-finally-block*))
+      (if (and local-index-key (%exit-by-leave-p entry :go))
           ;; Local go, left as a placeholder for the target COMPILE-TAGBODY to
           ;; lower. It has three lowerings -- a plain branch when the tagbody
           ;; turns out to be a simple loop, a LEAVE to the tag when no
@@ -836,6 +952,15 @@ leave a protected region, and balance means the GO is not inside one."
     ,@(if mode-p (%mv-mode-push) '((:ldc-i4 -1)))
     (:call "MultipleValues.RestoreValues")))
 
+(defun %held-primary-skip (result-key skip-label)
+  "Instructions that jump to SKIP-LABEL when the caller of this body asked for the primary value only (value mode
+   PRIMARY) and the form's value is a plain object: there are no values to hold, and the cleanup then publishes
+   nothing but the single-value state (MultipleValues.ResetOnExit). An MvReturn is held as before."
+  (let ((hold (gen-label "UPHOLD")))
+    `((:ldloc ,result-key) (:call "MultipleValues.IsMvReturn") (:brtrue ,hold)
+      ,@(%mv-mode-push) (:ldc-i4 ,+mv-mode-primary+) (:beq ,skip-label)
+      (:label ,hold))))
+
 (defun compile-unwind-protect (protected-form cleanup-forms)
   "Compile (unwind-protect protected cleanup...).
    Holds the protected form's values across the cleanup (MultipleValues.HoldValues)
@@ -843,6 +968,9 @@ leave a protected region, and balance means the GO is not inside one."
   (let ((result-key (gen-local "UPRES"))
         (held-key (gen-local "UPHELD"))
         (normal-label (gen-label "UPNORM"))
+        (skip-label (gen-label "UPSKIP"))
+        (full-label (gen-label "UPFULL"))
+        (done-label (gen-label "UPDONE"))
         (mode-p (%held-values-mode-p)))
     `((:declare-local ,result-key "LispObject")
       (:declare-local ,held-key "MvHeld")
@@ -854,14 +982,23 @@ leave a protected region, and balance means the GO is not inside one."
       ;; elimination in the assembler can handle it cleanly.
       (:label ,normal-label)
       (:stloc ,result-key)
+      ,@(when mode-p (%held-primary-skip result-key skip-label))
       (:ldloc ,result-key) (:call "MultipleValues.HoldValues") (:stloc ,held-key)
+      ,@(when mode-p `((:label ,skip-label)))
       (:begin-finally-block)
       ,@(let ((*in-tail-position* nil)
-              (*in-finally-block* t))
+              (*in-finally-block* (cons (cstate-block-tags) (cstate-go-tags))))
            (loop for form in cleanup-forms
                  append (compile-and-pop form)))
       (:end-exception-block)
-      ,@(%held-values-restore held-key result-key mode-p))))
+      ,@(if mode-p
+            `((:ldloc ,result-key) (:call "MultipleValues.IsMvReturn") (:brtrue ,full-label)
+              ,@(%mv-mode-push) (:ldc-i4 ,+mv-mode-primary+) (:bne ,full-label)
+              (:call "MultipleValues.ResetOnExit") (:ldloc ,result-key) (:br ,done-label)
+              (:label ,full-label)
+              ,@(%held-values-restore held-key result-key mode-p)
+              (:label ,done-label))
+            (%held-values-restore held-key result-key mode-p)))))
 
 (defun compile-multiple-value-prog1 (first-form rest-forms)
   (cond
@@ -955,7 +1092,22 @@ leave a protected region, and balance means the GO is not inside one."
       (:newarr "HandlerBinding")
       ,@(loop for (type-spec var handler-body) in parsed
               for i from 0
+              ;; The name of the site's memo cell, taken from the label counter, which is
+              ;; bound per top level form: the compiled output of a form then depends on
+              ;; that form alone, not on how many gensyms the process made before it (a
+              ;; global gensym counter put it in the name, and two builds of one tree
+              ;; differed). The cell is looked up in the assembler of one method body, so
+              ;; the name only has to differ from the other sites of that body.
+              for memo = (symbol-name (gen-label "HCB"))
+              for have = (gen-label "HCBHAVE")
               append `((:dup) (:ldc-i4 ,i)
+                        ;; The binding of a clause (type specifier, clause index) never changes: the
+                        ;; first entry through this site makes it and the others reuse it, so an entry
+                        ;; allocates the cluster array and nothing per clause.
+                        (:site-memo-load ,memo)
+                        (:castclass "HandlerBinding")
+                        (:dup) (:brtrue ,have)
+                        (:pop)
                         ;; Type specifier (symbol/class name, or compound list literal)
                         ,@(%handler-type-spec-load type-spec)
                         ;; The clause is identified by (cluster, index); the binding
@@ -963,6 +1115,8 @@ leave a protected region, and balance means the GO is not inside one."
                         ;; handler function per clause.
                         (:ldc-i4 ,i)
                         (:newobj "HandlerBindingHcCluster")
+                        (:dup) (:site-memo-store ,memo)
+                        (:label ,have)
                         (:stelem-ref)))
       (:dup) (:stloc ,specs-key)
       (:call "HandlerClusterStack.PushCluster")
@@ -1118,7 +1272,8 @@ leave a protected region, and balance means the GO is not inside one."
                                  (when rest-param (list rest-param))))
              (param-names (mapcar #'var-name all-params))
              (local-keys (gen-param-local-keys all-params))
-             (needs-boxing (params-needs-boxing effective-body all-params))
+             (needs-boxing (params-needs-boxing effective-body all-params
+                                                 (%default-forms optional key)))
              (*cstate* (cstate-with *cstate*
                          +cs-locals+ (append local-keys (cstate-locals))
                          +cs-boxed-vars+
@@ -1247,13 +1402,9 @@ leave a protected region, and balance means the GO is not inside one."
       (:declare-local ,args-key "LispObject[]")
       (:declare-local ,exobj-key "Object")
       (:declare-local ,ri-key "Int32")
-      ;; Create a tag object for each restart
-      (:declare-local ,tags-key "Object[]")
-      (:ldc-i4 ,(length parsed))
-      (:newarr "Object")
-      ,@(loop for i from 0 below (length parsed)
-              append `((:dup) (:ldc-i4 ,i) (:newobj "Object") (:stelem-ref)))
-      (:stloc ,tags-key)
+      ;; No tag objects: a restart is its own tag (a null tag means so to LispRestart), and the filter
+      ;; reads them from the cluster array kept in this local.
+      (:declare-local ,tags-key "LispRestart[]")
       ;; Build LispRestart[] array and push cluster
       (:ldc-i4 ,(length parsed))
       (:newarr "LispRestart")
@@ -1265,7 +1416,7 @@ leave a protected region, and balance means the GO is not inside one."
                        ,@(if (stringp report)
                              `((:ldstr ,report))
                              `((:ldnull)))  ;; description
-                       (:ldloc ,tags-key) (:ldc-i4 ,i) (:ldelem-ref)  ;; tag
+                       (:ldnull)        ;; tag: the restart itself
                        (:ldc-i4 0)      ;; isBindRestart = false
                        (:newobj "LispRestart")
                        ;; Set NameSymbol to original symbol
@@ -1302,6 +1453,7 @@ leave a protected region, and balance means the GO is not inside one."
                                (:callvirt "LispRestart.set_TestFunction"))
                              nil)
                        (:stelem-ref)))
+      (:dup) (:stloc ,tags-key)
       (:call "RestartClusterStack.PushCluster")
       ;; try-catch for body + RestartInvocationException
       (:begin-exception-block)
@@ -1335,7 +1487,7 @@ leave a protected region, and balance means the GO is not inside one."
       (:stloc ,exobj-key) (:ldloc ,exobj-key)
       (:call "ControlFlowFilters.Transfer")
       (:ldloc ,tags-key)
-      (:call "ControlFlowFilters.RestartCaseTag")
+      (:call "ControlFlowFilters.RestartCaseCluster")
       (:stloc ,ri-key)
       (:ldloc ,ri-key) (:ldc-i4 -1) (:cgt)
       (:begin-filter-handler)
@@ -1467,25 +1619,32 @@ leave a protected region, and balance means the GO is not inside one."
 
 (defun compile-handler-bind (bindings body)
   "Compile (handler-bind ((type handler-fn) ...) body...).
-   Creates HandlerBinding[] array, pushes cluster, body in try/finally with PopCluster."
+   The HandlerBinding[] cluster is made once per frame and kept in a local: re-entering the form
+   (a loop around it) installs each binding in the same array and objects, and only a binding whose
+   handler or type differs is rewritten. Pushes the cluster, body in try/finally with PopCluster."
   (let* ((n (length bindings))
-         (result-key (gen-local "HBRES")))
-    `(;; Build HandlerBinding[] array
+         (cluster-key (gen-local "HBCLUSTER"))
+         (have (gen-label "HBHAVE"))
+         (result-key (gen-local "HBRES"))
+         (compiled
+           (loop for binding in bindings
+                 for i from 0
+                 append `((:ldloc ,cluster-key) (:ldc-i4 ,i)
+                          ;; type specifier as symbol
+                          ,@(compile-quoted (car binding))
+                          ;; handler function
+                          ,@(compile-expr (cadr binding))
+                          (:call "Runtime.CoerceToFunction")
+                          (:call "HandlerClusterStack.SetBinding")))))
+    `((:declare-local ,cluster-key "HandlerBinding[]")
+      (:ldloc ,cluster-key)
+      (:brtrue ,have)
       (:ldc-i4 ,n)
       (:newarr "HandlerBinding")
-      ,@(loop for binding in bindings
-              for i from 0
-              append (let ((type-spec (car binding))
-                           (handler-form (cadr binding)))
-                       `((:dup) (:ldc-i4 ,i)
-                         ;; type specifier as symbol
-                         ,@(compile-quoted type-spec)
-                         ;; handler function
-                         ,@(compile-expr handler-form)
-                         (:call "Runtime.CoerceToFunction")
-                         (:newobj "HandlerBinding")
-                         (:stelem-ref))))
-      ;; PushCluster
+      (:stloc ,cluster-key)
+      (:label ,have)
+      ,@compiled
+      (:ldloc ,cluster-key)
       (:call "HandlerClusterStack.PushCluster")
       ;; try { try { body } catch(System.Exception) { wrap+signal+rethrow } } finally { PopCluster }
       (:declare-local ,result-key "LispObject")
@@ -1669,3 +1828,41 @@ leave a protected region, and balance means the GO is not inside one."
                         (:label ,else-label)
                         ,@(compile-cond (cdr clauses) tmp)
                         (:label ,end-label)))))))))
+
+(defun %compile-block-long-returns (expr)
+  "EXPR is (BLOCK NAME FORM...) whose value is wanted as a raw int64 and that RETURN-FROMs
+   name: instructions leaving the value on the stack as an Int64, or NIL when the block cannot
+   be compiled that way (a RETURN-FROM from a closure, from inside an UNWIND-PROTECT cleanup,
+   or without a value, or a closure holding the block's tag), and the caller compiles it as a
+   value. The block's result lives in an Int64 local; a local RETURN-FROM stores its value
+   there (left raw, see COMPILE-LONG-TAIL-FORM) and leaves to the end label, so the value is
+   never boxed. A value that is not a fixnum is the caller's declared type's error, the
+   same as for the fall-off-the-end value."
+  (let* ((name (cadr expr))
+         (tag-key (gen-local "BLTAG"))
+         (tag-var-sym (compiler-name-sym (block-tag-var-name name)))
+         (result-key (gen-local "BLRES"))
+         (end-label (gen-label "BLEND"))
+         (needs-catch (list nil))
+         (abort-tag (list '#:long-block))
+         (outcome
+           (catch abort-tag
+             (let* ((*lexical-decl-frames* (%push-decl-frame :block (list name) nil))
+                    (*cstate* (cstate-with *cstate*
+                                +cs-block-tags+
+                                (acons name (list tag-key result-key end-label result-key end-label
+                                                  needs-catch nil t :long abort-tag)
+                                       (cstate-block-tags))
+                                +cs-locals+ (acons tag-var-sym tag-key (cstate-locals))))
+                    (*inlining-stack* (inline-guard-stack name))
+                    (body-instrs (compile-progn-long-tail (cddr expr))))
+               ;; A closure took the tag, or a non-local RETURN-FROM was compiled: this
+               ;; block needs the exception protocol, which the Int64 result cannot use.
+               (if (or (car needs-catch) (sil-references-symbol-p body-instrs tag-key))
+                   :long-block-aborted
+                   `((:declare-local ,result-key "Int64")
+                     ,@body-instrs
+                     (:stloc ,result-key)
+                     (:label ,end-label)
+                     (:ldloc ,result-key)))))))
+    (if (eq outcome :long-block-aborted) nil outcome)))

@@ -206,6 +206,36 @@ public partial class CilAssembler
     /// <summary>A shell for SELFFRAMED links the function's own debugger frame
     /// around the body (see Function.SelfFramed.cs), so that callers reach it
     /// through the entry pointer instead of InvokeN's framed path.</summary>
+    /// <summary>The boxed entry of a native (all-long-parameter) function: (LispFunction self, LispObject a...) checks and unboxes
+    /// each argument and calls the native body, linking a frame of its own first when SELFFRAMED (as a typed shell does), so a
+    /// call through the boxed entry takes the entry-pointer path of InvokeN and not the caller-linked frame.</summary>
+    internal static void EmitNativeShell(ILGenerator il, string name, int n, MethodInfo native, bool selfFramed, bool unit)
+    {
+        LocalBuilder? fr = null;
+        if (selfFramed)
+        {
+            fr = il.DeclareLocal(typeof(LispFunction.Frame));
+            il.Emit(OpCodes.Ldloca, fr);
+            il.Emit(OpCodes.Ldstr, string.Intern(name));
+            if (unit) il.Emit(OpCodes.Ldarg_0);
+            for (int i = 1; i <= n; i++) il.Emit(OpCodes.Ldarg, i);
+            il.Emit(OpCodes.Call, (unit ? s_enterNU : s_enterN)[n]);
+        }
+        il.Emit(OpCodes.Ldarg_0);
+        for (int i = 1; i <= n; i++)
+        {
+            il.Emit(OpCodes.Ldarg, i);
+            il.Emit(OpCodes.Call, TypedArgLMI);
+        }
+        il.Emit(OpCodes.Call, native);
+        if (fr != null)
+        {
+            il.Emit(OpCodes.Ldloca, fr);
+            il.Emit(OpCodes.Call, s_leaveFrame);
+        }
+        il.Emit(OpCodes.Ret);
+    }
+
     internal static void EmitTypedShell(ILGenerator il, TypedForm f, MethodInfo typed,
                                         bool selfFramed = false, bool unit = false, MethodInfo? generic = null,
                                         MethodInfo? entryCheck = null)
@@ -418,7 +448,7 @@ public partial class CilAssembler
     // Calls that cannot signal, kept as they are in a leaf.
     static readonly HashSet<string> s_leafPureCalls = new()
     {
-        "Math.MinLong", "Math.MaxLong", "MultipleValues.Reset", "MultipleValues.PrimaryAlone",
+        "Math.MinLong", "Math.MaxLong", "MultipleValues.Reset", "MultipleValues.Values0", "MultipleValues.PrimaryAlone",
         "FloatLane.NonFiniteD", "FloatLane.NonFiniteS",
     };
 
@@ -490,7 +520,7 @@ public partial class CilAssembler
             else if (op == "CALL")
             {
                 var callee = GetString(Cadr(ic));
-                if (callee is not ("MultipleValues.Reset" or "MultipleValues.PrimaryAlone" or "Runtime.Car"
+                if (callee is not ("MultipleValues.Reset" or "MultipleValues.Values0" or "MultipleValues.PrimaryAlone" or "Runtime.Car"
                     or "MultipleValues.TakeMode" or "Runtime.CheckArgType" or "Runtime.IsTrueEq" or "Runtime.IsTrueEql" or "Runtime.Eq"
                     or "Runtime.Eql" or "Runtime.IsTruthy" or "Runtime.IsNotNil" or "Runtime.UnwrapMv")) return false;
             }
@@ -609,6 +639,30 @@ public partial class CilAssembler
     static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LispFunction, DynamicMethod>
         s_typedEntryOwners = new();
 
+    /// <summary>CALL-TYPED-ENTRY in a compiled-in library: the function and the raw arguments of SIG
+    /// are on the stack; box the raw ones and call the function's ordinary entry (a call the
+    /// library ABI redirects), leaving the object result.</summary>
+    private void EmitBoxedInvokeOfTypedCall(string sig)
+    {
+        int n = sig.Length - 2;
+        var temps = new LocalBuilder[n];
+        for (int i = n - 1; i >= 0; i--)
+        {
+            var t = sig[i] == 'D' ? typeof(double) : sig[i] == 'O' ? typeof(LispObject) : typeof(long);
+            temps[i] = _il.DeclareLocal(t);
+            _il.Emit(OpCodes.Stloc, temps[i]);
+        }
+        for (int i = 0; i < n; i++)
+        {
+            _il.Emit(OpCodes.Ldloc, temps[i]);
+            if (sig[i] == 'D') _il.Emit(OpCodes.Newobj, DoubleCtorTMI);
+            else if (sig[i] == 'L') _il.Emit(OpCodes.Call, FixnumMakeTMI);
+        }
+        var args = new System.Type[n];
+        for (int i = 0; i < n; i++) args[i] = typeof(LispObject);
+        _il.Emit(OpCodes.Callvirt, typeof(LispFunction).GetMethod("Invoke" + n, args)!);
+    }
+
     private void HandleDefmethodTyped(Cons instr)
     {
         var f = ParseTypedForm(instr);
@@ -676,6 +730,71 @@ public partial class CilAssembler
             fn.SetTypedFramedEntry(DynamicMethodEntry(entryDm), TypedEntrySig.Code(f.Sig));
         }
         FinishInMemoryDefmethod(fn, f.Name, f.Pkg, f.LambdaList, f.NoFrame, f.Body);
+    }
+
+    // A local function (LABELS / FLET) with a typed entry: as DEFMETHOD-TYPED,
+    // but the LispFunction is pushed for the binding instead of registered.
+    private void HandleMakeTypedFunctionDirect(Cons instr)
+    {
+        var f = ParseTypedForm(instr);
+        int n = f.ParamCount;
+
+        if (_faslMode && _faslTypeBuilder != null)
+        {
+            int faslId = Interlocked.Increment(ref _faslClosureCount);
+            FaslAssembler.EmitLocalTypedInto(_faslTypeBuilder, _il, _faslStructMap!, f, faslId);
+            return;
+        }
+
+        int before = _currentUnitDms?.Count ?? 0;
+        var typedDm = NewDm(f.Name + "_typed", TypedEntrySig.ReturnType(f.Sig),
+            TypedEntrySig.BodyParamTypes(f.Sig, f.SelfFree));
+        var innerAsm = new CilAssembler();
+        innerAsm._il = typedDm.GetILGenerator().ForLibrary();
+        innerAsm._typedSelfMethod = typedDm;
+        innerAsm.AssembleTypedBody(f);
+        var typedEntryDm = TypedEntryMethod(f, typedDm,
+            () => NewDm(f.Name + "_typedw", TypedEntrySig.ReturnType(f.Sig),
+                                    TypedEntrySig.ParamTypes(f.Sig)),
+            m => ((DynamicMethod)m).GetILGenerator().ForLibrary());
+
+        var shellTypes = new Type[n + 1];
+        shellTypes[0] = typeof(LispFunction);
+        for (int i = 0; i < n; i++) shellTypes[i + 1] = typeof(LispObject);
+        var shellDm = NewDm(f.Name + "_shell", typeof(LispObject), shellTypes);
+        bool selfFramed = CanSelfFrame(f.Name, n, f.NoFrame);
+        bool leaf = selfFramed && IsLeafSig(f.Sig) && IsTypedLeaf(f.Body);
+        DynamicMethod? entryDm = null;
+        if (CanTypedFrame(f.Name, n, f.NoFrame))
+        {
+            entryDm = NewDm(f.Name + "_tentry", TypedEntrySig.ReturnType(f.Sig),
+                TypedEntrySig.ParamTypes(f.Sig));
+            if (leaf) EmitLeafEntry(entryDm.GetILGenerator().ForLibrary(), f);
+            else EmitTypedFramedEntry(entryDm.GetILGenerator().ForLibrary(), f, typedDm);
+        }
+        if (leaf)
+        {
+            var framedDm = NewDm(f.Name + "_shellf", typeof(LispObject), shellTypes);
+            EmitTypedShell(framedDm.GetILGenerator().ForLibrary(), f, typedDm, selfFramed);
+            EmitLeafShell(shellDm.GetILGenerator().ForLibrary(), f, entryDm!, framedDm);
+        }
+        else EmitTypedShell(shellDm.GetILGenerator().ForLibrary(), f, typedDm, selfFramed);
+
+        var fn = BuildSelfDirectFunction(shellDm, f.Name, n);
+        if (selfFramed) fn.SetSelfFramedEntry(DynamicMethodEntry(shellDm), n);
+        if (leaf) fn.MarkLeafEntry(n);
+        fn.SetTypedEntry(((DynamicMethod)typedEntryDm).CreateDelegate(TypedEntrySig.DelegateType(f.Sig)),
+            TypedEntrySig.Code(f.Sig));
+        if (entryDm != null)
+        {
+            s_typedEntryOwners.Add(fn, entryDm);
+            var r = TypedArgRanges(f);
+            fn.SetTypedArgRanges(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+            fn.SetTypedFramedEntry(DynamicMethodEntry(entryDm), TypedEntrySig.Code(f.Sig));
+        }
+        if (f.LambdaList != null) fn.StoredLambdaList = InternLambdaList(f.LambdaList, null);
+        if (f.NoFrame) fn.SuppressDebugFrame();
+        PushUnitFunction(fn, before);
     }
 }
 #endif

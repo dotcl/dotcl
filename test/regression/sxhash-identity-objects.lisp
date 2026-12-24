@@ -8,12 +8,13 @@
 
 (defun %sxi-distinct (n make) (length (remove-duplicates (loop repeat n collect (sxhash (funcall make))))))
 
+;; Identity hashes may collide, so allow a few collisions; the bug was one value for all.
 (deftest sxhash-identity.distinct
-  (list (%sxi-distinct 200 #'make-sxi-pt)
-        (%sxi-distinct 200 (lambda () (make-instance 'sxi-c)))
-        (%sxi-distinct 50 (lambda () (make-condition 'sxi-cnd)))
-        (%sxi-distinct 50 #'make-hash-table))
-  (200 200 50 50))
+  (list (>= (%sxi-distinct 200 #'make-sxi-pt) 190)
+        (>= (%sxi-distinct 200 (lambda () (make-instance 'sxi-c))) 190)
+        (>= (%sxi-distinct 50 (lambda () (make-condition 'sxi-cnd))) 45)
+        (>= (%sxi-distinct 50 #'make-hash-table) 45))
+  (t t t t))
 
 (deftest sxhash-identity.stable-and-a-fixnum
   (let ((o (make-sxi-pt)))

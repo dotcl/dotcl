@@ -17,14 +17,16 @@
             (if q (progn (incf k) (setq p (+ q 1))) (return k))))))
 
 (defun %ivs-sum (n)
-  (declare (fixnum n) (optimize (speed 3) (safety 0)))
+  ;; NOTINLINE: no typed entry (its raw argument has no prologue unbox); this reads the ordinary body.
+  (declare (fixnum n) (notinline %ivs-sum) (optimize (speed 3) (safety 0)))
   (let ((i 0) (s 0))
     (declare (fixnum i s))
     (loop until (>= i n) do (incf s i) (incf i))
     s))
 
 (defun %ivs-down (n)
-  (declare (fixnum n) (optimize (speed 3) (safety 0)))
+  ;; NOTINLINE: see %ivs-sum.
+  (declare (fixnum n) (notinline %ivs-down) (optimize (speed 3) (safety 0)))
   (let ((i n) (k 0))
     (declare (fixnum i k))
     (loop until (<= i 0) do (decf i 2) (incf k))

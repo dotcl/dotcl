@@ -3,9 +3,12 @@
 ;;; NIL and :GEN N collect only up to the requested generation. An unknown
 ;;; keyword is still a program error.
 
-;;; The target is only referenced by the weak pointer once this returns.
-(defun %gckw-make-weak-pointer ()
-  (dotcl:make-weak-pointer (list :gckw-unreferenced)))
+;;; The targets are only referenced by the weak pointers once this returns. Many of them, because a register or
+;;; a temporary of a frame that is still running can keep the last one or two alive.
+(defun %gckw-make-weak-pointers (n)
+  (let ((r '()))
+    (dotimes (i n r)
+      (push (dotcl:make-weak-pointer (list :gckw-unreferenced i)) r))))
 
 (deftest gc-keyword-args.no-args
   (dotcl:gc)
@@ -28,10 +31,10 @@
   nil)
 
 (deftest gc-keyword-args.full-clears-weak-pointer
-  (let ((wp (%gckw-make-weak-pointer)))
+  (let ((wps (%gckw-make-weak-pointers 32)))
     (dotcl:gc :full t)
-    (dotcl:weak-pointer-value wp))
-  nil)
+    (<= 16 (count nil wps :key #'dotcl:weak-pointer-value)))
+  t)
 
 (deftest gc-keyword-args.unknown-keyword
   (signals-error (dotcl:gc :bogus 1) error)

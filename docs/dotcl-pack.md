@@ -281,7 +281,7 @@ own, that loads it from there.
    # pack: wrote  /path/to/feed/my-lib.1.0.0.nupkg
    ```
 
-   Only `--system` and `-o` are required. The id defaults to the system name
+   Only `--system` and `-o` are required when the `.asd` states a description and an author. The id defaults to the system name
    (`--id` to change it), the version to the `.asd`'s `:version`, and the
    metadata options above apply as they do to a tool package: `:license` becomes
    the package's license expression, a `README.md` beside the `.asd` is

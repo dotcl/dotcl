@@ -51,7 +51,12 @@
        ;; box them again for the generic entry.
        (compile-expr `(if (,op ,@args) t nil)))
       ((= n 2) (compile-binary-call args method))
-      (t
+      (t (compile-expr (%nary-comparison-form args op))))))
+
+(defun %nary-comparison-form (args op)
+  "The form (op a b c ...) with three or more arguments stands for."
+  (let ((n (length args)))
+    (progn
        ;; Expand (op a b c ...) -> (let* ((t0 a) (t1 b) (t2 c) ...) (and (op t0 t1) (op t1 t2) ...))
        ;; An integer literal is its own operand (no temporary), and a temporary
        ;; holding a value that is statically a fixnum is declared one, so the
@@ -71,11 +76,11 @@
          (let ((checks (loop for tmp in tmps for arg in args
                              unless (or (typep arg 'fixnum) (fixnum-exact-p arg))
                                collect `(,op ,tmp 0))))
-           (compile-expr `(let* ,bindings
-                            ,@(when decls `((declare (type fixnum ,@decls))))
-                            ,(if checks
-                                 `(if (and ,@pairs) t (progn ,@checks nil))
-                                 `(and ,@pairs))))))))))
+           `(let* ,bindings
+              ,@(when decls `((declare (type fixnum ,@decls))))
+              ,(if checks
+                   `(if (and ,@pairs) t (progn ,@checks nil))
+                   `(and ,@pairs))))))))
 
 (defun simple-expr-p (expr)
   "Return T if EXPR compiles to simple stack ops without try blocks.
@@ -116,14 +121,33 @@
                                 ("Runtime.IsTrueNumEq" "Runtime.IsTrueNumEqLO" "Runtime.IsTrueNumEqOL"))
                        :test #'equal))
          (a (first args)) (b (second args)))
-    (and entry (= (length args) 2) (symbolp a) (symbolp b) a b
+    (and entry (= (length args) 2) a b
          (not *cross-compiling*)
-         (cond ((and (%native-long-var-p a) (not (%native-long-var-p b)) (lookup-local b)
-                     (not (boxed-var-p b)))
+         (cond ((and (symbolp a) (%native-long-var-p a)
+                     (or (and (symbolp b) b (not (%native-long-var-p b)) (lookup-local b)
+                              (not (boxed-var-p b)))
+                         ;; A is read after B is evaluated, so B must not assign it, not
+                         ;; even through a macro or a symbol macro.
+                         (and (%mixed-long-other-form-p b a)
+                              (not (%let-subst-hidden-reads-p b)))))
                 (cons :long-first (second entry)))
-               ((and (%native-long-var-p b) (not (%native-long-var-p a)) (lookup-local a)
-                     (not (boxed-var-p a)))
+               ((and (symbolp b) (%native-long-var-p b)
+                     (or (and (symbolp a) a (not (%native-long-var-p a)) (lookup-local a)
+                              (not (boxed-var-p a)))
+                         (%mixed-long-other-form-p a b)))
                 (cons :long-last (third entry)))))))
+
+(defun %mixed-long-other-form-p (form long-var)
+  "True when FORM is a call form that never mentions LONG-VAR, so reading LONG-VAR before or after
+   evaluating FORM gives the same value."
+  (and (consp form)
+       (not (eq (car form) 'quote))
+       (not (labels ((mentions (x)
+                       (cond ((eq x long-var) t)
+                             ((and (consp x) (eq (car x) 'quote)) nil) ; a constant may be circular
+                             ((consp x) (or (mentions (car x)) (mentions (cdr x))))
+                             (t nil))))
+              (mentions form)))))
 
 (defun compile-binary-call (args method &optional (fn-name (handler-op-name)))
   ;; Pre-evaluate both args to temps so the stack is empty
@@ -138,10 +162,21 @@
   (let ((mixed (%mixed-long-compare-method args method)))
     (when mixed
       (return-from compile-binary-call
-        (let ((*in-tail-position* nil) (*in-mv-context* nil))
-          (if (eq (car mixed) :long-first)
-              `(,@(compile-as-long (first args)) ,@(compile-expr (second args)) (:call ,(cdr mixed)))
-              `(,@(compile-expr (first args)) ,@(compile-as-long (second args)) (:call ,(cdr mixed))))))))
+        (let* ((*in-tail-position* nil) (*in-mv-context* nil)
+               (other (if (eq (car mixed) :long-first) (second args) (first args))))
+          (if (simple-expr-p other)
+              (if (eq (car mixed) :long-first)
+                  `(,@(compile-as-long (first args)) ,@(compile-expr (second args)) (:call ,(cdr mixed)))
+                  `(,@(compile-expr (first args)) ,@(compile-as-long (second args)) (:call ,(cdr mixed))))
+              ;; A call form can hold a try block, which needs an empty stack: evaluate it into a
+              ;; temp first (it never mentions the int64 variable, so the order does not show).
+              (let ((tmp (gen-local "BX")))
+                `((:declare-local ,tmp "LispObject")
+                  ,@(compile-expr other) (:stloc ,tmp)
+                  ,@(if (eq (car mixed) :long-first)
+                        `(,@(compile-as-long (first args)) (:ldloc ,tmp))
+                        `((:ldloc ,tmp) ,@(compile-as-long (second args))))
+                  (:call ,(cdr mixed)))))))))
   ;; Fast path: if both args are simple, push directly without temp locals
   (if (and (simple-expr-p (first args)) (simple-expr-p (second args)))
       `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr (first args)))
@@ -261,9 +296,8 @@
 
 (defun compile-aref-native-index-call (arr idx-exprs method &optional (val nil val-p))
   "Compile an array read/write call whose index arguments are lowered to raw
-   int64 on the stack (no Fixnum boxing); METHOD is one of the Runtime.*L
-   variants taking long indices. ARR (and VAL for setters) stay boxed
-   LispObject. Callers gate on every index being fixnum-typed-p. Mirrors the
+   int64 on the stack; METHOD is one of the Runtime.*L variants taking long
+   indices. ARR (and VAL for setters) stay boxed LispObject. Mirrors the
    compile-N-ary-call discipline: all-simple args push directly; otherwise
    each arg is evaluated to a temp (Int64 temps for indices) so the stack is
    empty whenever a non-simple subexpression is compiled."
@@ -271,7 +305,7 @@
     (if (every #'simple-expr-p all)
         `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil))
               (compile-expr arr))
-          ,@(loop for idx in idx-exprs append (compile-expr-to-long idx))
+          ,@(loop for idx in idx-exprs append (compile-index-to-long idx))
           ,@(when val-p
               (let ((*in-tail-position* nil) (*in-mv-context* nil))
                 (compile-expr val)))
@@ -288,7 +322,7 @@
             (:stloc ,arr-tmp)
             ,@(loop for idx in idx-exprs
                     for tk in idx-tmps
-                    append `(,@(compile-expr-to-long idx) (:stloc ,tk)))
+                    append `(,@(compile-index-to-long idx) (:stloc ,tk)))
             ,@(when val-p
                 `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil))
                       (compile-expr val))
@@ -409,11 +443,107 @@
           (:ldloc ,idx-tmp)
           (:call "Runtime.CharAtL")))))
 
+(defun %elt-long-call (seq idx)
+  "(ELT SEQ IDX) with IDX statically a fixnum: the subscript goes in as a raw int64 (Runtime.EltL), so no Fixnum is made
+   for it. SEQ stays a LispObject; the runtime entry reads a string or a vector in range directly and leaves everything
+   else, and every error, to ELT. The arguments are evaluated in order, each once."
+  (if (and (simple-expr-p seq) (simple-expr-p idx))
+      `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr seq))
+        ,@(compile-expr-to-long idx)
+        (:call "Runtime.EltL"))
+      (let ((s-tmp (gen-local "ELS")) (i-tmp (gen-local "ELI")))
+        `((:declare-local ,s-tmp "LispObject")
+          (:declare-local ,i-tmp "Int64")
+          ,@(let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr seq))
+          (:stloc ,s-tmp)
+          ,@(compile-expr-to-long idx)
+          (:stloc ,i-tmp)
+          (:ldloc ,s-tmp)
+          (:ldloc ,i-tmp)
+          (:call "Runtime.EltL")))))
+
+(defun compile-elt-set-long (args)
+  "(%SET-ELT SEQ IDX VALUE) with IDX statically a fixnum: the subscript goes in as a raw int64 (Runtime.SetEltL). The
+   three arguments are evaluated in order, each once, through temporaries when any is not simple."
+  (destructuring-bind (seq idx val) args
+    (if (every #'simple-expr-p args)
+        `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr seq))
+          ,@(compile-expr-to-long idx)
+          ,@(let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr val))
+          (:call "Runtime.SetEltL"))
+        (let ((t1 (gen-local "ESS")) (t2 (gen-local "ESI")) (t3 (gen-local "ESV")))
+          `((:declare-local ,t1 "LispObject")
+            (:declare-local ,t2 "Int64")
+            (:declare-local ,t3 "LispObject")
+            ,@(let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr seq))
+            (:stloc ,t1)
+            ,@(compile-expr-to-long idx)
+            (:stloc ,t2)
+            ,@(let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr val))
+            (:stloc ,t3)
+            (:ldloc ,t1) (:ldloc ,t2) (:ldloc ,t3)
+            (:call "Runtime.SetEltL"))))))
+
+(defun %string-backing-write (entry str idx val)
+  "(%CHAR-SET STR IDX VAL) against STR's hoisted char[] buffer, leaving the character stored.
+   The value goes in as a code: (CODE-CHAR fixnum) is its operand, any other value is the code
+   of the character it is, or -1 when it is no character. A code above 65535 (or -1) and a
+   buffer that is not there take the call that ran before this path existed, which signals or
+   stores as it always did. The subscript is narrowed to a native int so the CLR's bounds check
+   still rejects an index outside the string."
+  (let* ((back (third entry))
+         (code-expr (cond ((characterp val) (char-code val))
+                           ((and (consp val) (eq (car val) 'code-char) (= (length val) 2)
+                                 (not (local-function-entry 'code-char))
+                                 (fixnum-typed-p (second val)))
+                            (second val))
+                           ;; A character copied from a string: its code goes in as the code it is, with no character object
+                           ;; made and unmade on the way (the read is CHAR-CODE of the same SCHAR / CHAR form).
+                           ((and (consp val) (member (car val) (quote (schar char))) (= (length val) 3)
+                                 (symbolp (second val)) (second val)
+                                 (not (local-function-entry (car val))))
+                            (list (quote char-code) val))))
+         (code-char-p (and code-expr t))
+         (ts (gen-local "CBS")) (tk (gen-local "CBI")) (tv (gen-local "CBV")) (to (gen-local "CBO"))
+         (ok (gen-label "CBOK")) (done (gen-label "CBDONE")) (fall (gen-label "CBFALL"))
+         (arm (%backing-arm-for entry))
+         (slow `((:ldloc ,ts) (:ldloc ,tk)
+                 ,@(if code-char-p
+                       `((:ldloc ,tv) (:call "Runtime.CharSetCodeVoidL"))
+                       `((:ldloc ,to) (:call "Runtime.CharSetL") (:pop))))))
+    (if (eq arm :helper)
+        nil
+        `((:declare-local ,ts "LispObject") (:declare-local ,tk "Int64")
+          (:declare-local ,tv "Int64") ,@(unless code-char-p `((:declare-local ,to "LispObject")))
+          ,@(let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr str))
+          (:stloc ,ts)
+          ,@(compile-expr-to-long idx) (:stloc ,tk)
+          ,@(if code-char-p
+                `(,@(compile-expr-to-long code-expr) (:stloc ,tv))
+                `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr val))
+                  (:stloc ,to) (:ldloc ,to) (:call "Runtime.CharCodeOrMinus1") (:stloc ,tv)))
+          ,@(when (eq arm :both) `((:ldloc ,back) (:brfalse ,fall)))
+          (:ldloc ,tv) (:ldc-i8 65535) (:ble-un ,ok)
+          (:label ,fall)
+          ,@slow
+          (:br ,done)
+          (:label ,ok)
+          (:ldloc ,back) (:ldloc ,tk) (:conv-i) (:ldloc ,tv) (:stelem-u2)
+          (:label ,done)
+          ,@(if code-char-p
+                `((:ldloc ,tv) (:conv-u2) (:call "LispChar.Make"))
+                `((:ldloc ,to)))))))
+
 (defun compile-char-set-long (args)
   "(%CHAR-SET STR IDX VALUE) with IDX statically a fixnum: the subscript goes in
    as a raw int64 (Runtime.CharSetL). The three arguments are evaluated in order,
    each once, through temporaries when any is not simple."
   (destructuring-bind (str idx val) args
+    ;; STR a local whose char[] buffer was hoisted: the store is a bare element store.
+    (let ((back (and (symbolp str) (string-backing-entry str))))
+      (when back
+        (let ((code (%string-backing-write back str idx val)))
+          (when code (return-from compile-char-set-long code)))))
     (when (and (consp val) (eq (car val) 'code-char) (= (length val) 2)
                (not (local-function-entry 'code-char))
                (fixnum-typed-p (second val)))
@@ -430,6 +560,23 @@
             (:stloc ,t3)
             (:ldloc ,t1) (:ldloc ,t2) (:ldloc ,t3)
             (:call "Runtime.CharSetCodeL")))))
+    ;; An untyped code: the same store, the code stays an object (no CodeChar / character
+    ;; made for it when it is a fixnum below 65536).
+    (when (and (consp val) (eq (car val) 'code-char) (= (length val) 2)
+               (not (local-function-entry 'code-char)))
+      (return-from compile-char-set-long
+        (let ((t1 (gen-local "CSS")) (t2 (gen-local "CSI")) (t3 (gen-local "CSO")))
+          `((:declare-local ,t1 "LispObject")
+            (:declare-local ,t2 "Int64")
+            (:declare-local ,t3 "LispObject")
+            ,@(let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr str))
+            (:stloc ,t1)
+            ,@(compile-expr-to-long idx)
+            (:stloc ,t2)
+            ,@(let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr (second val)))
+            (:stloc ,t3)
+            (:ldloc ,t1) (:ldloc ,t2) (:ldloc ,t3)
+            (:call "Runtime.CharSetCodeObjL")))))
     (if (every #'simple-expr-p args)
         `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr str))
           ,@(compile-expr-to-long idx)
@@ -617,6 +764,8 @@
    things whose compile-time effect is known, so a false YES is possible and is
    caught by the test suites rather than by this."
   (cond ((not (consp form)) t)
+        ;; Quoted data holds no code to compile, and may be circular.
+        ((eq (car form) 'quote) t)
         ((and (symbolp (car form))
               (member (symbol-name (car form))
                       '("LOAD-TIME-VALUE" "DEFMETHOD" "DEFGENERIC" "DEFSTRUCT"
@@ -681,9 +830,10 @@
                       (some (lambda (e)
                               (%var-iterated-access-p
                                body (first e) nil
-                               (if (eq (fourth e) :char)
-                                   (function %tree-finds-schar-p)
-                                   (function %tree-finds-aref-p))))
+                               (case (fourth e)
+                                 (:char (function %tree-finds-schar-p))
+                                 (:bit (function %tree-finds-sbit-p))
+                                 (t (function %tree-finds-aref-p)))))
                             entries)))
          (structs (and struct-entries (%backing-duplicable-p body))))
     (if (or (not (or arrays structs))
@@ -742,7 +892,15 @@
                 ,@slow-copy
                 (:label ,done)))))))
 
+(defun %bit-entry-p (e) (eq (fourth e) :bit))
+
 (defun array-backing-prologue (entries)
+  "The fetches of ENTRIES: the simple bit vectors' word buffers (BIT-BACKING-PROLOGUE), then the element
+   buffers of the other kinds (%ARRAY-BACKING-PROLOGUE-NUMERIC)."
+  (append (loop for e in entries when (%bit-entry-p e) append (bit-backing-prologue e))
+          (%array-backing-prologue-numeric (remove-if (function %bit-entry-p) entries))))
+
+(defun %array-backing-prologue-numeric (entries)
   "Instructions that fetch each hoisted element buffer once, right after the
    variables are bound. At (safety 0) the fetch answers NIL when it declines --
    a fill-pointered or adjustable vector, whose storage VECTOR-PUSH-EXTEND and
@@ -816,6 +974,66 @@
                                     (:ldc-i4 ,k)
                                     (:call "Runtime.ArrayAxisOrZero")
                                     (:stloc ,d))))))
+
+;;; A simple bit vector declared (SIMPLE-BIT-VECTOR *), or made by a literal (MAKE-ARRAY n :ELEMENT-TYPE 'BIT), has its
+;;; word buffer (an Int64[] over the ulong[]) and its length in bits fetched once where it is bound. An entry is
+;;; (NAME KEY BACK :BIT SIZE-LOCAL ...). A read or a store through it is the shift and mask on the word with a
+;;; range test; a missing buffer (the fetch declined: a non-bit array, a non-simple one, a non-array) or an index
+;;; out of range takes the arm that is the per-element helper, which signals what it signalled before.
+
+(defun bit-backing-prologue (e)
+  `((:declare-local ,(third e) "Int64[]") (:declare-local ,(fifth e) "Int64")
+    (:ldloc ,(second e)) (:call "Runtime.BackingBits") (:stloc ,(third e))
+    (:ldloc ,(second e)) (:call "Runtime.BitVectorSizeOf") (:stloc ,(fifth e))))
+
+(defun bit-backing-entry (var)
+  "VAR's hoisted bit-vector entry, or NIL. Keyed and re-checked as ARRAY-BACKING-ENTRY is."
+  (and (symbolp var) var (boundp '*cstate*)
+       (let ((e (assoc (var-name var) (cstate-array-backing-locals) :test (function string=))))
+         (and e (%bit-entry-p e)
+              (eq (lookup-local var) (second e))
+              (not (boxed-var-p var))
+              e))))
+
+(defun %bit-backing-arms (entry fast helper ti)
+  "FAST and HELPER (instruction lists, each leaving the same stack) arranged by the arm ENTRY takes. TI holds the
+   subscript: it is tested unsigned against the length, so a negative one and one past the end go to HELPER."
+  (let ((ok (gen-label "BBOK")) (fall (gen-label "BBFALL")) (done (gen-label "BBDONE")))
+    (ecase (%backing-arm-for entry)
+      (:helper helper)
+      (:fast `((:ldloc ,ti) (:ldloc ,(fifth entry)) (:blt-un ,ok)
+               ,@helper (:br ,done) (:label ,ok) ,@fast (:label ,done)))
+      (:both `((:ldloc ,(third entry)) (:brfalse ,fall)
+               (:ldloc ,ti) (:ldloc ,(fifth entry)) (:blt-un ,ok)
+               (:label ,fall) ,@helper (:br ,done) (:label ,ok) ,@fast (:label ,done))))))
+
+(defun compile-bit-backing-ref (entry var idx call)
+  "(SBIT VAR IDX) / (BIT VAR IDX) through ENTRY as a raw int64: CALL (Runtime.SbitAtL / BitAtL) is the helper arm."
+  (let* ((ti (gen-local "BBI"))
+         (back (third entry))
+         (helper `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr var))
+                   (:ldloc ,ti) (:call ,call)))
+         (fast `((:ldloc ,back) (:ldloc ,ti) (:ldc-i4 6) (:shr) (:conv-i) (:ldelem-i8)
+                 (:ldloc ,ti) (:ldc-i8 63) (:and) (:conv-i4) (:shr-un) (:ldc-i8 1) (:and))))
+    `((:declare-local ,ti "Int64") ,@(compile-expr-to-long idx) (:stloc ,ti)
+      ,@(%bit-backing-arms entry fast helper ti))))
+
+(defun compile-bit-backing-set (entry var idx val)
+  "(SETF (SBIT VAR IDX) VAL) through ENTRY, VAL the literal 0 or 1; leaves the boxed value."
+  (let* ((ti (gen-local "BBI")) (tw (gen-local "BBW"))
+         (back (third entry))
+         (helper `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr var))
+                   (:ldloc ,ti) (:ldc-i8 ,val) (:call "Runtime.SbitSetLL") (:pop)))
+         (fast `((:ldloc ,ti) (:ldc-i4 6) (:shr) (:stloc ,tw)
+                 (:ldloc ,back) (:ldloc ,tw) (:conv-i)
+                 (:ldloc ,back) (:ldloc ,tw) (:conv-i) (:ldelem-i8)
+                 (:ldc-i8 1) (:ldloc ,ti) (:ldc-i8 63) (:and) (:conv-i4) (:shl)
+                 ,@(if (eql val 0) '((:not) (:and)) '((:or)))
+                 (:stelem-i8))))
+    `((:declare-local ,ti "Int64") (:declare-local ,tw "Int64")
+      ,@(compile-expr-to-long idx) (:stloc ,ti)
+      ,@(%bit-backing-arms entry fast helper ti)
+      (:ldc-i8 ,val) (:call "Fixnum.Make"))))
 
 (defun %backing-narrow-fetch-call (kind)
   "The fetch of a :CHECKED entry (EXTRACT-ARRAY-BACKING-LOCALS): the *Checked
@@ -1172,6 +1390,12 @@
                            (cons :code-long b-code)
                            table default))
                   (:call "Runtime.GethashFixnumOp")))))
+           ;; The tail of a body whose caller passed a value mode: the two values go where the caller reads
+           ;; them (or only the primary is returned), with no MvReturn.
+           ((and *in-tail-position* (%mv-mode-local))
+            `(,@(compile-value-args (list key table default))
+              ,@(%mv-mode-push)
+              (:call "Runtime.GethashMode")))
            (t
             `(,@(compile-value-args (list key table default))
               (:call "Runtime.Gethash")))))))))
@@ -1215,19 +1439,13 @@
     ((and (null args) (null *in-mv-context*) (null *in-tail-position*))
      (emit-nil))
     ((null args) '((:call "MultipleValues.Values0")))
-    ;; (values x) where only the primary value is taken, nothing reads what is published.
-    ((and (null (cdr args)) (null *in-mv-context*) (null *in-tail-position*))
-     (compile-for-single-value (car args)))
     ;; (values a b ...) where only the primary value is taken: the others are evaluated for
     ;; effect, and no MvReturn is made for a value nobody reads.
     ((and (cdr args) (null *in-mv-context*) (null *in-tail-position*))
      (compile-for-single-value `(prog1 ,@args)))
-    ;; (values x) is "the primary value of x as the only value": the channel's
-    ;; "nobody published" state, which every reader takes as one value, the
-    ;; returned one.
+    ;; (values x) has one value: compile x for single value in every position.
     ((null (cdr args))
-     `(,@(let ((*in-mv-context* t)) (compile-expr (car args)))
-       (:call "MultipleValues.PrimaryAlone")))
+     (compile-for-single-value (car args)))
     ;; In a tail position with a value mode (the tail of a body whose caller
     ;; passed one, or the form of a capture in this body): the values in the
     ;; form the mode names, without an MvReturn (MultipleValues.ValuesNMode).
@@ -1418,6 +1636,18 @@
                       (:call "Runtime.U64Bits")
                       (:label ,done))))
               leaves)))))
+      ;; (if c a b): each arm is lowered to its bits on its own, so the value is not boxed to meet at the
+      ;; join and unboxed again: (setq n (if (evenp n) (ash n -1) (ldb (byte 64 0) (+ (* 3 n) 1)))).
+      ((and (consp val) (eq (car val) 'if) (= (length val) 4)
+            (not (local-function-entry 'if)))
+       (let ((else-label (gen-label "U64IFELSE"))
+             (end-label (gen-label "U64IFEND")))
+         `(,@(compile-boolean-branch (cadr val) else-label nil)
+           ,@(compile-as-u64-bits (caddr val))
+           (:br ,end-label)
+           (:label ,else-label)
+           ,@(compile-as-u64-bits (cadddr val))
+           (:label ,end-label))))
       ((fixnum-exact-p val)
        `(,@(compile-as-long val)
          (:call "Runtime.CheckStoreU64")))
@@ -1514,3 +1744,110 @@
                          (:label ,done)))))
             helper)
       (:call "Runtime.BoxU64"))))
+
+(defun %nary-compare-rewrite (expr)
+  "EXPR, a call of < > <= >= = with three or more arguments, as the form the call
+   expands to, or NIL. A test position branches on that form (its AND of raw
+   comparisons) instead of building the value of the call and asking it."
+  (and (consp expr)
+       (member (car expr) '(< > <= >= =))
+       (listp (cdr expr)) (null (cdr (last expr)))
+       (>= (length (cdr expr)) 3)
+       (not (local-function-entry (car expr)))
+       (not (member (car expr) *notinline-functions* :test #'equal))
+       (not (%global-notinline-p (car expr)))
+       (%nary-comparison-form (cdr expr) (car expr))))
+
+;;; ============================================================
+;;; (dotnet:mem-read TYPE PTR OFFSET) / (dotnet:mem-write VALUE TYPE PTR OFFSET) with a constant keyword
+;;; TYPE: a direct call of the Runtime method for that type. No argument array, no type-name lookup.
+;;; ============================================================
+
+(defparameter *mem-read-methods*
+  '(("CHAR" . "Runtime.MemReadI8") ("INT8" . "Runtime.MemReadI8")
+    ("UNSIGNED-CHAR" . "Runtime.MemReadU8") ("UINT8" . "Runtime.MemReadU8")
+    ("SHORT" . "Runtime.MemReadI16") ("INT16" . "Runtime.MemReadI16")
+    ("UNSIGNED-SHORT" . "Runtime.MemReadU16") ("UINT16" . "Runtime.MemReadU16")
+    ("INT" . "Runtime.MemReadI32") ("INT32" . "Runtime.MemReadI32")
+    ("UNSIGNED-INT" . "Runtime.MemReadU32") ("UINT32" . "Runtime.MemReadU32")
+    ("LONG" . "Runtime.MemReadLong") ("UNSIGNED-LONG" . "Runtime.MemReadULong")
+    ("LONG-LONG" . "Runtime.MemReadI64") ("INT64" . "Runtime.MemReadI64")
+    ("UNSIGNED-LONG-LONG" . "Runtime.MemReadU64") ("UINT64" . "Runtime.MemReadU64")
+    ("FLOAT" . "Runtime.MemReadFloat") ("DOUBLE" . "Runtime.MemReadDouble")
+    ("POINTER" . "Runtime.MemReadPtr") ("PTR" . "Runtime.MemReadPtr")))
+
+(defparameter *mem-write-methods*
+  '(("CHAR" . "Runtime.MemWriteI8") ("INT8" . "Runtime.MemWriteI8")
+    ("UNSIGNED-CHAR" . "Runtime.MemWriteI8") ("UINT8" . "Runtime.MemWriteI8")
+    ("SHORT" . "Runtime.MemWriteI16") ("INT16" . "Runtime.MemWriteI16")
+    ("UNSIGNED-SHORT" . "Runtime.MemWriteI16") ("UINT16" . "Runtime.MemWriteI16")
+    ("INT" . "Runtime.MemWriteI32") ("INT32" . "Runtime.MemWriteI32")
+    ("UNSIGNED-INT" . "Runtime.MemWriteI32") ("UINT32" . "Runtime.MemWriteI32")
+    ("LONG" . "Runtime.MemWriteLong") ("UNSIGNED-LONG" . "Runtime.MemWriteULong")
+    ("LONG-LONG" . "Runtime.MemWriteI64") ("INT64" . "Runtime.MemWriteI64")
+    ("UNSIGNED-LONG-LONG" . "Runtime.MemWriteU64") ("UINT64" . "Runtime.MemWriteU64")
+    ("FLOAT" . "Runtime.MemWriteFloat") ("DOUBLE" . "Runtime.MemWriteDouble")
+    ("POINTER" . "Runtime.MemWritePtr") ("PTR" . "Runtime.MemWritePtr")))
+
+(defun %mem-type-keyword (form)
+  "The keyword FORM names when it is a constant keyword (or a quoted one), else NIL."
+  (cond ((keywordp form) form)
+        ((and (consp form) (eq (car form) 'quote) (consp (cdr form)) (keywordp (cadr form))) (cadr form))))
+
+(defun %mem-intrinsic-method (op expr)
+  "The Runtime method that EXPR, a call of DOTNET:MEM-READ / DOTNET:MEM-WRITE with a constant keyword
+   type and an explicit offset, is lowered to; NIL for any other form."
+  (and (symbolp op)
+       (consp (cdr expr))
+       (let ((dn (find-package "DOTNET")))
+         (and dn (eq (symbol-package op) dn)))
+       (let ((name (symbol-name op)))
+         (cond ((and (string= name "MEM-READ") (= (length expr) 4))
+                (let ((k (%mem-type-keyword (second expr))))
+                  (and k (cdr (assoc (symbol-name k) *mem-read-methods* :test #'string=)))))
+               ((and (string= name "MEM-WRITE") (= (length expr) 5))
+                (let ((k (%mem-type-keyword (third expr))))
+                  (and k (cdr (assoc (symbol-name k) *mem-write-methods* :test #'string=)))))))))
+
+(defun compile-mem-intrinsic (op expr method)
+  (let* ((write-p (string= (symbol-name op) "MEM-WRITE"))
+         (args (if write-p
+                   (list (second expr) (fourth expr) (fifth expr))
+                   (list (third expr) (fourth expr))))
+         (temps (loop for a in args collect (gen-local "MM"))))
+    `(,@(loop for arg in args
+              for tmp in temps
+              append `((:declare-local ,tmp "LispObject")
+                       ,@(let ((*in-tail-position* nil) (*in-mv-context* nil))
+                           (compile-expr arg))
+                       (:stloc ,tmp)))
+      ,@(loop for tmp in temps collect `(:ldloc ,tmp))
+      (:call ,method))))
+
+(defparameter +mv-mode-twins+
+  '(("Runtime.FindSymbol1" . "Runtime.FindSymbol1Mode")
+    ("Runtime.FindSymbol2" . "Runtime.FindSymbol2Mode")
+    ("Runtime.ParseInteger1" . "Runtime.ParseInteger1Mode")
+    ("Runtime.ParseIntegerRadix" . "Runtime.ParseIntegerRadixMode")
+    ("Runtime.ParseIntegerJunkAllowed" . "Runtime.ParseIntegerJunkAllowedMode")
+    ("Runtime.ParseIntegerStartEnd" . "Runtime.ParseIntegerStartEndMode")
+    ("Runtime.ParseIntegerStartEndJunk" . "Runtime.ParseIntegerStartEndJunkMode")
+    ("Runtime.ReadLineMv" . "Runtime.ReadLineMode")
+    ("Runtime.ReadFromString1" . "Runtime.ReadFromString1Mode")
+    ("Runtime.ParseIntegerAll" . "Runtime.ParseIntegerAllMode")
+    ("Runtime.SubtypepMv" . "Runtime.SubtypepMode"))
+  "Two-value runtime entries paired with an entry that also takes the caller's value mode, as the
+   last argument. %TAIL-MODE-CALL swaps it in where the call is at the tail of a body whose caller passed
+   a mode: the entry then answers that mode without building an MvReturn.")
+
+(defun %tail-mode-call (code)
+  "CODE, the instructions of a call, with the call's entry replaced by its mode twin (and the mode pushed
+   before it) when the call is in tail position in a body that has a value mode and the entry has a twin in
+   +MV-MODE-TWINS+."
+  (let ((last-i (car (last code))))
+    (if (and *in-tail-position* (%mv-mode-local)
+             (consp last-i) (eq (car last-i) :call)
+             (assoc (cadr last-i) +mv-mode-twins+ :test #'equal))
+        `(,@(butlast code) ,@(%mv-mode-push)
+          (:call ,(cdr (assoc (cadr last-i) +mv-mode-twins+ :test #'equal))))
+        code)))

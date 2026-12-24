@@ -219,6 +219,8 @@ jobs:
       # only on Linux) slipped through master CI and surfaced only at release time.
       - name: Regression tests
         run: make test-regression
+        env:
+          DOTCL_MEM_SAMPLE: ${{ env.RUN_FULL == 'true' && '1' || '' }}
 
       # The same suite with EVAL routed through the emit-free tree-walk
       # interpreter. That interpreter is the ONLY evaluator on the netstandard2.0
@@ -385,10 +387,16 @@ jobs:
 
 
   full-emitfree:
-    name: full (emit-free, GC stress)
+    name: full (emit-free ${{ matrix.shard }})
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch' || (github.repository == 'dotcl/dotcl' && github.event_name == 'push')
     runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 75
+    # The regression files are dealt out over four jobs by test/regression-shard.lisp (the emit-free table), as the landing
+    # gate does; one job took 55 minutes and set the wall clock of the whole run.
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ['1/4', '2/4', '3/4', '4/4']
     env:
       DOTCL_REGRESSION_TIER: full
       DOTCL_CI: "1"
@@ -483,6 +491,8 @@ jobs:
       # red here is worth reading rather than re-running.
       #
       - name: Regression tests (emit-free build)
+        env:
+          DOTCL_REGRESSION_SHARD: ${{ matrix.shard }}
         run: make test-regression-emitfree
 
       # The regression files that touch threads, frames, multiple values,
@@ -492,6 +502,8 @@ jobs:
       # that the GC could move went unnoticed for weeks: the CLI always got the
       # fixed TLS block, a host (MSBuild, an ASP.NET app) did not. ~1.5 min.
       - name: Regression under GC stress (CLI and C# host)
+        # once, in the lightest shard
+        if: matrix.shard == '4/4'
         run: make test-gc-stress
 
       - name: Disk usage (after)
@@ -839,7 +851,7 @@ jobs:
       # (EPYC 7763, 9V74, 9V45 seen within a week), so a baseline recorded on
       # one cannot judge another: the gate either misses real regressions or
       # fails on the luck of the draw. The baselines in
-      # bench/gate/ratio-baseline.json each belong to one fixed machine.
+      # in the recorded baseline file each belong to one fixed machine.
       # The full run's jobs go to whichever runner is free, so when runners
       # other than the measured ones are attached, the repository variable
       # BENCH_RUNNERS (comma-separated runner names) limits both benchmark
@@ -851,7 +863,7 @@ jobs:
       # Unlike the step above, this one is a gate and has no `|| true`. It can
       # be: it compares dotcl against a C# program in this repository, so there
       # is no external toolchain to be missing, and the check itself is a
-      # comparison against recorded ratios in bench/gate/ratio-baseline.json rather
+      # comparison against recorded ratios in the baseline file rather
       # than against absolute times.
       #
       # It runs after `make bench-state` on purpose. bench-parity merges into
@@ -862,10 +874,10 @@ jobs:
       # baseline file wants. That is how a new runner gets its first numbers:
       # read them out of this step's log and commit them.
       #
-      # When any measurement it took had no baseline, check-ratios.sh says
+      # When any measurement it took had no baseline, the ratio check says
       # UNJUDGED and exits 3 rather than ok. All 9 linux-x64 measurements (8 parity kernels
       # plus the cl-bench median) now have a baseline in
-      # bench/gate/ratio-baseline.json, so this gate judges every measurement it
+      # the baseline file, so this gate judges every measurement it
       # produces and CHECK_RATIOS_ALLOW_UNJUDGED is not needed here. If a new
       # kernel is added to bench/csharp-parity/kernels.lisp without a matching
       # linux-x64 entry, this step goes back to failing (exit 3) until one is
@@ -1319,7 +1331,7 @@ jobs:
           else
             url=$(curl -fsSL --retry 3 --retry-delay 10 --retry-all-errors \
                     https://googlechromelabs.github.io/chrome-for-testing/last-known-good-versions-with-downloads.json |
-                  python3 -c 'import json,sys; d=json.load(sys.stdin); print([x["url"] for x in d["channels"]["Stable"]["downloads"]["chrome"] if x["platform"] == "linux64"][0])')
+                  jq -er 'first(.channels.Stable.downloads.chrome[] | select(.platform == "linux64") | .url)')
             curl -fsSL --retry 3 --retry-delay 10 --retry-all-errors -o "$RUNNER_TEMP/chrome.zip" "$url"
             unzip -q -o "$RUNNER_TEMP/chrome.zip" -d "$RUNNER_TEMP/chrome"
             chrome="$RUNNER_TEMP/chrome/chrome-linux64/chrome"
@@ -1349,7 +1361,7 @@ jobs:
         run: |
           bundle=$(find "$RUNNER_TEMP/playground/src/bin/Release" -type d -name AppBundle | head -n 1)
           test -n "$bundle"
-          python3 -m http.server 8080 --bind 127.0.0.1 --directory "$bundle" > "$RUNNER_TEMP/http.log" 2>&1 &
+          node test/ci/serve-dir.mjs "$bundle" 8080 127.0.0.1 > "$RUNNER_TEMP/http.log" 2>&1 &
           server=$!
           trap 'kill $server' EXIT
           sleep 2

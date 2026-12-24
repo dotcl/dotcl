@@ -122,7 +122,7 @@ Returns what the terminal was given and what went to the output stream."
           (and (search "CL-USER>" written) t)
           (and (search "dotcl REPL." output) t)
           (and (search (format nil "~%3~%") output) t)
-          (and (search "HIHI" output) t)))
+          (and (search (format nil "HI~%HI") output) t)))
   (nil t t t t))
 
 (deftest rht-repl-debugger-menu

@@ -8,6 +8,10 @@
 ;;;   DOTCL_INPUTS, space-separated list of input .lisp files
 ;;;   DOTCL_OUTPUT, output file path
 
+;; An error while loading the compiler or compiling a source must end the process with a non-zero status. Under
+;; SBCL the default is the interactive debugger, which waits for input for as long as a terminal is attached.
+#+sbcl (sb-ext:disable-debugger)
+
 ;; In dotcl, the compiler is already loaded from the core (.sil file).
 ;; Reloading would create symbol identity conflicts between the cross-compiled
 ;; code (DOTCL-INTERNAL symbols) and the re-loaded code (DOTCL.CIL-COMPILER symbols).
@@ -197,6 +201,41 @@
                (setf start (1+ i))))
     (nreverse result)))
 
+;;; DOTCL_PROFILE_BUILD=1: a build for the compiler stage profiler (see WITH-PASS). Every DEFUN
+;;; that comes after the WITH-PASS macro in the inputs gets its body wrapped in
+;;; (with-pass "fn:NAME" ...), so (dotcl:phase-report) with DOTCL_PHASE_PROF=1 lists the
+;;; compiler's own functions by exclusive time. Not part of any shipped build.
+(defun portable-getenv-1 (name)
+  #+sbcl (sb-ext:posix-getenv name)
+  #-sbcl (ignore-errors (funcall (find-symbol "GETENV" "DOTCL") name)))
+
+(defun profile-wrap-groups (groups)
+  (let ((seen nil))
+    (mapcar
+     (lambda (forms)
+       (mapcar
+        (lambda (form)
+          (cond
+            ((and (consp form) (symbolp (car form)) (string= (symbol-name (car form)) "DEFMACRO")
+                  (consp (cdr form)) (symbolp (cadr form)) (string= (symbol-name (cadr form)) "WITH-PASS"))
+             (setf seen (cadr form)) form)
+            ((and seen (consp form) (symbolp (car form)) (string= (symbol-name (car form)) "DEFUN")
+                  (consp (cdr form)) (consp (cddr form)) (symbolp (cadr form))
+                  (eq (symbol-package (cadr form)) (symbol-package seen)))
+             (let* ((name (cadr form)) (args (caddr form)) (body (cdddr form)) (head '()))
+               (when (and (stringp (car body)) (cdr body)) (push (pop body) head))
+               (loop while (and (consp (car body)) (symbolp (caar body))
+                                (string= (symbol-name (caar body)) "DECLARE"))
+                     do (push (pop body) head))
+               (if (null body)
+                   form
+                   `(,(car form) ,name ,args ,@(nreverse head)
+                     (,seen
+                      ,(format nil "fn:~A" (string-downcase (symbol-name name))) ,@body)))))
+            (t form)))
+        forms))
+     groups)))
+
 (defparameter *default-segment-forms* 32
   "Number of top-level forms per emitted segment (one loader method each).
    Empirical plateau: with the six core sources, peak working set while loading
@@ -253,6 +292,8 @@
     ;; CL package after stdlib load completes. The form is built
     ;; with intern/find-package so it doesn't reference the DOTCL package at
     ;; read time on the SBCL host.
+    (when (portable-getenv-1 "DOTCL_PROFILE_BUILD")
+      (setf groups (profile-wrap-groups groups)))
     (when (some (lambda (p) (search "cil-stdlib" (namestring p))) input-files)
       (setf groups (append groups
                            '(((funcall (symbol-function

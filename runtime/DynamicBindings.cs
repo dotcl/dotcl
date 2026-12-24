@@ -169,6 +169,7 @@ public static class DynamicBindings
     public static LispObject SetCheckedLazy(Symbol sym, LispObject value, ref BindingStack? st)
     {
         if (sym.IsConstant) return SetCheckedSlow(sym, value);
+        if (sym.ValueMustBePackage) CheckPackageValue(value);
         if (sym.EverDynamicallyBound)
         {
             var s = st ??= Here();
@@ -593,12 +594,26 @@ public static class DynamicBindings
         PopAt(st, sym, pos);
     }
 
+    // The usual case, the innermost binding being undone, is done here with no second call: a LET of N
+    // specials unbinds N times.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     public static void PopOn(Symbol sym, BindingStack st)
     {
         int idx = sym.BindIndex;
         var tops = st.Tops;
-        if ((uint)idx >= (uint)tops.Length || tops[idx] == 0) return;
-        PopAt(st, sym, tops[idx] - 1);
+        if ((uint)idx >= (uint)tops.Length) return;
+        int t = tops[idx];
+        if (t == 0) return;
+        int last = st.Top - 1;
+        if (t - 1 == last)
+        {
+            ref var slot = ref st.E[last];
+            tops[idx] = slot.Prev;
+            slot = default;
+            st.Top = last;
+            return;
+        }
+        PopAt(st, sym, t - 1);
     }
 
     private static void PopAt(BindingStack st, Symbol sym, int pos)
@@ -619,8 +634,18 @@ public static class DynamicBindings
         Rebuild(st, sym);
     }
 
+    /// <summary>The value of *PACKAGE* must always be a package (CLHS 11.1.2.4).</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.NoInlining)]
+    private static void CheckPackageValue(LispObject value)
+    {
+        if (value is not Package)
+            throw new LispErrorException(new LispTypeError(
+                "The value of *PACKAGE* must be a package", value, Startup.Sym("PACKAGE")));
+    }
+
     public static LispObject Set(Symbol sym, LispObject value)
     {
+        if (sym.ValueMustBePackage) CheckPackageValue(value);
         var st = StackBinding(sym, out int pos);
         if (st != null) st.E[pos].Val = value;
         else sym.Value = value;
@@ -644,6 +669,7 @@ public static class DynamicBindings
     public static LispObject SetCheckedOn(Symbol sym, LispObject value, BindingStack st)
     {
         if (sym.IsConstant) throw Runtime.ConstantAssignmentError(sym, "SETQ");
+        if (sym.ValueMustBePackage) CheckPackageValue(value);
         if (sym.EverDynamicallyBound)
         {
             int idx = sym.BindIndex;
@@ -710,13 +736,39 @@ public static class DynamicBindings
         }
     }
 
+    // (PROGV syms vals): the whole check comes first, so that a bad list or symbol leaves nothing bound, then the
+    // bindings are made on this thread's stack taken once. Answers the depth of the stack before the first, which
+    // ProgvUnbind returns to in one step.
     public static LispObject ProgvBind(LispObject symsObj, LispObject valsObj)
     {
-        // Walk both lists in place: two Lists per call was the old cost.
-        CheckProgvProperList(symsObj);
+        if (symsObj is Nil)
+        {
+            CheckProgvProperList(valsObj);
+            return Fixnum.Make(Current.Top);
+        }
+        var syms = symsObj;
+        for (; syms is Cons c; syms = c.Cdr)
+        {
+            var item = c.Car;
+            // NIL and T are objects of their own here, not Symbol instances; they and the
+            // keywords and the DEFCONSTANT variables are constants all the same.
+            if (item is Nil || item is T)
+                throw new LispErrorException(new LispProgramError(
+                    $"PROGV: {(item is Nil ? "NIL" : "T")} is a constant and cannot be bound"));
+            if (item is not Symbol checkSym)
+                throw new LispErrorException(new LispTypeError(
+                    $"PROGV: not a symbol: {item}", item, Startup.Sym("SYMBOL")));
+            if (checkSym.IsConstant || checkSym.HomePackage?.Name == "KEYWORD")
+                throw new LispErrorException(new LispProgramError(
+                    $"PROGV: {checkSym.Name} is a constant and cannot be bound"));
+        }
+        if (syms is not Nil) CheckProgvProperList(symsObj);
         CheckProgvProperList(valsObj);
-        // Check them all first, so that a bad symbol leaves nothing bound.
-        CheckProgvSymbols(symsObj);
+        // A value that is not of the type proclaimed for its variable binds nothing either.
+        for (LispObject sc2 = symsObj, vc2 = valsObj; sc2 is Cons sCons && vc2 is Cons vCons; sc2 = sCons.Cdr, vc2 = vCons.Cdr)
+            if (sCons.Car is Symbol { DeclaredType: not null } dsym) Runtime.CheckDeclaredSpecialValue(dsym, vCons.Car);
+        var st = Current;
+        int depth = st.Top;
         var symCur = symsObj;
         var valCur = valsObj;
         while (symCur is Cons sc)
@@ -724,10 +776,10 @@ public static class DynamicBindings
             LispObject val;
             if (valCur is Cons vc) { val = vc.Car; valCur = vc.Cdr; }
             else val = Unbound;
-            Push((Symbol)sc.Car, val);
+            PushOn(System.Runtime.CompilerServices.Unsafe.As<Symbol>(sc.Car), val, st);
             symCur = sc.Cdr;
         }
-        return symsObj;
+        return Fixnum.Make(depth);
     }
 
     /// <summary>
@@ -826,14 +878,28 @@ public static class DynamicBindings
 
     public static LispObject ProgvUnbind(LispObject symsObj)
     {
-        // Source order is safe: POP removes a symbol's innermost binding.
-        var cur = symsObj;
-        while (cur is Cons c)
+        // What PROGVBIND answers: the depth to return to.
+        if (symsObj is Fixnum depth)
         {
-            if (c.Car is Symbol sym) Pop(sym);
-            cur = c.Cdr;
+            UnbindTo((int)depth.Value);
+            return Nil.Instance;
         }
+        // Last bound, first unbound: the binding of the last symbol is on top of the stack, so each
+        // POP takes the top entry. Popping in source order took each entry from below the top, which
+        // shifts the entries above it and rebuilds the stack index (quadratic in the symbols of a PROGV).
+        int n = 0;
+        for (var cur = symsObj; cur is Cons c; cur = c.Cdr) n++;
+        if (n <= 256) { PopReverse(symsObj); return Nil.Instance; }
+        for (var cur = symsObj; cur is Cons c; cur = c.Cdr)
+            if (c.Car is Symbol sym) Pop(sym);
         return Nil.Instance;
+    }
+
+    private static void PopReverse(LispObject cur)
+    {
+        if (cur is not Cons c) return;
+        PopReverse(c.Cdr);
+        if (c.Car is Symbol sym) Pop(sym);
     }
 }
 

@@ -36,14 +36,14 @@
   #+windows (-2147483648 2147483647 4294967295)
   #-windows (-9223372036854775808 1099511627776 18446744073709551615))
 
-;;; The call path: labs takes and returns a C long.
+;;; The call path: labs takes and returns a C long. A native call needs the emitting runtime.
 #-windows
-(deftest ffi-c-long-size.labs-takes-and-returns-a-c-long
+(deftest-emitting-only ffi-c-long-size.labs-takes-and-returns-a-c-long
   (dotnet:%ffi-call-ptr (dotnet:find-symbol-any "labs") '(:long) :long
                         (- (expt 2 40)))
   1099511627776)
 
 #+windows
-(deftest ffi-c-long-size.labs-takes-and-returns-a-c-long
+(deftest-emitting-only ffi-c-long-size.labs-takes-and-returns-a-c-long
   (dotnet:ffi "msvcrt" "labs" :args '(:long) :ret :long -42)
   42)

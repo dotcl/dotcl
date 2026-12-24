@@ -14,8 +14,35 @@ namespace DotCL;
 public partial class LispFunction
 {
     internal nint _entry;
-    internal int _entryKey;   // arity + 1 while _entry is set
-    internal bool _selfFramed;   // the array entry too
+    internal byte _entryKey;   // arity + 1 while _entry is set (a byte: a closure is allocated per call of many functions, and every field counts)
+    // A closure of the form (lambda (&rest r) (apply f ... r)) and its relatives (RestForward): kind and environment
+    // indices packed in an int, so that a call with up to four arguments reaches its callee without the
+    // argument array the &rest entry takes. 0 for every other function.
+    internal byte _fwdKind
+    {
+        get => _dt?.FwdKind ?? 0;
+        set { if (value == 0) { if (_dt != null) _dt.FwdKind = 0; } else (_dt ??= new DirectTable()).FwdKind = value; }
+    }
+    internal byte _fwdA
+    {
+        get => _dt?.FwdA ?? 0;
+        set { if (value == 0) { if (_dt != null) _dt.FwdA = 0; } else (_dt ??= new DirectTable()).FwdA = value; }
+    }
+    internal byte _fwdB
+    {
+        get => _dt?.FwdB ?? 0;
+        set { if (value == 0) { if (_dt != null) _dt.FwdB = 0; } else (_dt ??= new DirectTable()).FwdB = value; }
+    }
+    internal bool _selfFramed
+    {
+        get => _dt?.SelfFramed ?? false;
+        set { if (value) (_dt ??= new DirectTable()).SelfFramed = true; else if (_dt != null) _dt.SelfFramed = false; }
+    }
+    /// <summary>Whether the function links its own debugger frame (the caller of its entry links none); a test reads it.</summary>
+    public bool IsSelfFramed => _selfFramed;
+
+    /// <summary>T when F is a function that links its own debugger frame, else NIL; a test asks it of a function object.</summary>
+    public static LispObject SelfFramedP(LispObject f) => f is LispFunction lf && lf._selfFramed ? T.Instance : Nil.Instance;
     internal int _sfMask;        // bit N: _funcN links its own frame; bit LeafShift + N: only where it signals
     internal const int LeafShift = 16;
     internal bool _closureEntry; // _entry is a closure body's: no frame, no _funcN
@@ -38,7 +65,7 @@ public partial class LispFunction
         if (entry != System.IntPtr.Zero && _entryKey == 0)
         {
             _entry = entry;
-            _entryKey = arity + 1;
+            _entryKey = (byte)(arity + 1);
         }
     }
 
@@ -50,7 +77,7 @@ public partial class LispFunction
         if (f._entryKey == 0 && f._frameName == null)
         {
             f._entry = entry;
-            f._entryKey = arity + 1;
+            f._entryKey = (byte)(arity + 1);
             f._closureEntry = true;
         }
         return fn;
@@ -259,6 +286,18 @@ public partial class LispFunction
     }
 
     internal string? FrameNameField => _frameName;
+
+    /// <summary>The own frame of a self-framed body called with 5 to 8 arguments: the first four in the frame, the
+    /// rest in the FrameExt on the same native stack (as Invoke5-8 do for a function they frame).</summary>
+    internal static unsafe void EnterN(ref Frame fr, ref FrameExt x, string name, int argc, LispObject a0, LispObject a1, LispObject a2,
+        LispObject a3, LispObject a4, LispObject? a5, LispObject? a6, LispObject? a7)
+    {
+        fr.Name = name; fr._argc = argc; fr._a0 = a0; fr._a1 = a1; fr._a2 = a2; fr._a3 = a3;
+        x.A4 = a4; x.A5 = a5; x.A6 = a6; x.A7 = a7;
+        fr._ext = (FrameExt*)Unsafe.AsPointer(ref x);
+        DropBorrow();
+        LinkOwn(ref fr);
+    }
 
     // The body, when calling it needs nothing but a frame already on the thread
     // (for RetainUnit) and the caller's stack check.

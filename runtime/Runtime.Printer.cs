@@ -13,12 +13,12 @@ public static partial class Runtime
     private static Symbol? _symReadtable, _symPrintCase, _symPrintReadably, _symPrintBase,
         _symPrintRadix, _symPrintPretty, _symPprintDispatch, _symStandardOutput;
     private static Symbol SymReadtable => _symReadtable ??= Startup.Sym("*READTABLE*");
-    private static Symbol SymPrintCase => _symPrintCase ??= Startup.Sym("*PRINT-CASE*");
-    private static Symbol SymPrintReadably => _symPrintReadably ??= Startup.Sym("*PRINT-READABLY*");
-    private static Symbol SymPrintBase => _symPrintBase ??= Startup.Sym("*PRINT-BASE*");
-    private static Symbol SymPrintRadix => _symPrintRadix ??= Startup.Sym("*PRINT-RADIX*");
-    private static Symbol SymPrintPretty => _symPrintPretty ??= Startup.Sym("*PRINT-PRETTY*");
-    private static Symbol SymPprintDispatch => _symPprintDispatch ??= Startup.Sym("*PRINT-PPRINT-DISPATCH*");
+    private static Symbol SymPrintCase => _symPrintCase ??= PrintSyms.Case;
+    private static Symbol SymPrintReadably => _symPrintReadably ??= PrintSyms.Readably;
+    private static Symbol SymPrintBase => _symPrintBase ??= PrintSyms.Base;
+    private static Symbol SymPrintRadix => _symPrintRadix ??= PrintSyms.Radix;
+    private static Symbol SymPrintPretty => _symPrintPretty ??= PrintSyms.Pretty;
+    private static Symbol SymPprintDispatch => _symPprintDispatch ??= PrintSyms.PprintDispatch;
     private static Symbol SymStandardOutput => _symStandardOutput ??= Startup.Sym("*STANDARD-OUTPUT*");
 
     public static string ApplyPrintCase(string name)
@@ -65,10 +65,13 @@ public static partial class Runtime
             }
 
             case ReadtableCase.Upcase:
+                // The uppercase letters of a name printed in :UPCASE stay as they are: the name itself.
+                if (printCase == "UPCASE") return name;
                 // Apply *print-case* to uppercase chars, leave lowercase as-is
                 return ApplyPrintCaseToChars(name, printCase, char.IsUpper);
 
             case ReadtableCase.Downcase:
+                if (printCase == "DOWNCASE") return name;
                 // Apply *print-case* to lowercase chars, leave uppercase as-is
                 return ApplyPrintCaseToChars(name, printCase, char.IsLower);
 
@@ -552,7 +555,7 @@ public static partial class Runtime
 #endif
         // A PRINT-OBJECT method of the program on a built-in class or on an EQL value
         // takes the object over; until there is one this is a single static read.
-        if (PrintObjectOnBuiltins && TryPrintObjectOverride(obj, escape) is { } overridden)
+        if (PrintObjectMayOverrideAtom(obj) && TryPrintObjectOverride(obj, escape) is { } overridden)
             return overridden;
         // The default PRINT-OBJECT method prints a body whose label is already out.
         if (_circleTable != null && (obj is Cons || obj is LispVector || obj is LispString || obj is LispPathname || LispStruct.TryAs(obj, out _))
@@ -567,7 +570,7 @@ public static partial class Runtime
                                          || (obj is LispVector av && (av.IsCharVector || av.IsBitVector))
                                          || HasUserPrintMethod(obj);
                     var lvl = GetPrintLevel();
-                    if (!isAtomicPrint && lvl.HasValue && _formatConsDepth >= lvl.Value)
+                    if (!isAtomicPrint && lvl.HasValue && PrintLevelDepth >= lvl.Value)
                     {
                         int truncatedLabel = ++_circleLabelCounter;
                         _circleTable[obj] = -truncatedLabel;
@@ -576,7 +579,11 @@ public static partial class Runtime
                     int label = ++_circleLabelCounter;
                     _circleTable[obj] = -label;
                     _pprintDispatchedDirect = false;
-                    var dispatchResult0 = TryPprintDispatch(obj, escape, $"#{label}=".Length);
+                    s_dispatchLabelPrefix = $"#{label}=";
+                    s_dispatchLabelObj = obj;
+                    string? dispatchResult0;
+                    try { dispatchResult0 = TryPprintDispatch(obj, escape, $"#{label}=".Length); }
+                    finally { s_dispatchLabelPrefix = null; s_dispatchLabelObj = null; }
                     if (_pprintDispatchedDirect) return string.Empty;
                     string content;
                     if (dispatchResult0 != null)
@@ -613,7 +620,7 @@ public static partial class Runtime
             // native FormatControl/Message fallback prints "#<TYPE>".
             if (condReport is LispInstanceCondition lic)
             {
-                var poSym = Startup.Sym("PRINT-OBJECT");
+                var poSym = PrintObjectSymbol;
                 if (poSym?.Function is GenericFunction gf
                     && HasSpecializedPrintObjectMethodForInstance(gf, lic.Instance, orAuxiliary: true)
                     && EnterPrintObject(lic.Instance))
@@ -704,12 +711,12 @@ public static partial class Runtime
                         int label = ++_circleLabelCounter;
                         _circleTable[cons] = -label;
                         var lvl = GetPrintLevel();
-                        if (lvl.HasValue && _formatConsDepth >= lvl.Value) return $"#{label}=#";
+                        if (lvl.HasValue && PrintLevelDepth >= lvl.Value) return $"#{label}=#";
                         return $"#{label}={FormatCons(cons, escape)}";
                     }
                 }
                 var level = GetPrintLevel();
-                if (level.HasValue && _formatConsDepth >= level.Value) return "#";
+                if (level.HasValue && PrintLevelDepth >= level.Value) return "#";
                 return FormatCons(cons, escape);
             }
             case Fixnum fix:
@@ -725,8 +732,8 @@ public static partial class Runtime
             case DoubleFloat df:
                 return FormatDoubleFloat(df.Value);
             case LispDecimal dec:
-                // #m<value>: round-trippable, scale preserved (InvariantCulture).
-                return "#m" + dec.Value.ToString(System.Globalization.CultureInfo.InvariantCulture);
+                // <digits>m0: round-trippable, scale preserved, whatever *PRINT-BASE* is.
+                return LispDecimal.FormatLiteral(dec.Value);
             case LispPathname pn:
             {
                 var ns = pn.ToNamestring();
@@ -779,7 +786,7 @@ public static partial class Runtime
                             if (!isAtomicPrint && !HasUserPrintMethod(obj))
                             {
                                 var lvl = GetPrintLevel();
-                                if (lvl.HasValue && _formatConsDepth >= lvl.Value) return $"#{label}=#";
+                                if (lvl.HasValue && PrintLevelDepth >= lvl.Value) return $"#{label}=#";
                             }
                             return $"#{label}={FormatCompound(obj, escape)}";
                         }
@@ -787,7 +794,7 @@ public static partial class Runtime
                     if (!isAtomicPrint && !HasUserPrintMethod(obj))
                     {
                         var level = GetPrintLevel();
-                        if (level.HasValue && _formatConsDepth >= level.Value) return "#";
+                        if (level.HasValue && PrintLevelDepth >= level.Value) return "#";
                     }
                     return FormatCompound(obj, escape);
                 }
@@ -798,7 +805,7 @@ public static partial class Runtime
                 // as the built-in #<GENERIC-FUNCTION ...>.
                 if (obj is GenericFunction ufgf && ufgf.StoredClass is { } ufCls)
                 {
-                    var poSym = Startup.Sym("PRINT-OBJECT");
+                    var poSym = PrintObjectSymbol;
                     if (poSym?.Function is GenericFunction poGf
                         && HasSpecializedPrintObjectMethodForClass(poGf, ufCls)
                         && EnterPrintObject(ufgf))
@@ -844,23 +851,32 @@ public static partial class Runtime
                 try { return FormatString(ifcText, InstanceFormatArguments(lic.Instance)); }
                 catch { }
             }
-            else if (ifc is LispFunction ifn
-                     && RenderFormatControlFunction(ifn, InstanceFormatArguments(lic.Instance)) is string ifnText)
-                return ifnText;
+            else if (ifc is LispFunction ifn)
+                return RenderFormatControlFunctionStrict(ifn, InstanceFormatArguments(lic.Instance));
         }
         if (cond.FormatControl is not Nil)
         {
-            var fmtArgs = cond.FormatArguments is Cons fac
-                ? Startup.ListToArray(fac)
-                : Array.Empty<LispObject>();
             if (FormatControlText(cond.FormatControl) is string fcs)
             {
+                if (cond.RawFormatArgs is LispObject[] rawArgs)
+                    return RenderErrorCondition(fcs, rawArgs);
+                if (cond.FormatArguments is Nil or Cons)
+                {
+                    if (TryFormatSimpleStringList(fcs, cond.FormatArguments) is string fastList) return fastList;
+                }
+                var fmtArgs = cond.FormatArguments is Cons fac
+                    ? Startup.ListToArray(fac)
+                    : Array.Empty<LispObject>();
                 try { return FormatString(fcs, fmtArgs); }
                 catch { }
             }
-            else if (cond.FormatControl is LispFunction ffn
-                     && RenderFormatControlFunction(ffn, fmtArgs) is string ffnText)
-                return ffnText;
+            else if (cond.FormatControl is LispFunction ffn)
+            {
+                var fmtArgs = cond.FormatArguments is Cons fac
+                    ? Startup.ListToArray(fac)
+                    : Array.Empty<LispObject>();
+                return RenderFormatControlFunctionStrict(ffn, fmtArgs);
+            }
         }
         // A condition of a user class with no :REPORT and no format control: the
         // default report names the condition, as SBCL's does (CLHS leaves the text
@@ -966,12 +982,12 @@ public static partial class Runtime
         // Per CLHS 22.1.3.10: *print-readably* overrides *print-length*
         if (GetPrintReadably()) return null;
         LispObject val;
-        if (DynamicBindings.TryGet(Startup.Sym("*PRINT-LENGTH*"), out val))
+        if (DynamicBindings.TryGet(PrintSyms.Length, out val))
         {
             if (val is Nil) return null;
             if (val is Fixnum f) return ClampIndex(f.Value);
         }
-        var sym = Startup.Sym("*PRINT-LENGTH*");
+        var sym = PrintSyms.Length;
         if (sym.IsBound && sym.Value is Fixnum f2) return ClampIndex(f2.Value);
         return null; // default: no limit
     }
@@ -981,12 +997,12 @@ public static partial class Runtime
         // Per CLHS 22.1.3.10: *print-readably* overrides *print-level*
         if (GetPrintReadably()) return null;
         LispObject val;
-        if (DynamicBindings.TryGet(Startup.Sym("*PRINT-LEVEL*"), out val))
+        if (DynamicBindings.TryGet(PrintSyms.Level, out val))
         {
             if (val is Nil) return null;
             if (val is Fixnum f) return ClampIndex(f.Value);
         }
-        var sym = Startup.Sym("*PRINT-LEVEL*");
+        var sym = PrintSyms.Level;
         if (sym.IsBound && sym.Value is Fixnum f2) return ClampIndex(f2.Value);
         return null; // default: no limit
     }
@@ -996,9 +1012,9 @@ public static partial class Runtime
     private static bool GetPrintEscape()
     {
         LispObject val;
-        if (DynamicBindings.TryGet(Startup.Sym("*PRINT-ESCAPE*"), out val))
+        if (DynamicBindings.TryGet(PrintSyms.Escape, out val))
             return !(val is Nil);
-        var sym = Startup.Sym("*PRINT-ESCAPE*");
+        var sym = PrintSyms.Escape;
         if (sym.IsBound && sym.Value != null) return !(sym.Value is Nil);
         return true; // default: escape on
     }
@@ -1114,9 +1130,9 @@ public static partial class Runtime
     private static bool GetPrintGensym()
     {
         LispObject val;
-        if (DynamicBindings.TryGet(Startup.Sym("*PRINT-GENSYM*"), out val))
+        if (DynamicBindings.TryGet(PrintSyms.Gensym, out val))
             return !(val is Nil);
-        var sym = Startup.Sym("*PRINT-GENSYM*");
+        var sym = PrintSyms.Gensym;
         if (sym.IsBound && sym.Value != null) return !(sym.Value is Nil);
         return true; // default: print gensym prefix
     }
@@ -1136,7 +1152,7 @@ public static partial class Runtime
         LispObject val;
         if (DynamicBindings.TryGet(SymPrintRadix, out val))
             return !(val is Nil);
-        var sym = Startup.Sym("*PRINT-RADIX*");
+        var sym = PrintSyms.Radix;
         if (sym.Value != null) return !(sym.Value is Nil);
         return false;
     }
@@ -1325,6 +1341,12 @@ public static partial class Runtime
     // printing at the same time must not see (or lose) each other's updates.
     [ThreadStatic] private static int _formatConsDepth;
     private const int MaxFormatConsDepth = 10000;
+    // Depth the printer has entered only to call a program's PRINT-OBJECT method: it counts for the
+    // column bookkeeping but not for *PRINT-LEVEL*, which the method's own output starts afresh from.
+    [ThreadStatic] private static int _userMethodDepth;
+    /// <summary>Counts the logical blocks begun on this thread (PPRINT-LOGICAL-BLOCK, FORMAT ~<..~:>, the standard pretty printer): tells text that used none from text laid out by one.</summary>
+    [ThreadStatic] internal static int PprintStructureCount;
+    private static int PrintLevelDepth => Math.Max(0, _formatConsDepth - _userMethodDepth);
 
     /// <summary>True when the printer must stop nesting: a ceiling, and the stack itself
     /// (looked at every 64 levels, which is cheap and leaves the margin Compat keeps). The old
@@ -1359,6 +1381,7 @@ public static partial class Runtime
     // *print-circle* support: two-pass algorithm (scan then format)
     // Table states: 1=seen once, 0=seen twice+ (shared), negative=assigned label
     [ThreadStatic] private static Dictionary<object, int>? _circleTable;
+    [ThreadStatic] private static object? _dispatchRootConsumed;
     [ThreadStatic] private static int _circleLabelCounter;
     // Set while a PRINT-OBJECT method runs to find out what it prints: every
     // object printed by a separate call on its stream is scanned into it.
@@ -1368,9 +1391,9 @@ public static partial class Runtime
     private static bool GetPrintCircle()
     {
         LispObject val;
-        if (DynamicBindings.TryGet(Startup.Sym("*PRINT-CIRCLE*"), out val))
+        if (DynamicBindings.TryGet(PrintSyms.Circle, out val))
             return !(val is Nil);
-        var sym = Startup.Sym("*PRINT-CIRCLE*");
+        var sym = PrintSyms.Circle;
         if (sym.IsBound && sym.Value != null) return !(sym.Value is Nil);
         return false;
     }
@@ -1393,6 +1416,30 @@ public static partial class Runtime
     /// so the guard is per object rather than global.</summary>
     [ThreadStatic] private static List<LispObject>? _pprintDispatchInProgress;
 
+    /// <summary>The operator symbols a CONS type's car type names: (EQL op), (MEMBER op ...), and
+    /// (OR ...) of those. A type with any other part names none of that part.</summary>
+    private static void CollectHeadSymbols(LispObject carType, HashSet<LispObject> into)
+    {
+        if (carType is not Cons c || c.Car is not Symbol head) return;
+        if (head.Name == "EQL" && c.Cdr is Cons { Car: Symbol eqSym, Cdr: Nil })
+            into.Add(eqSym);
+        else if (head.Name == "MEMBER")
+        {
+            for (var m = c.Cdr; m is Cons mc; m = mc.Cdr)
+                if (mc.Car is Symbol msym) into.Add(msym);
+        }
+        else if (head.Name == "OR")
+        {
+            for (var m = c.Cdr; m is Cons mc; m = mc.Cdr)
+                CollectHeadSymbols(mc.Car, into);
+        }
+    }
+
+    /// <summary>The "#n=" of the shared object FormatObjectInner is about to dispatch, for a user
+    /// dispatch function that writes into the enclosing pretty stream directly.</summary>
+    [ThreadStatic] private static string? s_dispatchLabelPrefix;
+    [ThreadStatic] private static LispObject? s_dispatchLabelObj;
+
     /// <summary>Try pprint dispatch table: a user entry, else a standard entry
     /// (lists and vectors, printed starting COLBIAS columns after where the
     /// object's text starts). Returns formatted string or null.</summary>
@@ -1408,11 +1455,11 @@ public static partial class Runtime
         // Check *print-pretty*
         LispObject prettyVal;
         bool pretty = false;
-        if (DynamicBindings.TryGet(Startup.Sym("*PRINT-PRETTY*"), out prettyVal))
+        if (DynamicBindings.TryGet(PrintSyms.Pretty, out prettyVal))
             pretty = !(prettyVal is Nil);
         else
         {
-            var sym = Startup.Sym("*PRINT-PRETTY*");
+            var sym = PrintSyms.Pretty;
             if (sym.IsBound && sym.Value != null) pretty = !(sym.Value is Nil);
         }
         if (!pretty) return null;
@@ -1420,7 +1467,7 @@ public static partial class Runtime
         // Get dispatch table
         LispObject tableVal;
         LispPprintDispatchTable? table = null;
-        if (DynamicBindings.TryGet(Startup.Sym("*PRINT-PPRINT-DISPATCH*"), out tableVal))
+        if (DynamicBindings.TryGet(PrintSyms.PprintDispatch, out tableVal))
             table = tableVal as LispPprintDispatchTable;
         if (table == null) return null;
         if (table.Entries.Count > 0)
@@ -1487,6 +1534,26 @@ public static partial class Runtime
     /// otherwise still say T to a function that asks it.</summary>
     [ThreadStatic] private static bool t_matchingPprintEntry;
 
+    /// <summary>Whether RunUserPprintDispatch would find an entry of TABLE for OBJ (the same search, without running it).</summary>
+    private static bool UserPprintEntryMatches(LispObject obj, LispPprintDispatchTable table)
+    {
+        if (_pprintDispatchInProgress != null)
+            for (int i = 0; i < _pprintDispatchInProgress.Count; i++)
+                if (ReferenceEquals(_pprintDispatchInProgress[i], obj)) return false;
+        if (t_matchingPprintEntry) return false;
+        t_matchingPprintEntry = true;
+        try
+        {
+            foreach (var entry in table.Entries.Values)
+            {
+                if (IsUnknownTypeSymbol(entry.TypeSpec is Cons ec ? ec.Car : entry.TypeSpec)) continue;
+                if (MatchesTypeSpec(obj, entry.TypeSpec)) return true;
+            }
+        }
+        finally { t_matchingPprintEntry = false; }
+        return false;
+    }
+
     private static string? RunUserPprintDispatch(LispObject obj, LispPprintDispatchTable table, bool escape,
                                                  bool integrate = false)
     {
@@ -1523,6 +1590,7 @@ public static partial class Runtime
 
         // Call the dispatch function with a string-output-stream and the object
         (_pprintDispatchInProgress ??= new List<LispObject>()).Add(obj);
+        _dispatchRootConsumed = null;
         try
         {
             // The dispatch function may be a function designator: a function object
@@ -1531,7 +1599,7 @@ public static partial class Runtime
             // PPRINT-DISPATCH.9).
             var fn = best.Value.Function as LispFunction
                      ?? (best.Value.Function is Symbol fsym ? fsym.Function as LispFunction : null);
-            var peSym = Startup.Sym("*PRINT-ESCAPE*");
+            var peSym = PrintSyms.Escape;
             var escapeVal = escape ? (LispObject)T.Instance : Nil.Instance;
 
             // The user function is part of the enclosing pretty stream: its own
@@ -1539,8 +1607,18 @@ public static partial class Runtime
             bool share = integrate && _pprintIntegrate && _pprintActive && _pprintBuffering
                          && _pprintStream is System.IO.StringWriter
                          && StagedBuffersAreEmpty();
+            // The label of a shared object goes out before its text: a function that writes
+            // into the pretty stream straight away has no later point to carry it.
+            var labelPrefix = ReferenceEquals(s_dispatchLabelObj, obj) ? s_dispatchLabelPrefix : null;
+            s_dispatchLabelPrefix = null;
+            s_dispatchLabelObj = null;
             if (share)
             {
+                if (labelPrefix != null)
+                {
+                    ((System.IO.StringWriter)_pprintStream!).Write(labelPrefix);
+                    _pprintDispatchedDirect = true;
+                }
                 DynamicBindings.Push(peSym, escapeVal);
                 try { if (fn != null) CallForPrimary(fn, new LispOutputStream(_pprintStream!), obj); }
                 finally { DynamicBindings.Pop(peSym); }
@@ -1743,7 +1821,7 @@ public static partial class Runtime
     /// structure OBJ.</summary>
     private static bool UserPrintObjectApplies(LispObject obj)
     {
-        if (Startup.Sym("PRINT-OBJECT")?.Function is not GenericFunction gf) return false;
+        if (PrintObjectSymbol?.Function is not GenericFunction gf) return false;
         if (obj is LispInstance inst) return HasSpecializedPrintObjectMethodForInstance(gf, inst, orAuxiliary: true);
         return LispStruct.TryAs(obj, out var st) && HasSpecializedPrintObjectMethod(gf, st);
     }
@@ -1855,8 +1933,20 @@ public static partial class Runtime
     {
         if (_circleTable == null || list is not Cons cons) return null;
         if (!_circleTable.TryGetValue(cons, out int state)) return null;
+        // The block a user dispatch function opens on the object being dispatched is that
+        // object's own body: the printer has already written its label, so this is not a
+        // back-reference. Its tail, where the cycle closes, is.
+        if (state < 0 && _pprintDispatchInProgress is { Count: > 0 } inProgress
+            && ReferenceEquals(inProgress[inProgress.Count - 1], cons)
+            && !ReferenceEquals(_dispatchRootConsumed, cons))
+        {
+            _dispatchRootConsumed = cons;
+            return null;
+        }
         if (state < 0) return $"#{-state}#";
-        if (state != 0 || !CdrChainCircular(cons)) return PprintCircleCheckList(list);
+        // A one-cell cycle (a list whose cdr is itself) has no remainder to label: the root takes the
+        // label, as for any other shared list.
+        if (state != 0 || !CdrChainCircular(cons) || ReferenceEquals(cons.Cdr, cons)) return PprintCircleCheckList(list);
         // A circular block prints its root without a label; the remainder is
         // where the cycle is first seen again, so pprint-pop labels it there.
         _circleTable[cons] = 1;
@@ -2007,7 +2097,7 @@ public static partial class Runtime
     /// <summary>True when *PRINT-PRETTY* is in effect.</summary>
     private static bool GetPrintPretty()
     {
-        var sym = Startup.Sym("*PRINT-PRETTY*");
+        var sym = PrintSyms.Pretty;
         if (DynamicBindings.TryGet(sym, out var v)) return v is not Nil;
         return sym.IsBound && sym.Value != null && sym.Value is not Nil;
     }
@@ -2064,7 +2154,7 @@ public static partial class Runtime
             if (dispatched != null) { sb.Append(dispatched); return; }
             // *print-level*: the same cut FormatObject's cons case makes.
             var level = GetPrintLevel();
-            if (level.HasValue && _formatConsDepth >= level.Value) { sb.Append('#'); return; }
+            if (level.HasValue && PrintLevelDepth >= level.Value) { sb.Append('#'); return; }
             if (PrintDepthExceeded()) { sb.Append(DepthGuardForm("(...)", c)); return; }
             FormatConsInto(sb, c, escape);
             return;
@@ -2108,7 +2198,7 @@ public static partial class Runtime
                         int label = ++_circleLabelCounter;
                         _circleTable[c] = -label;
                         var lvl = GetPrintLevel();
-                        if (lvl.HasValue && _formatConsDepth >= lvl.Value)
+                        if (lvl.HasValue && PrintLevelDepth >= lvl.Value)
                         {
                             sb.Append(" . #").Append(label).Append("=#)");
                             return;
@@ -2318,7 +2408,7 @@ public static partial class Runtime
     /// wrongly took the escape branch (; was the condition-only special case).</summary>
     private static string InvokePrintObjectBound(GenericFunction gf, LispObject obj, bool escape)
     {
-        var peSym = Startup.Sym("*PRINT-ESCAPE*");
+        var peSym = PrintSyms.Escape;
         DynamicBindings.Push(peSym, escape ? (LispObject)T.Instance : Nil.Instance);
         try
         {
@@ -2369,7 +2459,7 @@ public static partial class Runtime
     private static string FormatConditionInstance(LispInstanceCondition lic, bool escape)
     {
         var inst = lic.Instance;
-        var poSym = Startup.Sym("PRINT-OBJECT");
+        var poSym = PrintObjectSymbol;
         if (poSym?.Function is GenericFunction gf
             && HasSpecializedPrintObjectMethodForInstance(gf, inst, orAuxiliary: true)
             && EnterPrintObject(inst))
@@ -2402,9 +2492,8 @@ public static partial class Runtime
         {
             if (FormatControlText(fcObj) is string fcStr)
                 return FormatString(fcStr, InstanceFormatArguments(inst));
-            if (fcObj is LispFunction fcFn
-                && RenderFormatControlFunction(fcFn, InstanceFormatArguments(inst)) is string fcText)
-                return fcText;
+            if (fcObj is LispFunction fcFn)
+                return RenderFormatControlFunctionStrict(fcFn, InstanceFormatArguments(inst));
         }
         var cname = inst.Class.Name;
         return $"Condition {ConditionClassNameText(cname)} was signalled.";
@@ -2416,7 +2505,7 @@ public static partial class Runtime
     private static bool HasUserPrintMethod(LispObject obj)
     {
         if (FaslStructSyntax) return false;
-        var poSym = Startup.Sym("PRINT-OBJECT");
+        var poSym = PrintObjectSymbol;
         if (poSym?.Function is not GenericFunction gf) return false;
         if (LispStruct.TryAs(obj, out var st)) return HasSpecializedPrintObjectMethod(gf, st);
         if (obj is LispInstance inst) return HasSpecializedPrintObjectMethodForInstance(gf, inst, orAuxiliary: true);
@@ -2428,13 +2517,14 @@ public static partial class Runtime
         if (PrintDepthExceeded()) return DepthGuardForm("#", obj);
         if (obj is not LispVector && HasUserPrintMethod(obj))
         {
-            var po = Startup.Sym("PRINT-OBJECT");
+            var po = PrintObjectSymbol;
             LispObject target = LispStruct.TryAs(obj, out var ust) ? ust : obj;
             if (po.Function is GenericFunction ugf && EnterPrintObject(target))
             {
                 _formatConsDepth++;
+                _userMethodDepth++;
                 try { return InvokePrintObjectBound(ugf, target, escape); }
-                finally { _formatConsDepth--; ExitPrintObject(target); }
+                finally { _userMethodDepth--; _formatConsDepth--; ExitPrintObject(target); }
             }
         }
         _formatConsDepth++;
@@ -2455,7 +2545,7 @@ public static partial class Runtime
                 // symbol and its slots in order. This is the same escape hatch as
                 // #<n>U: produced only here, read only by ReadConstantFromString.
                 if (FaslStructSyntax) return FormatStructForFasl(st, escape);
-                var poSym = Startup.Sym("PRINT-OBJECT");
+                var poSym = PrintObjectSymbol;
                 if (poSym?.Function is GenericFunction gf && HasSpecializedPrintObjectMethod(gf, st)
                     && EnterPrintObject(st))
                 {
@@ -2469,7 +2559,7 @@ public static partial class Runtime
             // LispInstance (CLOS): dispatch to print-object GF if specialized method exists
             if (obj is LispInstance inst)
             {
-                var poSym = Startup.Sym("PRINT-OBJECT");
+                var poSym = PrintObjectSymbol;
                 if (poSym?.Function is GenericFunction gfInst && HasSpecializedPrintObjectMethodForInstance(gfInst, inst, orAuxiliary: true)
                     && EnterPrintObject(inst))
                 {
@@ -2504,7 +2594,9 @@ public static partial class Runtime
     private static bool HasSpecializedPrintObjectMethodForInstance(GenericFunction gf, LispInstance inst,
                                                                     bool orAuxiliary = false)
     {
-        if (HasSpecializedPrintObjectMethodForClass(gf, inst.Class, orAuxiliary)) return true;
+        var memo = PrintMemoOf(gf, inst.Class);
+        if (orAuxiliary ? memo.WithAuxiliary : memo.Plain) return true;
+        if (!memo.AnyInstanceEql) return false;
         // A method specialised EQL on this very object.
         foreach (var method in gf.Methods)
             if (method.Qualifiers.Length == 0 && method.Specializers.Length >= 1
@@ -2519,15 +2611,38 @@ public static partial class Runtime
     /// whether such a method applies (CLHS 22.1.2: the object's PRINT-OBJECT method).</summary>
     internal static volatile bool PrintObjectOnBuiltins;
 
+    /// <summary>True once such a method can apply to one of the atoms the plain printing paths handle (a string, a
+    /// fixnum, a bignum, a character, a symbol, NIL, T): a method on READTABLE, say, leaves them alone and
+    /// the plain paths stay open for them. Implies PrintObjectOnBuiltins.</summary>
+    internal static volatile bool PrintObjectOnAtoms;
+
     internal static void NotePrintObjectMethod(GenericFunction gf, LispMethod method)
     {
-        if (PrintObjectOnBuiltins || method.Specializers.Length == 0 || gf.Name.Name != "PRINT-OBJECT") return;
+        if ((PrintObjectOnBuiltins && PrintObjectOnAtoms) || method.Specializers.Length == 0
+            || gf.Name.Name != "PRINT-OBJECT") return;
         var spec = method.Specializers[0];
         bool builtin = spec is LispClass sc && sc.IsBuiltIn
                        && sc.Name.Name != "T" && sc.Name.Name != "STANDARD-OBJECT";
         bool eql = spec is EqlSpecializer es && es.Object is not LispInstance;
-        if (builtin || eql) PrintObjectOnBuiltins = true;
+        if (!builtin && !eql) return;
+        bool atoms = eql;
+        if (builtin)
+        {
+            var samples = new LispObject[] { Fixnum.Make(1), new Bignum(System.Numerics.BigInteger.Pow(10, 30)),
+                                             new LispString("x"), LispChar.Make('a'), Nil.Instance, T.Instance };
+            foreach (var sample in samples)
+                if (ClassOf(sample) is LispClass cls
+                    && (ReferenceEquals(cls, spec) || System.Array.IndexOf(cls.ClassPrecedenceList, spec) >= 0))
+                { atoms = true; break; }
+        }
+        if (atoms) PrintObjectOnAtoms = true;
+        PrintObjectOnBuiltins = true;
     }
+
+    /// <summary>The plain printing paths' view of PrintObjectOnBuiltins for a plain atom.</summary>
+    private static bool PrintObjectMayOverrideAtom(LispObject obj)
+        => PrintObjectOnAtoms
+           || (PrintObjectOnBuiltins && !(obj is Fixnum or LispString or Bignum or LispChar or Symbol or Nil or T));
 
     [System.ThreadStatic] private static List<LispObject>? _printOverrideActive;
 
@@ -2536,12 +2651,15 @@ public static partial class Runtime
     private static bool PrintObjectOverrideApplies(LispObject obj)
     {
         if (obj is LispInstance or LispCondition || LispStruct.TryAs(obj, out _)) return false;
-        if (Startup.Sym("PRINT-OBJECT").Function is not GenericFunction gf) return false;
+        if (PrintObjectSymbol.Function is not GenericFunction gf) return false;
         var cls = ClassOf(obj) as LispClass;
         var tClass = FindClass(Startup.Sym("T")) as LispClass;
         var soClass = FindClass(Startup.Sym("STANDARD-OBJECT")) as LispClass;
-        foreach (var method in gf.Methods)
+        // By index: foreach over the interface boxes an enumerator for every printed object.
+        var methods = gf.Methods;
+        for (int mi = 0; mi < methods.Count; mi++)
         {
+            var method = methods[mi];
             if (method.Qualifiers.Length != 0 || method.Specializers.Length == 0) continue;
             var spec = method.Specializers[0];
             if (spec is LispClass sc)
@@ -2563,7 +2681,7 @@ public static partial class Runtime
     private static string? TryPrintObjectOverride(LispObject obj, bool escape)
     {
         if (!PrintObjectOverrideApplies(obj)) return null;
-        var gf = (GenericFunction)Startup.Sym("PRINT-OBJECT").Function!;
+        var gf = (GenericFunction)PrintObjectSymbol.Function!;
         var active = _printOverrideActive ??= new List<LispObject>();
         foreach (var a in active) if (IsTruthy(Eql(a, obj))) return null;
         active.Add(obj);
@@ -2571,8 +2689,38 @@ public static partial class Runtime
         finally { active.RemoveAt(active.Count - 1); }
     }
 
+    internal static long PrintMemoComputes;
+    private static Symbol? _printObjectSymbol;
+    private static Symbol PrintObjectSymbol => _printObjectSymbol ??= Startup.Sym("PRINT-OBJECT");
+
+    private static LispClass.PrintMethodMemo PrintMemoOf(GenericFunction gf, LispClass instClass)
+    {
+        int methodEpoch = GenericFunction.MethodEpoch, classEpoch = System.Threading.Volatile.Read(ref ClassRegistry.Epoch);
+        var memo = instClass.PrintMemo;
+        if (memo != null && ReferenceEquals(memo.Gf, gf) && memo.MethodEpoch == methodEpoch && memo.ClassEpoch == classEpoch)
+            return memo;
+        PrintMemoComputes++;
+        bool plain = HasSpecializedPrintObjectMethodForClassUncached(gf, instClass, false);
+        bool aux = plain || HasSpecializedPrintObjectMethodForClassUncached(gf, instClass, true);
+        bool anyEql = false;
+        foreach (var method in gf.Methods)
+            if (method.Qualifiers.Length == 0 && method.Specializers.Length >= 1
+                && method.Specializers[0] is EqlSpecializer es && es.Object is LispInstance)
+            { anyEql = true; break; }
+        memo = new LispClass.PrintMethodMemo(gf, methodEpoch, classEpoch, plain, aux, anyEql);
+        instClass.PrintMemo = memo;
+        return memo;
+    }
+
     private static bool HasSpecializedPrintObjectMethodForClass(GenericFunction gf, LispClass instClass,
                                                                  bool orAuxiliary = false)
+    {
+        var memo = PrintMemoOf(gf, instClass);
+        return orAuxiliary ? memo.WithAuxiliary : memo.Plain;
+    }
+
+    private static bool HasSpecializedPrintObjectMethodForClassUncached(GenericFunction gf, LispClass instClass,
+                                                                 bool orAuxiliary)
     {
         var tClass = FindClass(Startup.Sym("T")) as LispClass;
         var soClass = FindClass(Startup.Sym("STANDARD-OBJECT")) as LispClass;
@@ -2591,26 +2739,10 @@ public static partial class Runtime
 
     private static bool HasSpecializedPrintObjectMethod(GenericFunction gf, LispStruct st, bool orAuxiliary = true)
     {
-        var tClass = FindClass(Startup.Sym("T")) as LispClass;
         var structClass = FindClassOrNil(st.TypeName) as LispClass;
         if (structClass == null) return false;
-        foreach (var method in gf.Methods)
-        {
-            // Any method more specific than the default one on T applies, including
-            // one specialized on a parent struct: (:include ...) puts that parent in
-            // this class's precedence list, and CL dispatches print-object like any
-            // other generic function. Comparing against the struct's own class alone
-            // printed a sub-struct as #S(...) while its parent printed through the
-            // user's method (quri returns uri-http from a uri printer, say).
-            if ((method.Qualifiers.Length == 0 || orAuxiliary)
-                && method.Specializers.Length >= 1
-                && method.Specializers[0] is LispClass cls
-                && cls != tClass
-                && (cls == structClass
-                    || System.Array.IndexOf(structClass.ClassPrecedenceList, cls) >= 0))
-                return true;
-        }
-        return false;
+        var memo = PrintMemoOf(gf, structClass);
+        return orAuxiliary ? memo.WithAuxiliary : memo.Plain;
     }
 
     /// <summary>While set, a structure prints as `#K(TYPE slot ...)`: slots in
@@ -2680,9 +2812,9 @@ public static partial class Runtime
         // Per CLHS: *print-readably* overrides *print-array*
         if (GetPrintReadably()) return true;
         LispObject val;
-        if (DynamicBindings.TryGet(Startup.Sym("*PRINT-ARRAY*"), out val))
+        if (DynamicBindings.TryGet(PrintSyms.Array, out val))
             return !(val is Nil);
-        var sym = Startup.Sym("*PRINT-ARRAY*");
+        var sym = PrintSyms.Array;
         if (sym.IsBound && sym.Value != null) return !(sym.Value is Nil);
         return true; // default: print array contents
     }
@@ -2915,7 +3047,7 @@ public static partial class Runtime
         if (!GrayTerpri(stream)) w.Write('\n');
         w.Write(FormatTop(obj, true));
         w.Write(' ');
-        w.Flush();
+        if (stream is not LispFileStream) w.Flush();
         UpdateAtLineStart(stream, ' ');
         return obj;
     }
@@ -2947,7 +3079,9 @@ public static partial class Runtime
         var text = FormatTopToPprint(obj, true, stream, w);
         w.Write(text);
         PprintTrackWrite(text);
-        w.Flush();
+        // A file stream's writer is flushed when the stream is closed or on FINISH-OUTPUT, as for PRINC and WRITE
+        // (see TryPrintPlain): flushing after every object cost a system call each.
+        if (stream is not LispFileStream) w.Flush();
         NoteWritten(stream, text);
         return obj;
     }
@@ -2967,7 +3101,7 @@ public static partial class Runtime
 
     internal static bool TryAppendPlainPrintText(LispObject obj, bool escape, System.Text.StringBuilder sb)
     {
-        if (PrintObjectOnBuiltins && PrintObjectOverrideApplies(obj)) return false;
+        if (PrintObjectOnAtoms && PrintObjectOverrideApplies(obj)) return false;
         if (_pprintActive || _circleTable != null || _circleCollect != null) return false;
         if (obj is not (LispString or Fixnum or Bignum or LispChar or Symbol)) return false;
         if (GetPrintReadably()) return false;
@@ -3132,9 +3266,9 @@ public static partial class Runtime
     {
         text = "";
         // A PRINT-OBJECT method of the program on a built-in class takes the object over.
-        if (PrintObjectOnBuiltins) return false;
+        if (PrintObjectOnAtoms) return false;
         if (_pprintActive || _circleTable != null || _circleCollect != null) return false;
-        if (obj is not (LispString or Fixnum or Symbol)) return false;
+        if (obj is not (LispString or Fixnum or Symbol or LispChar or Bignum)) return false;
         // PRINC binds *print-readably* to NIL; a true value is left to the long way.
         if (GetPrintReadably()) return false;
         if (_inPprintDispatch) return false;
@@ -3148,6 +3282,14 @@ public static partial class Runtime
             if (tableVal is not LispPprintDispatchTable table) return false;
             if (table.Entries.Count > 0) return false;
             if (table.Standard && IsStdPprintObject(obj)) return false;
+        }
+        if (obj is LispChar or Bignum)
+        {
+            // The same text the string-stream path appends, from a builder of its own.
+            var sb = new System.Text.StringBuilder();
+            if (!TryAppendPlainPrintText(obj, escape, sb)) return false;
+            text = sb.ToString();
+            return true;
         }
         text = obj switch
         {
@@ -3208,7 +3350,7 @@ public static partial class Runtime
 
     public static string FormatAesthetic(LispObject obj, bool topLevel = true)
     {
-        var readablySym = Startup.Sym("*PRINT-READABLY*");
+        var readablySym = PrintSyms.Readably;
         DynamicBindings.Push(readablySym, Nil.Instance);
         try { return topLevel ? FormatTop(obj, false) : FormatObject(obj, false); }
         finally { DynamicBindings.Pop(readablySym); }
@@ -3218,8 +3360,8 @@ public static partial class Runtime
     {
         { var so = StandardOutputStream(); if (TryPrintPlain(obj, so, false, false)) return obj; }
         // CLHS: princ outputs as if by write with *print-escape* false, *print-readably* false
-        var escapeSym = Startup.Sym("*PRINT-ESCAPE*");
-        var readablySym = Startup.Sym("*PRINT-READABLY*");
+        var escapeSym = PrintSyms.Escape;
+        var readablySym = PrintSyms.Readably;
         DynamicBindings.Push(escapeSym, Nil.Instance);
         DynamicBindings.Push(readablySym, Nil.Instance);
         try
@@ -3256,12 +3398,62 @@ public static partial class Runtime
     internal static Symbol PrinterVariable(int id)
         => s_printerVariableSyms[id] ??= Startup.Sym(s_printerVariables[id]);
 
+    /// <summary>True when *PRINT-PRETTY* is true and the pprint dispatch table has an entry (a user entry
+    /// for a string type included): an object is then printed by the dispatch function, so the direct
+    /// path for a string does not apply. Matches the test TryAppendPlainPrintText makes.</summary>
+    private static bool PprintDispatchMayApply()
+    {
+        bool pretty;
+        if (DynamicBindings.TryGet(SymPrintPretty, out var prettyVal)) pretty = prettyVal is not Nil;
+        else pretty = SymPrintPretty.Value is { } pv && pv is not Nil;
+        if (!pretty) return false;
+        if (!DynamicBindings.TryGet(SymPprintDispatch, out var tableVal)) return true;
+        return tableVal is not LispPprintDispatchTable table || table.Entries.Count > 0;
+    }
+
     public static LispObject Princ2(LispObject obj, LispObject stream)
     {
+        // A string to an open string output stream: appended to the stream's builder, with none of the
+        // printer-variable lookups an object of another type needs (a string prints the same whatever
+        // they hold). WRITE-CHAR and WRITE-STRING take the same direct path.
+        if (obj is LispString plainStr && stream.GetType() == typeof(LispStringOutputStream)
+            && !_pprintActive && !PrintObjectOnAtoms && _circleTable == null && _circleCollect == null)
+        {
+            var sso = System.Runtime.CompilerServices.Unsafe.As<LispStringOutputStream>(stream);
+            if (sso.PlainBuilder is { } psb && !sso.IsClosed && sso.IsCharacterElement && !PprintDispatchMayApply())
+            {
+                AppendStringText(psb, plainStr, false);
+                int pn = psb.Length;
+                if (pn > 0) sso.AtLineStart = psb[pn - 1] == '\n';
+                return obj;
+            }
+        }
+        // A fixnum or a symbol to an open string output stream, with *print-base* 10 and no radix prefix (a
+        // fixnum), and the printer variables a symbol's name depends on left to ApplyPrintCase: appended to the
+        // builder as the long way would print it, minus the lookups that cannot matter here.
+        if ((obj is Fixnum || obj is Symbol) && stream.GetType() == typeof(LispStringOutputStream)
+            && !_pprintActive && !PrintObjectOnAtoms && _circleTable == null && _circleCollect == null)
+        {
+            var sso = System.Runtime.CompilerServices.Unsafe.As<LispStringOutputStream>(stream);
+            if (sso.PlainBuilder is { } psb && !sso.IsClosed && sso.IsCharacterElement && !_inPprintDispatch
+                && !PprintDispatchMayApply() && !GetPrintReadably())
+            {
+                if (obj is Fixnum fx)
+                {
+                    if (GetPrintBase() != 10 || GetPrintRadix()) goto longWay;
+                    psb.Append(fx.Value);
+                }
+                else psb.Append(ApplyPrintCase(System.Runtime.CompilerServices.Unsafe.As<Symbol>(obj).Name));
+                int pn = psb.Length;
+                if (pn > 0) sso.AtLineStart = psb[pn - 1] == '\n';
+                return obj;
+            }
+        }
+        longWay:
         if (TryPrintPlain(obj, stream, false, false)) return obj;
         // CLHS: princ outputs as if by write with *print-escape* false, *print-readably* false
-        var escapeSym = Startup.Sym("*PRINT-ESCAPE*");
-        var readablySym = Startup.Sym("*PRINT-READABLY*");
+        var escapeSym = PrintSyms.Escape;
+        var readablySym = PrintSyms.Readably;
         DynamicBindings.Push(escapeSym, Nil.Instance);
         DynamicBindings.Push(readablySym, Nil.Instance);
         try
@@ -3270,7 +3462,9 @@ public static partial class Runtime
             var text = FormatTopToPprint(obj, false, stream, w);
             w.Write(text);
             PprintTrackWrite(text);
-            w.Flush();
+            // A file stream's writer is flushed when the stream is closed or on FINISH-OUTPUT (see
+            // TryPrintPlain); flushing it after every object cost a system call each.
+            if (stream is not LispFileStream) w.Flush();
             NoteWritten(stream, text);
             return obj;
         }
@@ -3294,7 +3488,9 @@ public static partial class Runtime
             PprintFlushPendingBreak(w);
             w.Write(text);
             PprintTrackWrite(text);
-            w.Flush();
+            // A file stream's writer is flushed when the stream is closed or on FINISH-OUTPUT (see
+            // TryPrintPlain); flushing it after every object cost a system call each.
+            if (stream is not LispFileStream) w.Flush();
             NoteWritten(stream, text);
             return obj;
         }
@@ -3310,19 +3506,19 @@ public static partial class Runtime
     public static LispObject WriteStreamEscape3(LispObject obj, LispObject stream, LispObject value)
     {
         CheckWriteKeywordValue("ESCAPE", value);
-        return WriteStreamCore(obj, stream, Startup.Sym("*PRINT-ESCAPE*"), value);
+        return WriteStreamCore(obj, stream, PrintSyms.Escape, value);
     }
 
     public static LispObject WriteStreamBase3(LispObject obj, LispObject stream, LispObject value)
     {
         CheckWriteKeywordValue("BASE", value);
-        return WriteStreamCore(obj, stream, Startup.Sym("*PRINT-BASE*"), value);
+        return WriteStreamCore(obj, stream, PrintSyms.Base, value);
     }
 
     public static LispObject WriteStreamRadix3(LispObject obj, LispObject stream, LispObject value)
     {
         CheckWriteKeywordValue("RADIX", value);
-        return WriteStreamCore(obj, stream, Startup.Sym("*PRINT-RADIX*"), value);
+        return WriteStreamCore(obj, stream, PrintSyms.Radix, value);
     }
 
     public static LispObject WriteToString(LispObject obj)
@@ -3366,9 +3562,9 @@ public static partial class Runtime
     {
         if (_inBacktraceRender) return "#";   // a nested print escaped back here
         _inBacktraceRender = true;
-        var lvl = Startup.Sym("*PRINT-LEVEL*");
-        var len = Startup.Sym("*PRINT-LENGTH*");
-        var cir = Startup.Sym("*PRINT-CIRCLE*");
+        var lvl = PrintSyms.Level;
+        var len = PrintSyms.Length;
+        var cir = PrintSyms.Circle;
         DynamicBindings.Push(lvl, Fixnum.Make(4));
         DynamicBindings.Push(len, Fixnum.Make(8));
         DynamicBindings.Push(cir, T.Instance);
@@ -3390,10 +3586,56 @@ public static partial class Runtime
         }
     }
 
+    /// <summary>PRINC-TO-STRING of a LispString answered without the printer. A diagnostic for tests.</summary>
+    public static long PrincStringFastPaths;
+    public static long GetPrincStringFastPaths() => PrincStringFastPaths;
+
+    /// <summary>Whether a pprint dispatch table in effect could print OBJ (a string) itself: *PRINT-PRETTY* is true and the
+    /// dispatch table has a user entry or a standard entry for it (TRYPPRINTDISPATCH decides the same way).</summary>
+    private static bool PprintMayPrintString(LispObject obj)
+    {
+        if (!GetPrintPretty()) return false;
+        if (!DynamicBindings.TryGet(PrintSyms.PprintDispatch, out var tableVal)) return false;
+        if (tableVal is not LispPprintDispatchTable table) return false;
+        return table.Entries.Count > 0 || (table.Standard && IsStdPprintObject(obj));
+    }
+
+    private static bool PprintMayPrintCondition(LispCondition cond)
+    {
+        if (!GetPrintPretty()) return false;
+        if (!DynamicBindings.TryGet(PrintSyms.PprintDispatch, out var tableVal)) return false;
+        if (tableVal is not LispPprintDispatchTable table) return false;
+        return table.Entries.Count > 0;
+    }
+
     public static LispObject PrincToString(LispObject obj)
     {
+        // A string princs as its own characters whatever the printer variables say (no escape, no case, no
+        // base): a fresh string without binding *PRINT-READABLY* or running the printer. yason's encoder asks
+        // for the name of every key of every object this way.
+        if (obj is LispString plain && !PprintMayPrintString(plain))
+        {
+            PrincStringFastPaths++;
+            return plain.StrOrNull is { } shared ? new LispString(shared) : new LispString(plain.Value);
+        }
+        // The same for a character vector with a fill pointer or that is adjustable (what the readers of JSON and XML
+        // libraries build their names with).
+        if (obj is LispVector cvec && cvec.IsCharVector && !PprintMayPrintString(cvec))
+        {
+            PrincStringFastPaths++;
+            return new LispString(cvec.ToCharString());
+        }
+        if (obj is LispCondition condFast && condFast is not LispInstanceCondition
+            && !GetPrintCircle() && _circleCollect == null && _circleTable == null
+            && !PprintMayPrintCondition(condFast))
+        {
+            var rSym = PrintSyms.Readably;
+            DynamicBindings.Push(rSym, Nil.Instance);
+            try { return new LispString(GetConditionReport(condFast)); }
+            finally { DynamicBindings.Pop(rSym); }
+        }
         // CLHS: princ-to-string == (write-to-string obj :escape nil :readably nil)
-        var readablySym = Startup.Sym("*PRINT-READABLY*");
+        var readablySym = PrintSyms.Readably;
         DynamicBindings.Push(readablySym, Nil.Instance);
         try
         {
@@ -3600,6 +3842,25 @@ public static partial class Runtime
             stream = streamArg is T ? DynamicBindings.Get(Startup.Sym("*TERMINAL-IO*")) : streamArg;
         else
             stream = DynamicBindings.Get(Startup.Sym("*STANDARD-OUTPUT*"));
+        if (stream.GetType() == typeof(LispStringOutputStream) && !_pprintActive)
+        {
+            var sso = System.Runtime.CompilerServices.Unsafe.As<LispStringOutputStream>(stream);
+            if (sso.PlainBuilder is { } tsb && !sso.IsClosed && sso.IsCharacterElement)
+            {
+                tsb.Append('\n');
+                sso.AtLineStart = true;
+                return Nil.Instance;
+            }
+        }
+        if (stream.GetType() == typeof(LispFileStream))
+        {
+            var pw = PlainFileCharWriter(stream);
+            if (pw != null && pw.TryWriteCharPlain('\n'))
+            {
+                System.Runtime.CompilerServices.Unsafe.As<LispFileStream>(stream).AtLineStart = true;
+                return Nil.Instance;
+            }
+        }
         if (GrayTerpri(stream)) return Nil.Instance;
         var writer = GetTextWriter(stream);
         writer.Write('\n');
@@ -3707,6 +3968,12 @@ public static partial class Runtime
         // line: FRESH-LINE is STREAM-FRESH-LINE there, whose default asks
         // STREAM-START-LINE-P. Writing a newline through the TextWriter bridge
         // instead ignored a stream that tracks its own column.
+        // An open character file stream already at the start of a line: nothing to write.
+        if (stream.GetType() == typeof(LispFileStream))
+        {
+            var ffs = System.Runtime.CompilerServices.Unsafe.As<LispFileStream>(stream);
+            if (ffs.AtLineStart && !ffs.IsClosed && ffs.IsOutput) return Nil.Instance;
+        }
         var grayOut = ResolveGrayOutput(stream);
         if (grayOut != null)
         {
@@ -3825,8 +4092,7 @@ public static partial class Runtime
             // Parse :stream keyword and printer variable bindings
             // Per CLHS 3.4.1.4: first value for duplicate keywords takes precedence
             LispObject? streamArg = null;
-            var seenKeys = new System.Collections.Generic.HashSet<string>();
-            var bindings = new System.Collections.Generic.List<(Symbol, LispObject)>();
+            var bindings = new System.Collections.Generic.List<(Symbol, LispObject)>((args.Length - 1) / 2);
             bool? allowOtherKeys = null;
             // First pass: check for :allow-other-keys (first occurrence wins per CLHS 3.4.1.4)
             for (int i = 1; i < args.Length - 1; i += 2) {
@@ -3837,27 +4103,30 @@ public static partial class Runtime
                 if (args[i] is not Symbol kw)
                     throw new LispErrorException(new LispProgramError("WRITE: invalid keyword argument"));
                 if (kw.Name == "ALLOW-OTHER-KEYS") continue;
-                if (!seenKeys.Add(kw.Name)) continue; // duplicate keyword: skip
+                bool duplicateKey = false;
+                for (int j = 1; j < i; j += 2)
+                    if (args[j] is Symbol earlier && (ReferenceEquals(earlier, kw) || earlier.Name == kw.Name)) { duplicateKey = true; break; }
+                if (duplicateKey) continue; // duplicate keyword: skip
                 if (kw.Name == "STREAM") {
                     streamArg = args[i + 1];
                     continue;
                 }
                 var printVar = kw.Name switch {
-                    "BASE" => Startup.Sym("*PRINT-BASE*"),
-                    "RADIX" => Startup.Sym("*PRINT-RADIX*"),
-                    "ESCAPE" => Startup.Sym("*PRINT-ESCAPE*"),
-                    "PRETTY" => Startup.Sym("*PRINT-PRETTY*"),
-                    "CIRCLE" => Startup.Sym("*PRINT-CIRCLE*"),
-                    "CASE" => Startup.Sym("*PRINT-CASE*"),
-                    "GENSYM" => Startup.Sym("*PRINT-GENSYM*"),
-                    "LEVEL" => Startup.Sym("*PRINT-LEVEL*"),
-                    "LENGTH" => Startup.Sym("*PRINT-LENGTH*"),
-                    "ARRAY" => Startup.Sym("*PRINT-ARRAY*"),
-                    "READABLY" => Startup.Sym("*PRINT-READABLY*"),
-                    "RIGHT-MARGIN" => Startup.Sym("*PRINT-RIGHT-MARGIN*"),
-                    "LINES" => Startup.Sym("*PRINT-LINES*"),
-                    "MISER-WIDTH" => Startup.Sym("*PRINT-MISER-WIDTH*"),
-                    "PPRINT-DISPATCH" => Startup.Sym("*PRINT-PPRINT-DISPATCH*"),
+                    "BASE" => PrintSyms.Base,
+                    "RADIX" => PrintSyms.Radix,
+                    "ESCAPE" => PrintSyms.Escape,
+                    "PRETTY" => PrintSyms.Pretty,
+                    "CIRCLE" => PrintSyms.Circle,
+                    "CASE" => PrintSyms.Case,
+                    "GENSYM" => PrintSyms.Gensym,
+                    "LEVEL" => PrintSyms.Level,
+                    "LENGTH" => PrintSyms.Length,
+                    "ARRAY" => PrintSyms.Array,
+                    "READABLY" => PrintSyms.Readably,
+                    "RIGHT-MARGIN" => PrintSyms.RightMargin,
+                    "LINES" => PrintSyms.Lines,
+                    "MISER-WIDTH" => PrintSyms.MiserWidth,
+                    "PPRINT-DISPATCH" => PrintSyms.PprintDispatch,
                     _ => null
                 };
                 if (printVar != null)
@@ -3882,7 +4151,7 @@ public static partial class Runtime
                 Runtime.PprintFlushPendingBreak(writer);
                 writer.Write(text);
                 Runtime.PprintTrackWrite(text);
-                writer.Flush();
+                if (streamArg is not LispFileStream) writer.Flush();
                 Runtime.NoteWritten(streamArg ?? Nil.Instance, text);
                 return obj;
             } finally {
@@ -3930,7 +4199,7 @@ public static partial class Runtime
             var stream = args.Length >= 2 && args[1] is not Nil ? args[1] : (LispObject)Nil.Instance;
             var w = Runtime.GetOutputWriter(stream);
             // CLHS: pprint is like print but with *print-pretty* T and no trailing space
-            DynamicBindings.Push(Startup.Sym("*PRINT-PRETTY*"), T.Instance);
+            DynamicBindings.Push(PrintSyms.Pretty, T.Instance);
             try {
                 if (!Runtime.GrayTerpri(stream)) w.Write('\n');
                 var ptext = Runtime.FormatTop(obj, true);
@@ -3938,7 +4207,7 @@ public static partial class Runtime
                 w.Flush();
                 Runtime.UpdateAtLineStart(stream, ptext.Length > 0 ? ptext[ptext.Length - 1] : '\n');
             } finally {
-                DynamicBindings.Pop(Startup.Sym("*PRINT-PRETTY*"));
+                DynamicBindings.Pop(PrintSyms.Pretty);
             }
             return MultipleValues.Values(); // pprint returns no values
         }, "PPRINT", -1));
@@ -3960,8 +4229,8 @@ public static partial class Runtime
                 throw new LispErrorException(new LispTypeError(
                     $"PPRINT-NEWLINE: invalid kind {kind}", kind, PprintNewlineKindType()));
             // When *print-pretty* is T, handle newline kinds
-            var prettyVal = DynamicBindings.TryGet(Startup.Sym("*PRINT-PRETTY*"), out var pv) ? pv : Startup.Sym("*PRINT-PRETTY*").Value;
-            if (prettyVal is not Nil)
+            var prettyVal = DynamicBindings.TryGet(PrintSyms.Pretty, out var pv) ? pv : PrintSyms.Pretty.Value;
+            if (prettyVal is not Nil && !(args.Length >= 2 && Runtime.PprintDestIsForeignWrapper(args[1])))
             {
                 var stream = args.Length >= 2 && args[1] is not Nil ? args[1] : (LispObject)Nil.Instance;
                 var w = Runtime.GetOutputWriter(stream);
@@ -3988,7 +4257,7 @@ public static partial class Runtime
             if (args[0] is not Symbol rel || (rel.Name != "BLOCK" && rel.Name != "CURRENT"))
                 throw new LispErrorException(new LispError($"PPRINT-INDENT: invalid relative-to: {args[0]}, expected :BLOCK or :CURRENT"));
             // When *print-pretty* is T, update indentation
-            var prettyVal = DynamicBindings.TryGet(Startup.Sym("*PRINT-PRETTY*"), out var pv) ? pv : Startup.Sym("*PRINT-PRETTY*").Value;
+            var prettyVal = DynamicBindings.TryGet(PrintSyms.Pretty, out var pv) ? pv : PrintSyms.Pretty.Value;
             if (prettyVal is not Nil)
             {
                 int n = args[1] switch
@@ -4024,6 +4293,7 @@ public static partial class Runtime
                 if (k < 0) offset = sos.StartColumn;
             }
             Runtime.PprintStartBlock(w, prefixLen, perLinePrefix, offset);
+            Runtime.PprintBlockObjPush(stream);
             return Nil.Instance;
         }, "%PPRINT-START-BLOCK", -1));
         // %PPRINT-SET-BLOCK-SUFFIX: internal helper (suffix) -> NIL
@@ -4054,9 +4324,15 @@ public static partial class Runtime
         }, "%PPRINT-SHADOW-FINISH", -1));
         // %PPRINT-END-BLOCK: internal helper () -> NIL
         Emitter.CilAssembler.RegisterFunction("%PPRINT-END-BLOCK", new LispFunction(args => {
+            Runtime.PprintBlockObjPop();
             Runtime.PprintEndBlock();
             return Nil.Instance;
         }, "%PPRINT-END-BLOCK", -1));
+        Emitter.CilAssembler.RegisterFunction("%PPRINT-END-BLOCK-ABANDONED", new LispFunction(args => {
+            Runtime.PprintBlockObjPop();
+            Runtime.PprintEndBlockAbandoned(args[0]);
+            return Nil.Instance;
+        }, "%PPRINT-END-BLOCK-ABANDONED", -1));
         // %PPRINT-CIRCLE-SCAN: scan list for shared structure, returns T if scan started
         Emitter.CilAssembler.RegisterFunction("%PPRINT-CIRCLE-SCAN", new LispFunction(args => {
             if (args.Length < 1) return Nil.Instance;
@@ -4111,7 +4387,7 @@ public static partial class Runtime
             if (args[0] is not Symbol kindSym || !Array.Exists(validKinds, k => k == kindSym.Name))
                 throw new LispErrorException(new LispError($"PPRINT-TAB: invalid kind: {args[0]}, expected :LINE, :SECTION, :LINE-RELATIVE, or :SECTION-RELATIVE"));
             // Check *print-pretty*
-            var ppSym = Startup.Sym("*PRINT-PRETTY*");
+            var ppSym = PrintSyms.Pretty;
             var ppVal = DynamicBindings.TryGet(ppSym, out var ppv) ? ppv : ppSym.Value;
             if (ppVal is Nil) return Nil.Instance;
             int colnum = args[1] is Fixnum cn ? (int)cn.Value : 0;
@@ -4174,7 +4450,7 @@ public static partial class Runtime
                 throw new LispErrorException(new LispProgramError("COPY-PPRINT-DISPATCH: too many arguments"));
             LispObject source;
             if (args.Length == 0)
-                source = Startup.Sym("*PRINT-PPRINT-DISPATCH*").Value ?? Nil.Instance;
+                source = PrintSyms.PprintDispatch.Value ?? Nil.Instance;
             else
                 source = args[0];
 
@@ -4194,15 +4470,18 @@ public static partial class Runtime
                 throw new LispErrorException(new LispProgramError("PPRINT-DISPATCH: too many arguments"));
             var obj = args[0];
             LispPprintDispatchTable? table = null;
+            if (args.Length >= 2 && args[1] is not (LispPprintDispatchTable or Nil))
+                throw new LispErrorException(new LispTypeError(
+                    "PPRINT-DISPATCH: not a pprint dispatch table", args[1], Startup.Sym("PPRINT-DISPATCH-TABLE")));
             if (args.Length >= 2 && args[1] is LispPprintDispatchTable t)
                 table = t;
             else
             {
                 LispObject tableVal;
-                if (DynamicBindings.TryGet(Startup.Sym("*PRINT-PPRINT-DISPATCH*"), out tableVal))
+                if (DynamicBindings.TryGet(PrintSyms.PprintDispatch, out tableVal))
                     table = tableVal as LispPprintDispatchTable;
                 else
-                    table = Startup.Sym("*PRINT-PPRINT-DISPATCH*").Value as LispPprintDispatchTable;
+                    table = PrintSyms.PprintDispatch.Value as LispPprintDispatchTable;
             }
             if (table == null)
                 return MultipleValues.Values2(Nil.Instance, Nil.Instance);
@@ -4254,7 +4533,7 @@ public static partial class Runtime
             var table = (args.Length >= 4 && args[3] is not Nil)
                 ? args[3] as LispPprintDispatchTable
                     ?? throw new LispErrorException(new LispTypeError("SET-PPRINT-DISPATCH: invalid table", args[3]))
-                : DynamicBindings.Get(Startup.Sym("*PRINT-PPRINT-DISPATCH*")) as LispPprintDispatchTable;
+                : DynamicBindings.Get(PrintSyms.PprintDispatch) as LispPprintDispatchTable;
             // A malformed type specifier is refused here. Accepted, it made every later
             // print of anything fail the same way, and that failure itself printed
             // the specifier through the same table until the stack ran out.
@@ -4274,7 +4553,13 @@ public static partial class Runtime
             {
                 var key = Runtime.TypeSpecKey(typeSpec);
                 if (func is Nil)
+                {
                     table.Entries.Remove(key);
+                    // The standard entry for a list headed by these operators goes too.
+                    if (table.Standard && typeSpec is Cons rc && rc.Car is Symbol { Name: "CONS" }
+                        && rc.Cdr is Cons rcc && rcc.Cdr is Nil)
+                        CollectHeadSymbols(rcc.Car, table.RemovedHeads);
+                }
                 else
                     table.Entries[key] = (typeSpec, func, priority);
             }
@@ -4290,7 +4575,7 @@ public static partial class Runtime
         }, "PPRINT-POP", -1).WithArgCount(0, 0));
 
         // PRINT-OBJECT: the standard GF for printing
-        if (Startup.Sym("PRINT-OBJECT").Function == null) {
+        if (PrintObjectSymbol.Function == null) {
             var fn = new LispFunction(args => {
                 if (args.Length < 2) throw new LispErrorException(new LispProgramError("PRINT-OBJECT: requires 2 arguments"));
                 var writer = Runtime.GetOutputWriter(args[1]);
@@ -4301,7 +4586,7 @@ public static partial class Runtime
                 return args[0];
             }, "PRINT-OBJECT", -1);
             Emitter.CilAssembler.RegisterFunction("PRINT-OBJECT", fn);
-            Startup.Sym("PRINT-OBJECT").Function = fn;
+            PrintObjectSymbol.Function = fn;
         }
     }
 
@@ -4340,4 +4625,26 @@ public static partial class Runtime
                     Startup.Sym("UNSIGNED-BYTE")));
         }
     }
+}
+
+/// <summary>The printer's control variables, looked up once: Startup.Sym is a lookup by name, and these
+/// are read for every object printed (and the lookups that remain in the printer's own fields are
+/// the same symbols).</summary>
+internal static class PrintSyms
+{
+    internal static readonly Symbol Pretty = Startup.Sym("*PRINT-PRETTY*");
+    internal static readonly Symbol Escape = Startup.Sym("*PRINT-ESCAPE*");
+    internal static readonly Symbol Radix = Startup.Sym("*PRINT-RADIX*");
+    internal static readonly Symbol PprintDispatch = Startup.Sym("*PRINT-PPRINT-DISPATCH*");
+    internal static readonly Symbol Readably = Startup.Sym("*PRINT-READABLY*");
+    internal static readonly Symbol Level = Startup.Sym("*PRINT-LEVEL*");
+    internal static readonly Symbol Length = Startup.Sym("*PRINT-LENGTH*");
+    internal static readonly Symbol Base = Startup.Sym("*PRINT-BASE*");
+    internal static readonly Symbol Circle = Startup.Sym("*PRINT-CIRCLE*");
+    internal static readonly Symbol Gensym = Startup.Sym("*PRINT-GENSYM*");
+    internal static readonly Symbol Array = Startup.Sym("*PRINT-ARRAY*");
+    internal static readonly Symbol Case = Startup.Sym("*PRINT-CASE*");
+    internal static readonly Symbol RightMargin = Startup.Sym("*PRINT-RIGHT-MARGIN*");
+    internal static readonly Symbol MiserWidth = Startup.Sym("*PRINT-MISER-WIDTH*");
+    internal static readonly Symbol Lines = Startup.Sym("*PRINT-LINES*");
 }

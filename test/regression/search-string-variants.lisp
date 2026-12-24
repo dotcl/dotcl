@@ -1,0 +1,38 @@
+;;; SEARCH of two strings with the default test: a string that is a (simple-array character), an adjustable string with a fill
+;;; pointer, a displaced string or a base string takes the same vectorized search as a literal string, over the :START / :END ranges
+;;; and :FROM-END, and gives the answer of the element-by-element search (:TEST #'EQL). The counts are those of SBCL.
+
+(defun %sv-variants (str)
+  "STR as a literal-like string, a (simple-array character), an adjustable string with a fill pointer, a displaced one and a base string."
+  (let* ((n (length str))
+         (simple (let ((s (make-string n))) (replace s str) s))
+         (fp (let ((s (make-array (+ n 5) :element-type 'character :adjustable t :fill-pointer n :initial-element #\Z))) (replace s str) s))
+         (disp (let ((big (make-string (+ n 4) :initial-element #\Q))) (replace big str :start1 2) (make-array n :element-type 'character :displaced-to big :displaced-index-offset 2)))
+         (base (and (every (lambda (c) (< (char-code c) 128)) str) (coerce str 'simple-base-string))))
+    (remove nil (list str simple fp disp base))))
+(defun %sv-grid ()
+  (let ((hay '("" "a" "abcabcabc" "xxabcxxabc" "comma 1 and comma 12" "aaaa" "the quick brown fox" "ab"))
+        (pat '("" "a" "abc" "cab" "comma 1" "aa" "xyz" "c" "brown fox" "abcabcabcabc"))
+        (n 0) (hits 0) (sum 0) (bad nil))
+    (dolist (h hay)
+      (dolist (p pat)
+        (dolist (hv (%sv-variants h))
+          (dolist (pv (%sv-variants p))
+            (dolist (opts '(() (:from-end t) (:start2 1) (:end2 5) (:start1 1) (:end1 1) (:from-end t :start2 2 :end2 8) (:start1 0 :end1 2 :start2 1)))
+              (let ((a (handler-case (apply #'search pv hv opts) (error () :error)))
+                    (b (handler-case (apply #'search pv hv :test #'eql opts) (error () :error))))
+                (incf n)
+                (when (integerp a) (incf hits) (incf sum a))
+                (unless (eql a b) (push (list pv hv opts a b) bad))))))))
+    (list n hits sum (length bad))))
+(defun %sv-misc ()
+  (list (search "b" "abc") (search "bc" "abcabc" :from-end t) (search "" "abc") (search "" "abc" :from-end t) (search "abcd" "abc")
+        (search "A" "abc" :test #'char-equal) (search "ab" (vector #\a #\b)) (search #(1 2) #(0 1 2 3)) (search '(#\b #\c) "abc")
+        (let ((s (make-array 6 :element-type 'character :adjustable t :fill-pointer 3 :initial-contents "abcdef"))) (list (search "def" s) (search "c" s) (search "bc" s :from-end t)))))
+
+(deftest search-string-variants.grid (%sv-grid)
+  (16000 4350 13150 0)
+)
+(deftest search-string-variants.misc (%sv-misc)
+  (1 4 0 3 NIL 0 0 1 1 (NIL 2 1))
+)

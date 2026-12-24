@@ -144,9 +144,14 @@ public static partial class Runtime
 
     // --- Typep ---
 
-    public static bool IsTrueTypep(LispObject obj, LispObject typeSpec) =>
-        (LispStruct.TryAs(obj, out var st) && ReferenceEquals(st.TypeName, typeSpec))
-        || Typep(obj, typeSpec) is not Nil;
+    public static bool IsTrueTypep(LispObject obj, LispObject typeSpec)
+    {
+        // TYPEP, answered as a bool and with the structure test made once.
+        if (LispStruct.TryAs(obj, out var st) && ReferenceEquals(st.TypeName, typeSpec)) return true;
+        if (typeSpec is Symbol sym && SymbolTypeTest(sym) is { } test) return test.Test(obj);
+        if (typeSpec is Cons cs && ConsSpecTest(cs) is { } ctest) return ctest.Test(obj);
+        return TypepGeneral(obj, typeSpec) is not Nil;
+    }
 
     /// <summary>Whether a generic function object is one because its class says so.
     /// A funcallable instance of a user class shares the representation without being
@@ -193,9 +198,83 @@ public static partial class Runtime
     // their epochs, so one built from a cons stays right. A specifier only the
     // general TYPEP can answer is remembered as such (null) and takes that path.
     private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<Cons, SpecTestBox> s_consSpecTests = new();
-    private sealed class SpecTestBox { internal TypeTest? Test; }
+    // The key is the cons, but a specifier built with LIST can be written into later (SETF of a bound, NCONC on a
+    // MEMBER), so a test is used only while the conses it was built from still hold what they held.
+    private sealed class SpecTestBox { internal volatile SpecTestEntry? Entry; }
+
+    // What every cons of a specifier held when something was derived from it.
+    internal sealed class ConsTreeSnapshot
+    {
+        // The most conses a snapshot covers.
+        private const int MaxConses = 4096;
+        private readonly Cons[] _conses;
+        private readonly LispObject[] _parts;   // the CAR and CDR of each, as they were
+
+        private ConsTreeSnapshot(Cons[] conses, LispObject[] parts)
+        { _conses = conses; _parts = parts; }
+
+        internal static readonly ConsTreeSnapshot Empty = new(Array.Empty<Cons>(), Array.Empty<LispObject>());
+
+        internal bool StillHolds()
+        {
+            var conses = _conses;
+            var parts = _parts;
+            for (int i = 0; i < conses.Length; i++)
+                if (!ReferenceEquals(conses[i].Car, parts[2 * i]) || !ReferenceEquals(conses[i].Cdr, parts[2 * i + 1]))
+                    return false;
+            return true;
+        }
+
+        // Null when the tree is too large to keep.
+        internal static ConsTreeSnapshot? Take(Cons spec)
+        {
+            // Every cons of the tree, each once (a MEMBER element may be a circular list).
+            var conses = new List<Cons> { spec };
+            HashSet<Cons>? seen = null;
+            var parts = new List<LispObject>();
+            for (int i = 0; i < conses.Count && conses.Count <= MaxConses; i++)
+            {
+                var c = conses[i];
+                LispObject car = c.Car, cdr = c.Cdr;
+                parts.Add(car);
+                parts.Add(cdr);
+                if (car is Cons a) Visit(a);
+                if (cdr is Cons d) Visit(d);
+            }
+            return conses.Count > MaxConses ? null : new ConsTreeSnapshot(conses.ToArray(), parts.ToArray());
+
+            void Visit(Cons next)
+            {
+                seen ??= new HashSet<Cons>(ReferenceEqualityComparer.Instance) { spec };
+                if (seen.Add(next)) conses.Add(next);
+            }
+        }
+    }
+
+    private sealed class SpecTestEntry
+    {
+        private readonly ConsTreeSnapshot _snapshot;
+        internal readonly TypeTest? Test;
+
+        private SpecTestEntry(ConsTreeSnapshot snapshot, TypeTest? test)
+        { _snapshot = snapshot; Test = test; }
+
+        internal bool StillHolds() => _snapshot.StillHolds();
+
+        internal static SpecTestEntry Build(Cons spec)
+        {
+            var snapshot = ConsTreeSnapshot.Take(spec);
+            if (snapshot == null) return new SpecTestEntry(ConsTreeSnapshot.Empty, null);
+
+            TypeTest? built = null;
+            try { if (WellFormedCachedSpec(spec)) built = BuildTypeTest(spec); }
+            catch (LispErrorException) { built = null; }
+            return new SpecTestEntry(snapshot, built is GeneralTypeTest ? null : built);
+        }
+    }
+
     [System.ThreadStatic] private static Cons? t_lastSpec;
-    [System.ThreadStatic] private static TypeTest? t_lastSpecTest;
+    [System.ThreadStatic] private static SpecTestEntry? t_lastSpecEntry;
 
     // Only a specifier whose every part is one the built tests answer exactly as the
     // general TYPEP does is cached. Anything malformed (a dotted list, a part that is not
@@ -203,7 +282,16 @@ public static partial class Runtime
     private static bool WellFormedCachedSpec(LispObject spec)
     {
         if (spec is Symbol) return true;
-        if (spec is not Cons c || c.Car is not Symbol head || head.HomePackage != Startup.CL) return false;
+        if (spec is not Cons c || c.Car is not Symbol head) return false;
+        if (head.HomePackage != Startup.CL)
+        {
+            // (NAME arg...) for a DEFTYPE'd NAME: its test expands it once and again after a DEFTYPE or class change
+            // (CompoundDeftypeTypeTest), where the general TYPEP calls the expander at every test.
+            if (head.HomePackage is not Package hp || hp == Startup.CL || !TryGetTypeExpander(head, out _)) return false;
+            LispObject rest = c.Cdr;
+            while (rest is Cons rc) rest = rc.Cdr;
+            return rest is Nil;
+        }
         int n = 0;
         LispObject cur = c.Cdr;
         for (; cur is Cons pc; cur = pc.Cdr) n++;
@@ -235,25 +323,47 @@ public static partial class Runtime
         }
     }
 
+    // The conses this thread has met once and not yet recorded in a table of this file. A specifier made afresh at
+    // each call ((TYPEP X (LIST 'INTEGER 0 N)), or the expansion of a DEFTYPE the general TYPEP just made) is never met
+    // twice, and an entry in a ConditionalWeakTable for each of them is a dependent handle that every later collection
+    // has to look through: millions of them made each gen0 collection of the process some thirty times slower, and
+    // nothing frees them but the collection of their keys. A constant of the code is met at every call of its site and is
+    // recorded the second time.
+    [System.ThreadStatic] private static Cons?[]? t_seenSpecs;
+    [System.ThreadStatic] private static Cons?[]? t_seenValidated;
+
+    private static bool MetBefore(Cons spec, ref Cons?[]? table)
+    {
+        var seen = table ??= new Cons?[64];
+        int slot = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(spec) & 63;
+        if (ReferenceEquals(seen[slot], spec) || ReferenceEquals(seen[slot ^ 1], spec)) return true;
+        seen[slot ^ 1] = seen[slot];   // two ways: two constants that share a slot are both kept
+        seen[slot] = spec;
+        return false;
+    }
+
     private static TypeTest? ConsSpecTest(Cons spec)
     {
-        if (ReferenceEquals(spec, t_lastSpec)) return t_lastSpecTest;
-        var box = s_consSpecTests.GetValue(spec, static c =>
-        {
-            TypeTest? built = null;
-            try { if (WellFormedCachedSpec(c)) built = BuildTypeTest(c); }
-            catch (LispErrorException) { built = null; }
-            return new SpecTestBox { Test = built is GeneralTypeTest ? null : built };
-        });
+        if (ReferenceEquals(spec, t_lastSpec) && t_lastSpecEntry!.StillHolds()) return t_lastSpecEntry.Test;
+        if (!s_consSpecTests.TryGetValue(spec, out var known) && !MetBefore(spec, ref t_seenSpecs)) return null;
+        var box = known ?? s_consSpecTests.GetValue(spec, static _ => new SpecTestBox());
+        var entry = box.Entry;
+        if (entry == null || !entry.StillHolds()) box.Entry = entry = SpecTestEntry.Build(spec);
         t_lastSpec = spec;
-        t_lastSpecTest = box.Test;
-        return box.Test;
+        t_lastSpecEntry = entry;
+        return entry.Test;
     }
+
+    // How many times the general interpretation ran (read by the regression tests: a class test that
+    // answers from the instance must not come here).
+    private static long s_typepGeneralCalls;
+    public static long TypepGeneralCallCount() => System.Threading.Volatile.Read(ref s_typepGeneralCalls);
 
     /// <summary>TYPEP by interpreting the specifier. Typep answers a symbol
     /// from the test built for it (Runtime.TypeTest.cs) when there is one.</summary>
     private static LispObject TypepGeneral(LispObject obj, LispObject typeSpec)
     {
+        s_typepGeneralCalls++;
         if (typeSpec is not (Symbol or Nil or T or Cons or LispClass))
             CheckTypeSpecifierObject(typeSpec);
         if (typeSpec is Symbol csym && ReferenceEquals(csym.HomePackage, Startup.CL)
@@ -519,7 +629,7 @@ public static partial class Runtime
                         // GetValue, not Add: two threads that both miss the lookup above would
                         // both Add, and the second throws "An item with the same key has already
                         // been added".
-                        s_validatedTypeSpecs.GetValue(compound, static _ => s_validatedMarker);
+                        if (MetBefore(compound, ref t_seenValidated)) s_validatedTypeSpecs.GetValue(compound, static _ => s_validatedMarker);
                         s_lastValidatedSpec = compound;
                     }
                     else s_lastValidatedSpec = compound;
@@ -1064,6 +1174,12 @@ public static partial class Runtime
           || (obj is LispCondition cond && ConditionTypeMatches(cond.ConditionTypeName, typeName))
           || (obj is GenericFunction gf2 && gf2.StoredClass != null && ClassMatchesCPL(gf2.StoredClass, typeName))
           || (obj is LispMethod lm2 && lm2.MetaClass != null && ClassMatchesCPL(lm2.MetaClass, typeName))
+          // A generic function or method of the standard classes: its class is the system one, and
+          // the metaobject classes above it (METAOBJECT, FUNCALLABLE-STANDARD-OBJECT) apply.
+          || (obj is GenericFunction gf3 && gf3.StoredClass == null && IsGenericFunctionClass(gf3)
+              && ClassOf(obj) is LispClass gfc && ClassMatchesCPL(gfc, typeName))
+          || (obj is LispMethod lm3 && lm3.MetaClass == null
+              && ClassOf(obj) is LispClass mc3 && ClassMatchesCPL(mc3, typeName))
     };
 
     /// <summary>Check if obj is a LispStruct that satisfies FLOAT type (for cross-compilation target-float structs).</summary>
@@ -1973,7 +2089,43 @@ public static partial class Runtime
               $"rate={s_ctypeHits * 100 / Math.Max(1, s_ctypeHits + s_ctypeMisses)}%"
             : "collection off; (dotcl:%ctype-stats t) to start counting";
 
+    // SUBTYPEP of two COMMON-LISP symbols (a library asking (SUBTYPEP 'CHARACTER 'BASE-CHAR) once per string,
+    // UIOP's STRCAT among them) is a fact about the standard type lattice. The answer, both values, is kept
+    // until a DEFTYPE is registered (TypeExpanderEpoch moves); a name outside COMMON-LISP is never cached.
+    private static System.Collections.Concurrent.ConcurrentDictionary<(Symbol, Symbol), (LispObject, LispObject)>? _lz_s_clSubtypepCache;
+    private static System.Collections.Concurrent.ConcurrentDictionary<(Symbol, Symbol), (LispObject, LispObject)> s_clSubtypepCache => System.Threading.Volatile.Read(ref _lz_s_clSubtypepCache) ?? System.Threading.Interlocked.CompareExchange(ref _lz_s_clSubtypepCache, new(), null) ?? _lz_s_clSubtypepCache!;
+    private static int s_clSubtypepEpoch = -1;
+
+    /// <summary>Counts the SUBTYPEP calls answered from the COMMON-LISP pair cache; a test reads it.</summary>
+    [ThreadStatic] public static long SubtypepPairCacheHits;
+
     public static LispObject Subtypep(LispObject type1, LispObject type2)
+    {
+        if (type1 is Symbol a && type2 is Symbol b && s_subtypepDepth == 0
+            && ReferenceEquals(a.HomePackage, Startup.CL) && ReferenceEquals(b.HomePackage, Startup.CL))
+        {
+            int epoch = System.Threading.Volatile.Read(ref TypeExpanderEpoch);
+            if (epoch != System.Threading.Volatile.Read(ref s_clSubtypepEpoch))
+            {
+                s_clSubtypepCache.Clear();
+                System.Threading.Volatile.Write(ref s_clSubtypepEpoch, epoch);
+            }
+            if (s_clSubtypepCache.TryGetValue((a, b), out var hit))
+            {
+                SubtypepPairCacheHits++;
+                MultipleValues.SetPair(hit.Item1, hit.Item2);
+                return hit.Item1;
+            }
+            var r = SubtypepUncached(type1, type2);
+            var mv = MultipleValues.Get();
+            if (mv.Length == 2 && epoch == System.Threading.Volatile.Read(ref TypeExpanderEpoch))
+                s_clSubtypepCache[(a, b)] = (mv[0], mv[1]);
+            return r;
+        }
+        return SubtypepUncached(type1, type2);
+    }
+
+    private static LispObject SubtypepUncached(LispObject type1, LispObject type2)
     {
         bool isTopLevel = s_subtypepDepth == 0;
         s_subtypepDepth++;
@@ -2004,6 +2156,10 @@ public static partial class Runtime
         => MultipleValues.PrimaryAlone(Subtypep(type1, type2));
     public static LispObject SubtypepPair(LispObject type1, LispObject type2)
         => MultipleValues.Paired(Subtypep(type1, type2));
+    /// <summary>SUBTYPEP at the tail of a body whose caller passed a value mode.</summary>
+    public static LispObject SubtypepMode(LispObject type1, LispObject type2, int mode) =>
+        mode == MultipleValues.ModePrimary ? SubtypepPrimary(type1, type2)
+                                           : MultipleValues.PairMode(MultipleValues.Paired(Subtypep(type1, type2)), mode);
 
     /// <summary>An object that can never be a type specifier (a number, character,
     /// string, vector, hash table, package or function) given to TYPEP or SUBTYPEP.</summary>
@@ -2935,6 +3091,7 @@ public static partial class Runtime
             ["SIMPLE-TYPE-ERROR"] = new[] { "SIMPLE-CONDITION", "TYPE-ERROR", "ERROR", "SERIOUS-CONDITION", "CONDITION", "STANDARD-OBJECT", "T" },
             ["TYPE-ERROR"] = new[] { "ERROR", "SERIOUS-CONDITION", "CONDITION", "STANDARD-OBJECT", "T" },
             ["PROGRAM-ERROR"] = new[] { "ERROR", "SERIOUS-CONDITION", "CONDITION", "STANDARD-OBJECT", "T" },
+            ["FORMAT-ERROR"] = new[] { "ERROR", "SERIOUS-CONDITION", "CONDITION", "STANDARD-OBJECT", "T" },
             ["CONTROL-ERROR"] = new[] { "ERROR", "SERIOUS-CONDITION", "CONDITION", "STANDARD-OBJECT", "T" },
             ["CELL-ERROR"] = new[] { "ERROR", "SERIOUS-CONDITION", "CONDITION", "STANDARD-OBJECT", "T" },
             ["UNDEFINED-FUNCTION"] = new[] { "CELL-ERROR", "ERROR", "SERIOUS-CONDITION", "CONDITION", "STANDARD-OBJECT", "T" },

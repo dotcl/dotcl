@@ -2,8 +2,8 @@
 ;;; dotcl:compare-and-swap / atomic-incf / atomic-decf expand through
 ;;; get-setf-expansion, so every SETF-able place works; a single global monitor
 ;;; makes them correct under concurrency (lock-based, not lock-free).  (CAR X) and
-;;; (CDR X) are the exception: the runtime swaps the cons's field directly, with no
-;;; lock (see the end of this file).
+;;; (CDR X), an SVREF and a structure slot accessor are the exception: the runtime swaps the
+;;; field directly, with no lock (see the end of this file and struct-slot-cas-lock-free.lisp).
 ;;; compare-and-swap returns the PRIOR value (sb-ext/CCL convention): success is
 ;;; (eq old ret), and a failed CAS returns the current value for the next retry.
 
@@ -178,9 +178,9 @@
 
 (deftest cas-one-lock-for-every-expansion
   (mapcar (lambda (form) (%cas-lock-names (macroexpand-1 form)))
-          '((dotcl:compare-and-swap (svref v 0) 1 2)
+          '((dotcl:compare-and-swap (aref v 0) 1 2)
             (dotcl:atomic-incf (gethash k h))
-            (dotcl:atomic-decf (svref v 0) 2)
+            (dotcl:atomic-decf (aref v 0) 2)
             (dotcl:compare-and-swap *cas-special* 1 2)
             (dotcl:atomic-incf *cas-special*)
             (dotcl:compare-and-swap (getf p :k) 1 2)))

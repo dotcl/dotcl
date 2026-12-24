@@ -253,8 +253,11 @@ public static class Debugger
                         // the next line, here or after the restart.
                         ReplHistory.BeforeEval(expr);
                         var result = Runtime.Eval(expr);
+                        var values = MultipleValues.Of(result);
                         ReplHistory.AfterEval(result);
-                        ReplLoop.Out.WriteLine(ReplColor.ForOut("RESULT", Runtime.FormatTop(result, true)));
+                        Runtime.FreshLine0();
+                        foreach (var value in values)
+                            ReplLoop.Out.WriteLine(ReplColor.ForOut("RESULT", Runtime.FormatTop(value, true)));
                     }
                 }
                 catch (Exception ex)

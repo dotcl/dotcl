@@ -47,8 +47,78 @@ public static partial class Runtime
 
     [ThreadStatic] private static List<CompilerUnit>? s_compilerUnits;
 
+    [ThreadStatic] private static string? s_remapConcatFull;
+    [ThreadStatic] private static (int startLine, string path)[]? s_remapLines;
+
+    /// <summary>While a project build compiles its concatenated unit: where warnings that name that file are mapped back to the
+    /// source file and line the text came from. NULL arguments end it.</summary>
+    internal static void SetBuildWarningRemap(string? concatPath, (int startLine, string path)[]? lineMap)
+    {
+        s_remapLines = lineMap;
+        if (concatPath == null) { s_remapConcatFull = null; return; }
+        try { s_remapConcatFull = System.IO.Path.GetFullPath(concatPath); }
+        catch { s_remapConcatFull = concatPath; }
+    }
+
+    /// <summary>For a test: the same, from the concatenated file and the source files it was made of (one path per line).</summary>
+    public static LispObject SetBuildWarningRemapForTest(LispObject concatPath, LispObject sourcePathsByLine)
+    {
+        var paths = sourcePathsByLine is LispString s && s.Value.Length > 0
+            ? s.Value.Split('\n') : null;
+        if (paths == null || concatPath is not LispString c) { SetBuildWarningRemap(null, null); return Nil.Instance; }
+        SetBuildWarningRemap(c.Value, DotclBuild.BuildConcatLineMap(paths));
+        return T.Instance;
+    }
+
+    private static (string? file, int line) RemapBuildLocation(string? file, int line)
+    {
+        if (file == null || s_remapConcatFull == null || s_remapLines is not { Length: > 0 } map) return (file, line);
+        string full;
+        try { full = System.IO.Path.GetFullPath(file); } catch { return (file, line); }
+        if (!string.Equals(full, s_remapConcatFull, StringComparison.OrdinalIgnoreCase)) return (file, line);
+        int idx = 0;
+        for (int i = 0; i < map.Length; i++)
+            if (map[i].startLine <= line) idx = i; else break;
+        return (map[idx].path, line - map[idx].startLine + 1);
+    }
+
     private static CompilerUnit? CurrentCompilerUnit =>
         s_compilerUnits is { Count: > 0 } l ? l[l.Count - 1] : null;
+
+    /// <summary>Where a warning raised while compiling comes from, as indented lines to put
+    /// after its text: the file (and line), the top-level form as its operator and name
+    /// (DEFUN OUTER).
+    /// Null outside COMPILE-FILE.</summary>
+    internal static string? CompilerWarningContext()
+    {
+        var u = CurrentCompilerUnit;
+        if (u == null) return null;
+        // Only while COMPILE-FILE runs: a unit is also open when a source file is loaded, and
+        // a WARN from running code is not about the file being compiled.
+        bool compiling = DynamicBindings.TryGet(Startup.Sym("*COMPILE-FILE-TRUENAME*"), out var cft) && cft is not Nil;
+#if DOTCL_EMIT
+        // LOAD of a source file compiles each form and then runs it: the compile half is the
+        // compiler's, the run half is the program's own WARN.
+        if (!compiling && u.File != null && u.TopForm != null && !s_runningTopLevelForm
+            && !u.File.EndsWith(".sil", StringComparison.OrdinalIgnoreCase)
+            && !u.File.EndsWith(".ufsl", StringComparison.OrdinalIgnoreCase))
+            compiling = true;
+#endif
+        if (!compiling) return null;
+        var sb = new System.Text.StringBuilder();
+        if (u.File != null)
+        {
+            var (shownFile, shownLine) = RemapBuildLocation(u.File, u.TopLine);
+            sb.Append("\n  file: ").Append(shownFile).Append(shownLine > 0 ? ":" + shownLine : "");
+        }
+        if (u.TopForm is Cons top && top.Car is Symbol op)
+        {
+            sb.Append("\n  in: ").Append(op.Name);
+            if (top.Cdr is Cons rest && rest.Car is Symbol name)
+                sb.Append(' ').Append(name.Name);
+        }
+        return sb.Length == 0 ? null : sb.ToString();
+    }
 
     private static Symbol? CompilerSym(string name, string package)
     {
@@ -324,19 +394,44 @@ public static partial class Runtime
         unit.Functions.Clear();
     }
 
+    /// <summary>The compiler context as it was when a condition was signalled: the raw values, not the plist,
+    /// which is built only when DOTCL:COMPILER-CONDITION-SOURCE asks. A program that signals conditions while
+    /// its own file is being LOADed pays one small object per condition, not a list of 18 conses.</summary>
+    private sealed class SourceSnapshot
+    {
+        public string? File;
+        public int TopLine, TopPosition, FormLine, FormPosition;
+        public LispObject? Form, TopForm;
+    }
+
     /// <summary>Snapshot the current compiler context onto CONDITION.</summary>
     internal static void CaptureCompilerSource(LispCondition condition)
     {
         if (condition.CompilerSource != null) return;
         var unit = CurrentCompilerUnit;
-        if (unit != null) condition.CompilerSource = MakeContext(unit, keepCells: false);
+        if (unit != null)
+            condition.CompilerSource = new SourceSnapshot
+            {
+                File = unit.File, TopLine = unit.TopLine, TopPosition = unit.TopPosition,
+                FormLine = unit.FormLine, FormPosition = unit.FormPosition, Form = unit.Form, TopForm = unit.TopForm
+            };
+    }
+
+    private static LispObject SnapshotContext(SourceSnapshot s)
+    {
+        var u = new CompilerUnit(s.File)
+        {
+            TopLine = s.TopLine, TopPosition = s.TopPosition, FormLine = s.FormLine, FormPosition = s.FormPosition,
+            Form = s.Form, TopForm = s.TopForm
+        };
+        return MakeContext(u, keepCells: false);
     }
 
     /// <summary><lispdoc>(dotcl:compiler-condition-source &amp;optional condition) -- The source position of a condition signalled during compilation, as the plist (:file PATH :line N :position N :subform-line N :subform-position N :top-level-line N :top-level-position N :form FORM :top-level-form FORM) that DOTCL:*COMPILER-CONTEXT* holds. With CONDITION, the position saved when that condition was signalled; otherwise the current compilation's. NIL outside a compilation.</lispdoc></summary>
     public static LispObject CompilerConditionSource(LispObject[] args)
     {
-        if (args.Length > 0 && args[0] is LispCondition c && c.CompilerSource != null)
-            return c.CompilerSource;
+        if (args.Length > 0 && args[0] is LispCondition c && c.CompilerSource is SourceSnapshot snap)
+            return SnapshotContext(snap);
         var unit = CurrentCompilerUnit;
         if (unit != null) return unit.Context;
         var sym = CompilerSym("*COMPILER-CONTEXT*", "DOTCL");

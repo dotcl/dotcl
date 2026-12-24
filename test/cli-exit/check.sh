@@ -612,6 +612,65 @@ case "$lt_out" in
   *) echo "  FAIL load-truename-symlink: $lt_out"; fails=$((fails + 1)) ;;
 esac
 
+# Standard output that is a file or a pipe is line buffered (one write per line, as SBCL's is). What is waiting
+# must still come out: at the end of a script, after DOTCL:QUIT, before anything is written to standard error (so
+# the two keep their order in a shared file), and before the process waits on standard input (a prompt).
+cat > "$WORK/so-tail.lisp" <<'EOF2'
+(write-string "tail-without-newline")
+EOF2
+so_out=$("$exe" "$boot_flag" "$boot_file" "$WORK/so-tail.lisp" 2>&1 < /dev/null | grep -v '^;;')
+[ "$so_out" = "tail-without-newline" ] && echo "  ok   stdout-partial-line-at-end" \
+  || { echo "  FAIL stdout-partial-line-at-end: '$so_out'"; fails=$((fails + 1)); }
+
+cat > "$WORK/so-quit.lisp" <<'EOF2'
+(write-string "before-quit")
+(dotcl:quit 3)
+EOF2
+set +e
+"$exe" "$boot_flag" "$boot_file" "$WORK/so-quit.lisp" > "$WORK/so-quit.out" 2>/dev/null < /dev/null
+so_code=$?
+set -e
+{ [ "$so_code" -eq 3 ] && [ "$(cat "$WORK/so-quit.out")" = "before-quit" ]; } \
+  && echo "  ok   stdout-partial-line-at-quit" \
+  || { echo "  FAIL stdout-partial-line-at-quit: exit $so_code '$(cat "$WORK/so-quit.out")'"; fails=$((fails + 1)); }
+
+cat > "$WORK/so-order.lisp" <<'EOF2'
+(write-string "a")
+(write-string "B" *error-output*)
+(write-string "c")
+(write-line "D" *error-output*)
+(write-line "-end")
+EOF2
+"$exe" "$boot_flag" "$boot_file" "$WORK/so-order.lisp" > "$WORK/so-order.out" 2>&1 < /dev/null
+so_order=$(grep -v '^;;' "$WORK/so-order.out" | tr '\n' '|')
+[ "$so_order" = "aBcD|-end|" ] && echo "  ok   stdout-stderr-order" \
+  || { echo "  FAIL stdout-stderr-order: '$so_order'"; fails=$((fails + 1)); }
+
+cat > "$WORK/so-prompt.lisp" <<'EOF2'
+(write-string "name? ")
+(let ((l (read-line *standard-input* nil "EOF"))) (format t "got ~A~%" l))
+EOF2
+so_prompt=$(echo bob | "$exe" "$boot_flag" "$boot_file" "$WORK/so-prompt.lisp" 2>&1 | grep -v '^;;' | tr '\n' '|')
+[ "$so_prompt" = "name? got bob|" ] && echo "  ok   stdout-prompt-before-read" \
+  || { echo "  FAIL stdout-prompt-before-read: '$so_prompt'"; fails=$((fails + 1)); }
+
+# Output is the same and allocation is nil per line: 50000 WRITE-LINEs and WRITE-CHARs to a file.
+cat > "$WORK/so-alloc.lisp" <<'EOF2'
+(defun alloc () (dotnet:static "System.GC" "GetAllocatedBytesForCurrentThread"))
+(dotimes (i 2000) (write-line "x") (write-char #\y) (terpri))
+(let ((a (alloc)))
+  (dotimes (i 50000) (write-line "line") (write-char #\y) (terpri) (finish-output))
+  (format *error-output* "SOALLOC ~D~%" (round (- (alloc) a) 50000)))
+EOF2
+"$exe" "$boot_flag" "$boot_file" "$WORK/so-alloc.lisp" > "$WORK/so-alloc.out" 2> "$WORK/so-alloc.err" < /dev/null
+so_b=$(sed -n 's/^SOALLOC //p' "$WORK/so-alloc.err")
+so_lines=$(wc -l < "$WORK/so-alloc.out" | tr -d ' ')
+if [ -n "$so_b" ] && [ "$so_b" -le 16 ] && [ "$so_lines" -eq 104000 ]; then
+  echo "  ok   stdout-line-allocation ($so_b B per round, $so_lines lines)"
+else
+  echo "  FAIL stdout-line-allocation: '$so_b' B per round (<= 16), $so_lines lines (104000)"; fails=$((fails + 1))
+fi
+
 if [ "$fails" -gt 0 ]; then
   echo "cli-exit: $fails check(s) failed" >&2
   exit 1

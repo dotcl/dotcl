@@ -18,7 +18,8 @@ is a good guide to what its dotcl backend calls:
   `get-host-name`. IP literals, including `"0.0.0.0"` and `"::"`, are never
   sent to the resolver
 - one call for the usual jobs: `tcp-connect`, `tcp-listen`, `udp-open`, and
-  `wait-for-input` over several sockets
+  `wait-for-input` over several sockets (it waits in short slices, so
+  `destroy-thread` and `interrupt-thread` reach a thread that waits in it)
 - conditions: `socket-error` and a subclass per kind (`connection-refused-error`,
   `operation-timeout-error`, `address-in-use-error`, ...), `name-service-error`
   and `host-not-found-error`. `socket-timeout` is a `stream-error` signalled by

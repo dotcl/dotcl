@@ -148,6 +148,28 @@
          (*print-escape* t) (*print-readably* nil) (*print-case* :upcase))
      ,@body))
 
+#+sbcl
+(defun rf-sbcl-self-check (c results)
+  "RESULTS, or (:SBCL-SELF) when SBCL's own unoptimized compile of the case (the second declaration set, NOTINLINE
+   everywhere) gives other answers: SBCL is then not an oracle for the case (SBCL 2.6.8 miscompiles
+   (floor (boole boole-nand 9223372036854775803 d) 2) for a declared negative d, and the plain LOGAND of the same
+   constant), and the Makefile does not compare it."
+  (if (or (equal results (list :sbcl-compiler-error)) (null (getf c :decls2)))
+      results
+      (let* ((usrc (make-unoptimized-lambda-form (getf c :form) (getf c :vars) (getf c :var-types) (getf c :decls2)))
+             (ufn (cl:handler-case
+                      (cl:handler-bind ((warning (function muffle-warning)))
+                        (let ((*error-output* (make-broadcast-stream))) (compile nil usrc)))
+                    (error () nil))))
+        (if (null ufn)
+            results
+            (let ((uresults (loop for vals in (getf c :vals-list)
+                                  collect (cl:handler-case
+                                              (cl:handler-bind ((warning (function muffle-warning)))
+                                                (rf-with-printer-defaults (apply ufn vals)))
+                                            (error () :error)))))
+              (if (equal results uresults) results (list :sbcl-self)))))))
+
 (defun rf-replay ()
   (let* ((dir (merge-pathnames cl-user::*rf-out* (truename ".")))
          (n 0))
@@ -188,11 +210,24 @@
                                   (list :sbcl-compiler-error))
                                 #-sbcl
                                 (list :compile-error)
-                                (loop for vals in (getf c :vals-list)
-                                      collect (cl:handler-case
-                                                  (cl:handler-bind ((warning #'muffle-warning))
-                                                    (rf-with-printer-defaults (apply fn vals)))
-                                                (error () :error))))))
+                                (let ((rows (loop for vals in (getf c :vals-list)
+                                                  collect (cl:handler-case
+                                                              (cl:handler-bind ((warning #'muffle-warning))
+                                                                (rf-with-printer-defaults (apply fn vals)))
+                                                            ;; COMPILE does not signal for a form SBCL's compiler failed on: the
+                                                            ;; function it returns signals COMPILED-PROGRAM-ERROR when called.
+                                                            #+sbcl (sb-int:compiled-program-error () :sbcl-compiled-with-errors)
+                                                            (error () :error)))))
+                                  #+sbcl
+                                  (if (member :sbcl-compiled-with-errors rows)
+                                      (progn
+                                        (format t "~&replay: case ~D: SBCL compiled the form with errors~%" (getf c :index))
+                                        (list :sbcl-compiler-error))
+                                      rows)
+                                  #-sbcl rows)))
+                          (results
+                            #+sbcl (rf-sbcl-self-check c results)
+                            #-sbcl results))
                      (let ((*print-pretty* nil) (*print-base* 10) (*print-radix* nil))
                        (format out "~S~%" (cons (getf c :index) results))
                        (finish-output out))))))))))

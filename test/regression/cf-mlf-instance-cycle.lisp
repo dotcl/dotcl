@@ -1,0 +1,118 @@
+;;; Instances saved with MAKE-LOAD-FORM-SAVING-SLOTS that refer to each other
+;;; (a parent and its children) survive COMPILE-FILE and LOAD with the cycle intact.
+(defclass cmlfic-node ()
+  ((parent :initarg :parent :accessor cmlfic-parent)
+   (kids :initarg :kids :accessor cmlfic-kids)
+   (name :initarg :name :accessor cmlfic-name)))
+(defmethod make-load-form ((n cmlfic-node) &optional env)
+  (make-load-form-saving-slots n :environment env))
+(defvar *cmlfic-tree* nil)
+(defvar *cmlfic-ring* nil)
+(defmacro cmlfic-lit (name) `',(symbol-value name))
+(defun %cmlfic-fasl (name forms)
+  (let* ((dir (regression-temp-dir))
+         (src (merge-pathnames (format nil "~a.lisp" name) dir))
+         (fasl (merge-pathnames (format nil "~a.fasl" name) dir)))
+    (with-open-file (s src :direction :output :if-exists :supersede)
+      (dolist (f forms) (prin1 f s) (terpri s)))
+    (let ((*error-output* (make-broadcast-stream)))
+      (compile-file src :output-file fasl))
+    (load fasl) t))
+(deftest-compiled-only cmlfic.parent-and-child
+  (let* ((p (make-instance 'cmlfic-node :name "p" :parent nil :kids nil))
+         (c (make-instance 'cmlfic-node :name "c" :parent p :kids nil)))
+    (setf (cmlfic-kids p) (list c))
+    (setf *cmlfic-tree* p)
+    (%cmlfic-fasl "cmlfic-tree" '((defun cmlfic-tree () (cmlfic-lit *cmlfic-tree*))))
+    (let ((r (cmlfic-tree)))
+      (list (cmlfic-name r) (cmlfic-name (first (cmlfic-kids r)))
+            (eq (cmlfic-parent (first (cmlfic-kids r))) r)
+            (eq r (cmlfic-tree)))))
+  ("p" "c" t t))
+(deftest-compiled-only cmlfic.three-way-cycle
+  (let* ((a (make-instance 'cmlfic-node :name "a" :parent nil :kids nil))
+         (b (make-instance 'cmlfic-node :name "b" :parent nil :kids nil))
+         (c (make-instance 'cmlfic-node :name "c" :parent nil :kids nil)))
+    (setf (cmlfic-kids a) (list b) (cmlfic-kids b) (list c) (cmlfic-kids c) (list a)
+          (cmlfic-parent a) c (cmlfic-parent b) a (cmlfic-parent c) b)
+    (setf *cmlfic-ring* a)
+    (%cmlfic-fasl "cmlfic-ring" '((defun cmlfic-ring () (cmlfic-lit *cmlfic-ring*))))
+    (let* ((a2 (cmlfic-ring)) (b2 (first (cmlfic-kids a2))) (c2 (first (cmlfic-kids b2))))
+      (list (mapcar #'cmlfic-name (list a2 b2 c2))
+            (eq (first (cmlfic-kids c2)) a2)
+            (eq (cmlfic-parent a2) c2))))
+  (("a" "b" "c") t t))
+(defvar *cmlfic-dag* nil)
+(deftest-compiled-only cmlfic.shared-child-dag
+  (let* ((child (make-instance 'cmlfic-node :name "child" :parent nil :kids nil))
+         (p1 (make-instance 'cmlfic-node :name "p1" :parent nil :kids (list child)))
+         (p2 (make-instance 'cmlfic-node :name "p2" :parent nil :kids (list child))))
+    (setf *cmlfic-dag* (list p1 p2))
+    (%cmlfic-fasl "cmlfic-dag" '((defun cmlfic-dag () (cmlfic-lit *cmlfic-dag*))))
+    (let ((r (cmlfic-dag)))
+      (list (mapcar #'cmlfic-name r)
+            (eq (first (cmlfic-kids (first r))) (first (cmlfic-kids (second r))))
+            (cmlfic-name (first (cmlfic-kids (first r)))))))
+  (("p1" "p2") t "child"))
+(defvar *cmlfic-chain* nil)
+(defvar *cmlfic-big-ring* nil)
+(defun %cmlfic-make-chain (n ring)
+  (let ((nodes (loop for i below n collect (make-instance 'cmlfic-node :name i :parent nil :kids nil))))
+    (loop for (a b) on nodes
+          do (cond (b (setf (cmlfic-kids a) (list b) (cmlfic-parent b) a))
+                   (ring (setf (cmlfic-kids a) (list (first nodes)) (cmlfic-parent (first nodes)) a))))
+    (first nodes)))
+(defun %cmlfic-walk (head n)
+  "The names of the nodes reached by following KIDS N - 1 times, and whether the
+last one's kid is HEAD (a ring) or nothing (a chain)."
+  (let ((x head) (names nil))
+    (dotimes (i n) (push (cmlfic-name x) names) (setf x (first (cmlfic-kids x))))
+    (list (nreverse names) (cond ((null x) :end) ((eq x head) :ring) (t :other)))))
+(defun %cmlfic-save-chain (n name)
+  "Save a chain of N linked instances as a literal and load it. The first value is
+the loaded head, the second the number of nodes the literal emitter's shared-node
+walk visited while the file was compiled."
+  (setf *cmlfic-chain* (%cmlfic-make-chain n nil))
+  (let ((before (dotcl::literal-walk-count)))
+    (%cmlfic-fasl name `((defun ,(intern (string-upcase name)) () (cmlfic-lit *cmlfic-chain*))))
+    (values (funcall (intern (string-upcase name))) (- (dotcl::literal-walk-count) before))))
+(deftest-compiled-only cmlfic.chain-keeps-order-and-identity
+  (multiple-value-bind (r) (%cmlfic-save-chain 1000 "cmlfic-chain-1000")
+    (let* ((w (%cmlfic-walk r 1000))
+           (mid (let ((x r)) (dotimes (i 500) (setf x (first (cmlfic-kids x)))) x)))
+      (list (equal (first w) (loop for i below 1000 collect i)) (second w)
+            (eq (cmlfic-parent (first (cmlfic-kids mid))) mid)
+            (eq r (funcall 'cmlfic-chain-1000)))))
+  (t :end t t))
+;; A chain deep enough to need a deep recursion in the emitter (one level per instance): it
+;; has to be saved and loaded, whatever the time (not timed; the walk count below is the
+;; check on the cost).
+(deftest-compiled-only cmlfic.deep-chain-of-8000
+  (multiple-value-bind (r) (%cmlfic-save-chain 8000 "cmlfic-chain-8000")
+    (let* ((w (%cmlfic-walk r 8000))
+           (mid (let ((x r)) (dotimes (i 4000) (setf x (first (cmlfic-kids x)))) x))
+           (last (let ((x r)) (dotimes (i 7999) (setf x (first (cmlfic-kids x)))) x)))
+      (list (equal (first w) (loop for i below 8000 collect i)) (second w)
+            (eq (cmlfic-parent (first (cmlfic-kids mid))) mid)
+            (eq (cmlfic-parent last) (let ((x r)) (dotimes (i 7998) (setf x (first (cmlfic-kids x)))) x))
+            (null (cmlfic-kids last))
+            (eq r (funcall 'cmlfic-chain-8000)))))
+  (t :end t t t t))
+;; Saving a chain must not walk the slots of every instance again for each one (that made
+;; the work grow with the square of the chain, 10 s for 1000 on a slow runner). Counted, not
+;; timed: twice the instances is twice the nodes (4 times as many when quadratic).
+(deftest-compiled-only cmlfic.chain-save-is-linear
+  (let ((v1 (nth-value 1 (%cmlfic-save-chain 1000 "cmlfic-lin-1000")))
+        (v2 (nth-value 1 (%cmlfic-save-chain 2000 "cmlfic-lin-2000"))))
+    (list (< v2 (* 3 v1)) (< v1 (* 500 1000))))
+  (t t))
+(deftest-compiled-only cmlfic.ring-of-1000
+  (progn
+    (setf *cmlfic-big-ring* (%cmlfic-make-chain 1000 t))
+    (%cmlfic-fasl "cmlfic-big-ring" '((defun cmlfic-big-ring () (cmlfic-lit *cmlfic-big-ring*))))
+    (let* ((r (cmlfic-big-ring)) (w (%cmlfic-walk r 1000))
+           (last (let ((x r)) (dotimes (i 999) (setf x (first (cmlfic-kids x)))) x)))
+      (list (equal (first w) (loop for i below 1000 collect i)) (second w)
+            (eq (cmlfic-parent r) last)
+            (eq r (cmlfic-big-ring)))))
+  (t :ring t t))

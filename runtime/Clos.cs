@@ -7,7 +7,16 @@ public class SlotDefinition : LispObject
 {
     public Symbol Name { get; }
     public Symbol[] Initargs { get; }
-    public LispFunction? InitformThunk { get; }
+    public LispFunction? InitformThunk { get; private set; }
+
+    /// <summary>Replace the initfunction (DOTCL-MOP's (SETF SLOT-DEFINITION-INITFUNCTION)), for a
+    /// metaobject protocol method that adjusts an effective slot definition while its class is
+    /// being finalized. The literal-initform shortcut no longer describes the new function.</summary>
+    internal void SetInitfunction(LispFunction? thunk)
+    {
+        InitformThunk = thunk;
+        ConstantInitValue = null;
+    }
 
     /// <summary>:reader / :accessor names, and :writer / (setf accessor) names.
     /// AMOP puts these on DIRECT slot definitions only; an effective slot keeps
@@ -155,6 +164,15 @@ public class LispClass : LispObject
         lock (AccessorLock) AccessorMethods.Add((gf, m));
     }
 
+    /// <summary>Whether M is a method DEFCLASS made for a slot option of this class, by its
+    /// current definition or the one being replaced.</summary>
+    internal bool HasAccessorMethod(LispMethod m)
+    {
+        lock (AccessorLock)
+            return AccessorMethods.Exists(e => ReferenceEquals(e.Method, m))
+                || StaleAccessorMethods?.Exists(e => ReferenceEquals(e.Method, m)) == true;
+    }
+
     /// <summary>The stale accessor methods, taken: the list is empty afterwards.</summary>
     internal (GenericFunction Gf, LispMethod Method)[] TakeStaleAccessors()
     {
@@ -185,6 +203,13 @@ public class LispClass : LispObject
     /// :DIRECT-SLOTS, ENSURE-CLASS, REINITIALIZE-INSTANCE) rather than from DEFCLASS,
     /// whose expansion defines its own. Defined once the class is reachable by name.</summary>
     internal List<(Symbol Slot, LispObject Readers, LispObject Writers)>? PendingAccessors { get; set; }
+    /// <summary>While a class under a custom metaclass is being initialized: the accessor
+    /// methods made now, through MAKE-INSTANCE of the class READER-METHOD-CLASS /
+    /// WRITER-METHOD-CLASS named (inside the metaclass INITIALIZE-INSTANCE, as AMOP
+    /// and SBCL have it), for the DEFCLASS expansion to install in place of its own
+    /// once it has defined those accessors. Only built when a metaclass specialised
+    /// one of the two protocols to name a class of its own.</summary>
+    internal List<(Symbol Slot, LispObject Name, LispObject? Method, LispClass Chosen)>? PreparedAccessors { get; set; }
     /// <summary>True while REINITIALIZE-INSTANCE's default method runs SHARED-INITIALIZE
     /// on this class, so the class-metaobject SHARED-INITIALIZE installs the new
     /// superclasses / slots / default initargs on an already finalized class.</summary>
@@ -345,6 +370,11 @@ public class LispClass : LispObject
     public bool IsStructureClass { get; set; }
     /// <summary>True for forward-referenced classes (superclass not yet defined).</summary>
     public bool IsForwardReferenced { get; set; }
+    /// <summary>True while a custom metaclass class has had its structure computed but the
+    /// FINALIZE-INHERITANCE generic function (the metaclass's methods) has not run yet.
+    /// SBCL runs them at the first MAKE-INSTANCE (or ENSURE-FINALIZED / subclassing), not
+    /// at DEFCLASS, so a method defined after the DEFCLASS form is in place by then.</summary>
+    public bool FinalizeHooksPending { get; set; }
     /// <summary>Slot names for #S reader macro support.</summary>
     public Symbol[]? StructSlotNames { get; set; }
     /// <summary>Standard keyword constructor #S calls, or null when there is none.</summary>
@@ -501,6 +531,38 @@ public class LispClass : LispObject
     /// (CLHS 4.3.6).</summary>
     public ClassLayout Layout;
 
+    /// <summary>What the printer found out about the PRINT-OBJECT methods that apply to this class, under the method
+    /// and class-table epochs it was found under.</summary>
+    internal sealed class PrintMethodMemo
+    {
+        internal readonly GenericFunction Gf;
+        internal readonly int MethodEpoch, ClassEpoch;
+        internal readonly bool Plain, WithAuxiliary, AnyInstanceEql;
+        internal PrintMethodMemo(GenericFunction gf, int methodEpoch, int classEpoch, bool plain, bool withAuxiliary, bool anyInstanceEql)
+        { Gf = gf; MethodEpoch = methodEpoch; ClassEpoch = classEpoch; Plain = plain; WithAuxiliary = withAuxiliary; AnyInstanceEql = anyInstanceEql; }
+    }
+    internal volatile PrintMethodMemo? PrintMemo;
+
+    /// <summary>The direct subclasses CLASS-DIRECT-SUBCLASSES found, weakly held, under the class-table epoch they were found under.</summary>
+    internal sealed class SubclassMemo
+    {
+        internal readonly int Epoch, SuperEpoch;
+        internal readonly WeakReference<LispClass>[] Subclasses;
+        internal SubclassMemo(int epoch, int superEpoch, WeakReference<LispClass>[] subs) { Epoch = epoch; SuperEpoch = superEpoch; Subclasses = subs; }
+    }
+    internal volatile SubclassMemo? DirectSubclassMemo;
+    /// <summary>Counts the changes of any class's direct superclasses made in place (a redefinition).</summary>
+    internal static int SuperclassEpoch;
+
+    /// <summary>Odd while FinalizeClass is rewriting this class's slot tables, and bumped when it
+    /// is done. A reader that built something from several of those tables (and failed with an
+    /// index error) uses it to tell a torn read from a real error.</summary>
+    internal volatile int FinalizeSeq;
+    /// <summary>FinalizeSeq read as the closing look of a reader that loaded the class's tables after its first look: the
+    /// loads it made are complete before this one (a plain load may otherwise be satisfied after a later acquire
+    /// load on ARM64, and the pair it read would pass for one finalization).</summary>
+    internal int FinalizeSeqFence { get { MemOrder.LoadFence(); return FinalizeSeq; } }
+
     /// <summary>Mark every existing instance of this class obsolete: they keep the
     /// old token and are updated the next time a slot of theirs is read or written.
     /// OLDSLOTS is the effective slot list the old token's instances were laid out by;
@@ -580,6 +642,11 @@ public class LispClass : LispObject
         // NOT take DefLock) always sees a complete map, never one mid-rebuild.
         lock (DefLock)
         {
+            FinalizeSeq++;
+            // Stores of the redefinition below must not become visible before the odd count (readers compare it after their loads).
+            MemOrder.StoreFence();
+            try
+            {
             var oldSlots = EffectiveSlots;
             var oldCpl = ClassPrecedenceList;
             ClassPrecedenceList = Runtime.ComputeCplHook?.Invoke(this) ?? ComputeCPL();
@@ -676,6 +743,8 @@ public class LispClass : LispObject
             // entries wrong for this class.
             if (oldCpl.Length != 0 && !SameClassList(oldCpl, ClassPrecedenceList))
                 Runtime.InvalidateAllDispatchCaches();
+            }
+            finally { FinalizeSeq++; }
         }
         // Slot layout may have changed: invalidate any call-site reader inline caches
         // that snapshotted this class's old (class, index) pair.
@@ -1009,10 +1078,28 @@ public class LispClass : LispObject
 /// <summary>A class layout token (see LispClass.Layout). Carries nothing while it is
 /// current; when superseded it records the shape its instances were built with, which
 /// is what updating one of them needs.</summary>
+/// <summary>The fences the seqlock-style readers of a class's tables (FinalizeSeq) need. Needed where the hardware may
+/// reorder a load with an earlier load, or a store with an earlier store (ARM): x64 keeps both orders, so there a
+/// fence is nothing but a locked instruction paid for no reason, and the JIT drops these calls on it.</summary>
+internal static class MemOrder
+{
+    internal static readonly bool Weak =
+        System.Runtime.InteropServices.RuntimeInformation.ProcessArchitecture is System.Runtime.InteropServices.Architecture.Arm64
+            or System.Runtime.InteropServices.Architecture.Arm;
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal static void LoadFence() { if (Weak) System.Threading.Thread.MemoryBarrier(); }
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal static void StoreFence() { if (Weak) System.Threading.Thread.MemoryBarrier(); }
+}
+
 public sealed class ClassLayout
 {
     public readonly LispClass Class;
     public ClassLayout(LispClass cls) { Class = cls; }
+
+    /// <summary>The layout an instance carries while its Slots are being replaced: no cache holds
+    /// it and it is not any class's current one, so a reader that sees it takes the slow path.</summary>
+    internal static readonly ClassLayout Updating = new ClassLayout(null!);
 
     internal sealed class OldShape
     {
@@ -1051,6 +1138,9 @@ internal sealed class CtorPlan
     public readonly int Epoch;
     public readonly LispClass Class;
     public readonly ClassLayout Layout;
+    /// <summary>Length of the slot vector the plan's indices address: taken with the layout, so an
+    /// instance the plan builds is self-consistent when the class is redefined meanwhile.</summary>
+    public readonly int SlotCount;
     public readonly int[] InitformSlots;
     public readonly LispFunction[] Initforms;
     public readonly LispObject?[] InitformValues;
@@ -1075,8 +1165,23 @@ internal sealed class CtorPlan
     public List<LispMethod>? SharedAroundChain;
     /// <summary>Any method the plan runs besides filling the slots.</summary>
     public bool HasAfters => Afters.Length != 0 || SharedAfters.Length != 0 || HasBefores || Arounds.Length != 0 || SharedArounds.Length != 0;
+    /// <summary>The slots whose initform is a literal, set to it; the rest null. Empty when no slot has one.</summary>
+    internal readonly LispObject?[] ConstTemplate;
+    /// <summary>The slots whose initform must be run, and each one's index in Initforms.</summary>
+    internal readonly int[] ThunkSlots;
+    internal readonly LispFunction[] ThunkFns;
+    private int _plain;
+    /// <summary>No default initargs and no methods to run besides filling the slots, decided once: the plan is complete before it is first used.</summary>
+    internal bool IsPlain
+    {
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        get { int p = _plain; return p != 0 ? p > 0 : ComputePlain(); }
+    }
+    private bool ComputePlain() { bool v = Defaults.Length == 0 && !HasAfters; _plain = v ? 1 : -1; return v; }
     public volatile (Symbol Key, int Slot)[] Keys = Array.Empty<(Symbol, int)>();
     public readonly (Symbol Key, int Slot, LispFunction Thunk)[] Defaults;
+    /// <summary>For each default initarg, its value when the form is a literal, else null (the thunk is run).</summary>
+    public readonly LispObject?[] DefaultConstants;
     public readonly object SourceDefaults;
 
     public CtorPlan(LispClass cls, int epoch, LispMethod[] afters, LispMethod[]? sharedAfters = null,
@@ -1089,6 +1194,7 @@ internal sealed class CtorPlan
         SharedBefores = sharedBefores ?? Array.Empty<LispMethod>();
         Class = cls;
         Layout = cls.Layout;
+        SlotCount = cls.EffectiveSlots.Length;
         var slots = new List<int>();
         var thunks = new List<LispFunction>();
         var values = new List<LispObject?>();
@@ -1100,14 +1206,30 @@ internal sealed class CtorPlan
         InitformSlots = slots.ToArray();
         Initforms = thunks.ToArray();
         InitformValues = values.ToArray();
+        var tpl = new LispObject?[cls.EffectiveSlots.Length];
+        var tslots = new List<int>();
+        var tfns = new List<LispFunction>();
+        bool anyConst = false;
+        for (int j = 0; j < slots.Count; j++)
+        {
+            if (values[j] is { } cv) { tpl[slots[j]] = cv; anyConst = true; }
+            else { tslots.Add(slots[j]); tfns.Add(thunks[j]); }
+        }
+        ConstTemplate = anyConst ? tpl : Array.Empty<LispObject?>();
+        ThunkSlots = tslots.ToArray();
+        ThunkFns = tfns.ToArray();
         SourceDefaults = cls.DefaultInitargs;
         var map = cls.InitargToSlotIndex;
         var defs = new (Symbol, int, LispFunction)[cls.DefaultInitargs.Length];
+        var defConsts = new LispObject?[defs.Length];
         for (int i = 0; i < defs.Length; i++)
         {
             var d = cls.DefaultInitargs[i];
             defs[i] = (d.Key, map != null && map.TryGetValue(d.Key.Name, out int idx) ? idx : -1, d.Thunk);
         }
+        // A default whose form is a literal evaluates to the same object every time: no thunk call per instance.
+        for (int i = 0; i < defs.Length; i++) defConsts[i] = Runtime.LiteralInitformValue(cls.DefaultInitargs[i].Form);
+        DefaultConstants = defConsts;
         Defaults = defs;
     }
 
@@ -1153,9 +1275,10 @@ internal sealed class CtorPlan
             if (supplied) continue;
             extra ??= new LispObject[defs.Length * 2];
             extra[n++] = key;
-            extra[n++] = Runtime.UnwrapMv(defs[j].Thunk.Invoke(Array.Empty<LispObject>()));
+            extra[n++] = DefaultConstants[j] ?? Runtime.UnwrapMv(defs[j].Thunk.Invoke(Array.Empty<LispObject>()));
         }
         if (n == 0) return initargs;
+        if (initargs.Length == 0 && n == extra!.Length) return extra;
         var eff = new LispObject[initargs.Length + n];
         Array.Copy(initargs, eff, initargs.Length);
         Array.Copy(extra!, 0, eff, initargs.Length, n);
@@ -1206,24 +1329,51 @@ internal sealed class CtorPlan
     public LispInstance? TryMake(LispObject[] initargs, out LispObject[] effective)
     {
         effective = initargs;
-        var keys = Keys;
-        for (int i = 0; i < initargs.Length; i += 2)
+        LispInstance inst;
+        LispObject?[] slotv;
+        var memo = _sequence;
+        if (memo != null && memo.Keys.Length * 2 == initargs.Length && SameSequence(memo.Keys, initargs))
         {
-            bool found = false;
-            foreach (var k in keys)
-                if (ReferenceEquals(k.Key, initargs[i])) { found = true; break; }
-            if (!found) return null;
+            // The keys come in the order of an earlier call: their slots are known by position.
+            Runtime.CtorKeySequenceHits++;
+            inst = new LispInstance(Class, Layout, SlotCount);
+            slotv = inst.Slots;
+            var ms = memo.Slots;
+            for (int i = 0, k = 0; i < initargs.Length; i += 2, k++)
+            {
+                int s = ms[k];
+                if (s >= 0 && slotv[s] == null) Store(slotv, s, initargs[i + 1]);
+            }
         }
-        var inst = new LispInstance(Class, Layout);
-        var slotv = inst.Slots;
-        for (int i = 0; i < initargs.Length; i += 2)
+        else
         {
-            foreach (var k in keys)
-                if (ReferenceEquals(k.Key, initargs[i]))
-                {
-                    if (k.Slot >= 0 && slotv[k.Slot] == null) Store(slotv, k.Slot, initargs[i + 1]);
-                    break;
-                }
+            var keys = Keys;
+            for (int i = 0; i < initargs.Length; i += 2)
+            {
+                bool found = false;
+                foreach (var k in keys)
+                    if (ReferenceEquals(k.Key, initargs[i])) { found = true; break; }
+                if (!found) return null;
+            }
+            inst = new LispInstance(Class, Layout, SlotCount);
+            slotv = inst.Slots;
+            int[]? seqSlots = memo == null && initargs.Length >= 8 ? new int[initargs.Length / 2] : null;
+            for (int i = 0; i < initargs.Length; i += 2)
+            {
+                foreach (var k in keys)
+                    if (ReferenceEquals(k.Key, initargs[i]))
+                    {
+                        if (seqSlots != null) seqSlots[i / 2] = k.Slot;
+                        if (k.Slot >= 0 && slotv[k.Slot] == null) Store(slotv, k.Slot, initargs[i + 1]);
+                        break;
+                    }
+            }
+            if (seqSlots != null)
+            {
+                var seqKeys = new Symbol[initargs.Length / 2];
+                for (int i = 0; i < initargs.Length; i += 2) seqKeys[i / 2] = (Symbol)initargs[i];
+                _sequence = new KeySequence(seqKeys, seqSlots);
+            }
         }
         var defs = Defaults;
         if (defs.Length != 0) ApplyDefaults(slotv, initargs, ref effective);
@@ -1234,6 +1384,24 @@ internal sealed class CtorPlan
             if (slotv[s] == null) Store(slotv, s, InitformValues[j] ?? LispFunction.Call0(forms[j]));
         }
         return inst;
+    }
+
+    /// <summary>The keys of the first long call this plan made (eight or more initargs), with the
+    /// slot of each: a later call with the same keys in the same order finds the slots by position
+    /// instead of looking each key up in the table.</summary>
+    private sealed class KeySequence
+    {
+        public readonly Symbol[] Keys;
+        public readonly int[] Slots;
+        public KeySequence(Symbol[] keys, int[] slots) { Keys = keys; Slots = slots; }
+    }
+    private volatile KeySequence? _sequence;
+
+    private static bool SameSequence(Symbol[] keys, LispObject[] initargs)
+    {
+        for (int i = 0, k = 0; i < initargs.Length; i += 2, k++)
+            if (!ReferenceEquals(keys[k], initargs[i])) return false;
+        return true;
     }
 
     private int KeySlot(LispObject key)
@@ -1251,24 +1419,94 @@ internal sealed class CtorPlan
     public LispInstance? TryMakeKV(int n, LispObject k0, LispObject v0,
                                    LispObject? k1, LispObject? v1, LispObject? k2, LispObject? v2)
     {
-        if (Defaults.Length != 0 || HasAfters) return null;
+        if (!IsPlain) return null;
         int s0 = KeySlot(k0);
         if (s0 == -2) return null;
         int s1 = -1, s2 = -1;
         if (n > 1) { s1 = KeySlot(k1!); if (s1 == -2) return null; }
         if (n > 2) { s2 = KeySlot(k2!); if (s2 == -2) return null; }
-        var inst = new LispInstance(Class, Layout);
+        var inst = new LispInstance(Class, Layout, SlotCount);
         var slotv = inst.Slots;
+        // The literal initforms are copied in at once; an initarg then overwrites its slot, so the
+        // first of two keys for one slot wins by storing the last one first.
+        var tpl = ConstTemplate;
+        if (tpl.Length != 0) FillConstants(tpl, slotv);
+        if (n > 2 && s2 >= 0) Store(slotv, s2, v2!);
+        if (n > 1 && s1 >= 0) Store(slotv, s1, v1!);
         if (s0 >= 0) Store(slotv, s0, v0);
-        if (n > 1 && s1 >= 0 && slotv[s1] == null) Store(slotv, s1, v1!);
-        if (n > 2 && s2 >= 0 && slotv[s2] == null) Store(slotv, s2, v2!);
-        var forms = Initforms;
-        for (int j = 0; j < forms.Length; j++)
+        var thunks = ThunkSlots;
+        for (int j = 0; j < thunks.Length; j++)
         {
-            int s = InitformSlots[j];
-            if (slotv[s] == null) Store(slotv, s, InitformValues[j] ?? LispFunction.Call0(forms[j]));
+            int s = thunks[j];
+            if (slotv[s] == null) Store(slotv, s, LispFunction.Call0(ThunkFns[j]));
         }
         return inst;
+    }
+
+    /// <summary>TryMakeKV for any number of initargs, held in a span the caller keeps on its stack: no
+    /// argument array. Null (and the caller takes the array path) when the plan has :DEFAULT-INITARGS or
+    /// :AFTER methods, or an initarg has not been seen yet.</summary>
+    public LispInstance? TryMakeKVSpan(System.ReadOnlySpan<LispObject> kv)
+    {
+        if (!IsPlain) return null;
+        LispInstance inst;
+        LispObject?[] slotv;
+        var memo = _sequence;
+        if (memo != null && memo.Keys.Length * 2 == kv.Length && SameSequenceSpan(memo.Keys, kv))
+        {
+            Runtime.CtorKeySequenceHits++;
+            inst = new LispInstance(Class, Layout, SlotCount);
+            slotv = inst.Slots;
+            var ms = memo.Slots;
+            var tpl0 = ConstTemplate;
+            if (tpl0.Length != 0) FillConstants(tpl0, slotv);
+            for (int i = kv.Length - 2, k = ms.Length - 1; i >= 0; i -= 2, k--)
+            {
+                int s = ms[k];
+                if (s >= 0) Store(slotv, s, kv[i + 1]);
+            }
+        }
+        else
+        {
+            // Each key's slot is looked up once, before anything is built.
+            System.Span<int> found = kv.Length <= 64 ? stackalloc int[kv.Length / 2] : new int[kv.Length / 2];
+            for (int i = 0; i < kv.Length; i += 2)
+            {
+                int s = KeySlot(kv[i]);
+                if (s == -2) return null;
+                found[i / 2] = s;
+            }
+            inst = new LispInstance(Class, Layout, SlotCount);
+            slotv = inst.Slots;
+            var tpl1 = ConstTemplate;
+            if (tpl1.Length != 0) FillConstants(tpl1, slotv);
+            for (int i = kv.Length - 2; i >= 0; i -= 2)
+            {
+                int s = found[i / 2];
+                if (s >= 0) Store(slotv, s, kv[i + 1]);
+            }
+            if (memo == null && kv.Length >= 8)
+            {
+                var seqSlots = found.ToArray();
+                var seqKeys = new Symbol[kv.Length / 2];
+                for (int i = 0; i < kv.Length; i += 2) seqKeys[i / 2] = (Symbol)kv[i];
+                _sequence = new KeySequence(seqKeys, seqSlots);
+            }
+        }
+        var thunks = ThunkSlots;
+        for (int j = 0; j < thunks.Length; j++)
+        {
+            int s = thunks[j];
+            if (slotv[s] == null) Store(slotv, s, LispFunction.Call0(ThunkFns[j]));
+        }
+        return inst;
+    }
+
+    private static bool SameSequenceSpan(Symbol[] keys, System.ReadOnlySpan<LispObject> kv)
+    {
+        for (int i = 0, k = 0; i < kv.Length; i += 2, k++)
+            if (!ReferenceEquals(keys[k], kv[i])) return false;
+        return true;
     }
 
     // Defaulted initargs follow the caller's, so a supplied key wins; each default
@@ -1285,7 +1523,7 @@ internal sealed class CtorPlan
             for (int i = 0; i < initargs.Length; i += 2)
                 if (initargs[i] is Symbol s && (ReferenceEquals(s, key) || s.Name == key.Name)) { supplied = true; break; }
             if (supplied) continue;
-            var v = Runtime.UnwrapMv(defs[j].Thunk.Invoke(Array.Empty<LispObject>()));
+            var v = DefaultConstants[j] ?? Runtime.UnwrapMv(defs[j].Thunk.Invoke(Array.Empty<LispObject>()));
             int slot = defs[j].Slot;
             if (slot >= 0 && slotv[slot] == null) Store(slotv, slot, v);
             if (HasAfters)
@@ -1301,6 +1539,16 @@ internal sealed class CtorPlan
             Array.Copy(extra!, 0, eff, initargs.Length, n);
             effective = eff;
         }
+    }
+
+    // The literal initforms into a new slot vector. An element-wise loop for the usual few slots:
+    // Array.Copy of two elements costs more than the rest of filling the instance.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static void FillConstants(LispObject?[] template, LispObject?[] slots)
+    {
+        if (template.Length > 16) { Array.Copy(template, slots, template.Length); return; }
+        for (int i = 0; i < template.Length; i++)
+            if (template[i] is { } v) Store(slots, i, v);
     }
 
     // Slots is exactly LispObject?[], so the covariance check of a plain store is dead weight.
@@ -1343,7 +1591,8 @@ internal sealed class StructCtorPlan
 public sealed class LispInstance : LispObject
 {
     public LispClass Class { get; set; }
-    public LispObject?[] Slots { get; set; }
+    internal LispObject?[] _slots = null!;
+    public LispObject?[] Slots { get => _slots; set => _slots = value; }
     /// <summary>The class layout token this instance's Slots were built for. Not the
     /// class's current token means the class was redefined (or its instances made
     /// obsolete) since: see EnsureCurrent.</summary>
@@ -1352,8 +1601,20 @@ public sealed class LispInstance : LispObject
     public LispInstance(LispClass cls)
     {
         Class = cls;
-        Layout = cls.Layout;
-        Slots = new LispObject?[cls.EffectiveSlots.Length];
+        // Layout and slot count from one finalization (see LispClass.FinalizeSeq).
+        for (;;)
+        {
+            int seq = cls.FinalizeSeq;
+            var layout = cls.Layout;
+            int n = cls.EffectiveSlots.Length;
+            if (((seq & 1) == 0 && seq == cls.FinalizeSeqFence) || System.Threading.Monitor.IsEntered(cls.DefLock))
+            {
+                Layout = layout;
+                Slots = new LispObject?[n];
+                break;
+            }
+            System.Threading.Thread.Yield();
+        }
         // null = unbound
         DotCL.Diagnostics.AllocCounter.Inc("LispInstance");
     }
@@ -1364,6 +1625,15 @@ public sealed class LispInstance : LispObject
         Class = cls;
         Layout = layout;
         Slots = new LispObject?[cls.EffectiveSlots.Length];
+        DotCL.Diagnostics.AllocCounter.Inc("LispInstance");
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal LispInstance(LispClass cls, ClassLayout layout, int slotCount)
+    {
+        Class = cls;
+        Layout = layout;
+        Slots = slotCount == 0 ? System.Array.Empty<LispObject?>() : new LispObject?[slotCount];
         DotCL.Diagnostics.AllocCounter.Inc("LispInstance");
     }
 
@@ -1606,6 +1876,7 @@ public class LispMethod : LispObject
 /// <summary>Cached result of GF dispatch for a specific argument type signature.</summary>
 internal class CachedDispatch
 {
+    public int Hits;   // hits on the EQL-signature cache, racy by design (it only orders the scan)
     // null! rather than nullable: every construction site is an object
     // initializer in DispatchGF that fills all five, so the reader can treat
     // them as always present. A site that forgets one is a bug, not a state to
@@ -1692,11 +1963,39 @@ internal class CachedDispatch
     /// also runnable without materialising an arguments array. Mutually exclusive with
     /// <see cref="PlainPrimaryChain"/>.</summary>
     public bool PrimaryChainWithBeforeAfter;
+    /// <summary>An entry whose :around methods wrap a plain chain of primary methods, with no :before or
+    /// :after, no EQL and no built-in combination: the effective method is the arounds followed by the
+    /// primaries as ONE chain, each reaching the next through CALL-NEXT-METHOD, so the loose-argument path
+    /// runs it like <see cref="PlainPrimaryChain"/> (AroundChain is that chain).</summary>
+    public bool AroundPlainChain;
+    /// <summary>PRIMARYCHAINWITHBEFOREAFTER with every method called as it is (none can reach the
+    /// next-method state): the combination runs with no state published at all.</summary>
+    internal bool AuxAllIgnore;
+    /// <summary>The before/primary/after combination of this entry as one function, or null.</summary>
+    internal LispFunction? ComboFn;
+    // The method bodies of an AuxAllIgnore entry as plain delegates by argument count (1 and 2), or null
+    // when some body is not plain: the combination then calls each through its function object.
+    internal Func<LispObject, LispObject>[]? Before1, After1;
+    internal Func<LispObject, LispObject>? Primary1;
+    internal Func<LispObject, LispObject, LispObject>[]? Before2, After2;
+    internal Func<LispObject, LispObject, LispObject>? Primary2;
+    public List<LispMethod>? AroundChain;
     internal GenericFunction.LooseSlot? Loose;
+
+    /// <summary>The keyword names this entry's methods and generic function accept, worked out once
+    /// by the loose-argument path (LooseKeywordsOk). KeyAny: some applicable method takes
+    /// any keyword. KeyUnsupported: the entry depends on the arguments (EQL methods), so the
+    /// array path checks it.</summary>
+    internal string[]? KeyNames;
+    internal bool KeyAny, KeyUnsupported;
+    internal volatile bool KeyReady;
+    /// <summary>The keyword symbols (by identity) already found acceptable for this entry, so the next call
+    /// with the same keyword compares references instead of the names as strings. Replaced whole.</summary>
+    internal volatile Symbol[]? KeyAcceptedSyms;
 
     /// <summary>Set the two shape flags from the fields the cache-store path has just
     /// filled. Called there, after the entry is complete.</summary>
-    public void ComputePlainPrimaryChain()
+    public void ComputePlainPrimaryChain(GenericFunction gf)
     {
         PlainPrimaryChain = Around.Count == 0 && Before.Count == 0 && After.Count == 0
                             && Primary.Count >= 1
@@ -1714,6 +2013,41 @@ internal class CachedDispatch
                             && Primary.Count >= 1
                             && !HasEqlSpecializers && !IsBuiltinCombination
                             && ReaderSlotIndex < 0 && WriterSlotIndex < 0;
+        AroundPlainChain = Around.Count > 0
+                            && Primary.Count >= 1
+                            && !HasEqlSpecializers && !IsBuiltinCombination
+                            && ReaderSlotIndex < 0 && WriterSlotIndex < 0
+                            && EffectiveMethodFunction == null;
+        AuxAllIgnore = false;
+        ComboFn = null;
+        bool hasAux = Before.Count != 0 || After.Count != 0;
+        if ((PrimaryChainWithBeforeAfter || (AroundPlainChain && hasAux)) && Primary.Count >= 1)
+        {
+            AuxAllIgnore = Primary[0].IgnoresNextMethodState;
+            foreach (var m in Before) if (!m.IgnoresNextMethodState) AuxAllIgnore = false;
+            foreach (var m in After) if (!m.IgnoresNextMethodState) AuxAllIgnore = false;
+            ComboFn = Runtime.BuildComboFunction(gf, this);
+        }
+        if (AroundPlainChain && hasAux)
+        {
+            // :around methods wrapped around :before/:after/primary: the arounds are a chain, and the
+            // before/primary/after combination is its last link, one method whose function runs
+            // that combination on the arguments it is given.
+            var combo = new LispMethod(new LispObject[0], new LispObject[0], ComboFn!);
+            combo.IgnoresNextMethodState = true;
+            var chain = new List<LispMethod>(Around.Count + 1);
+            chain.AddRange(Around);
+            chain.Add(combo);
+            AroundChain = chain;
+        }
+        else if (AroundPlainChain)
+        {
+            var chain = new List<LispMethod>(Around.Count + Primary.Count);
+            chain.AddRange(Around);
+            chain.AddRange(Primary);
+            AroundChain = chain;
+        }
+        else AroundChain = null;
     }
 }
 
@@ -1732,7 +2066,33 @@ public sealed class ReaderCache
     internal volatile Entry? E;
     /// <summary>The entry E held before, for SLOT-VALUE sites that see two classes.</summary>
     internal volatile Entry? E2;
+    internal volatile Entry? E3;
+    internal volatile Entry? E4;
     public ReaderCache(Symbol sym) { Sym = sym; }
+
+    /// <summary>The entry among the older ones (E2 to E4) for this layout and epoch, or null.</summary>
+    internal Entry? FindOlder(ClassLayout layout, int epoch)
+    {
+        var e = E2;
+        if (e != null && ReferenceEquals(e.Layout, layout) && e.Epoch == epoch) return e;
+        e = E3;
+        if (e != null && ReferenceEquals(e.Layout, layout) && e.Epoch == epoch) return e;
+        e = E4;
+        if (e != null && ReferenceEquals(e.Layout, layout) && e.Epoch == epoch) return e;
+        return null;
+    }
+
+    /// <summary>Makes ne the newest entry; the older ones move one place down and the oldest drops out.</summary>
+    internal static long PushCount;
+
+    internal void Push(Entry ne)
+    {
+        System.Threading.Interlocked.Increment(ref PushCount);
+        E4 = E3;
+        E3 = E2;
+        E2 = E;
+        E = ne;
+    }
 
     internal sealed class Entry
     {
@@ -1752,7 +2112,7 @@ public sealed class ReaderCache
 public sealed class GFCallCache
 {
     internal const int MaxFails = 4;
-    internal const int KindFixnum = 1, KindInstance = 2, KindStruct = 3;
+    internal const int KindFixnum = 1, KindInstance = 2, KindStruct = 3, KindType = 4, KindClass = 5;
     internal volatile Entry? E;
     internal const int RefillMask = 255;
     internal int Fails, Misses;
@@ -1773,13 +2133,19 @@ public sealed class GFCallCache
         internal readonly int Kind;
         internal readonly Symbol? StructName;
         internal readonly int ClassEpoch;
+        // With KindType: the exact C# type of the argument. Each of these types is one built-in
+        // class whatever the instance (a string, a double, a hash table), so the type decides.
+        internal readonly Type? ExactType;
 
         internal Entry(GenericFunction gf, GenericFunction.LooseSlot slot, LispObject arg, int epoch, int classEpoch, string name)
         {
             Gf = gf; Slot = slot; C0 = slot.C0; Epoch = epoch; Name = name; ClassEpoch = classEpoch;
             if (arg is Fixnum) Kind = KindFixnum;
             else if (arg is LispInstance) Kind = KindInstance;
+            else if (arg is LispClass) Kind = KindClass;
             else if (LispStruct.TryAs(arg, out var st)) { Kind = KindStruct; StructName = st.TypeName; }
+            else if (arg is LispString or DoubleFloat or SingleFloat or Ratio or LispHashTable or LispChar or Cons or Symbol or Nil or T)
+            { Kind = KindType; ExactType = arg.GetType(); }
         }
     }
 }
@@ -1797,7 +2163,30 @@ public sealed class WriterCache
     /// <summary>Same shape as the reader's entry, and taken from the same per-layout
     /// memo (<see cref="ClassLayout.SlotEntry"/>).</summary>
     internal volatile ReaderCache.Entry? E;
+    internal volatile ReaderCache.Entry? E2;
+    internal volatile ReaderCache.Entry? E3;
+    internal volatile ReaderCache.Entry? E4;
     public WriterCache(Symbol sym) { Sym = sym; }
+
+    internal ReaderCache.Entry? FindOlder(ClassLayout layout, int epoch)
+    {
+        var e = E2;
+        if (e != null && ReferenceEquals(e.Layout, layout) && e.Epoch == epoch) return e;
+        e = E3;
+        if (e != null && ReferenceEquals(e.Layout, layout) && e.Epoch == epoch) return e;
+        e = E4;
+        if (e != null && ReferenceEquals(e.Layout, layout) && e.Epoch == epoch) return e;
+        return null;
+    }
+
+    internal void Push(ReaderCache.Entry ne)
+    {
+        System.Threading.Interlocked.Increment(ref ReaderCache.PushCount);
+        E4 = E3;
+        E3 = E2;
+        E2 = E;
+        E = ne;
+    }
 }
 
 /// <summary>A method combination metaobject. AMOP has FIND-METHOD-COMBINATION
@@ -1820,6 +2209,23 @@ public sealed class MethodCombinationObject : LispObject
     }
 
     public override string ToString() => $"#<METHOD-COMBINATION {TypeName.Name}>";
+
+    private static readonly System.Collections.Generic.Dictionary<Symbol, System.Collections.Generic.List<MethodCombinationObject>> s_interned = new();
+
+    /// <summary>The one object for TYPE-NAME with OPTIONS (compared with EQUAL), made on first request: two generic
+    /// functions with the same combination and options answer the same object, as in SBCL; other options, other objects.</summary>
+    public static MethodCombinationObject Intern(Symbol typeName, LispObject options)
+    {
+        lock (s_interned)
+        {
+            if (!s_interned.TryGetValue(typeName, out var list)) s_interned[typeName] = list = new();
+            foreach (var m in list)
+                if (Runtime.IsTrueEqual(m.Options, options)) return m;
+            var made = new MethodCombinationObject(typeName, options);
+            list.Add(made);
+            return made;
+        }
+    }
 }
 
 public class GenericFunction : LispFunction
@@ -1853,6 +2259,8 @@ public class GenericFunction : LispFunction
     internal object MethodsLock => _methodsLock;
     /// <summary>Publish a new method array (volatile write). Call under MethodsLock.</summary>
     internal void ReplaceMethods(LispMethod[] methods) => _methods = methods;
+    /// <summary>The operator-combination facts RunBuiltinOperator cached for this function (see Runtime.McOp).</summary>
+    internal Runtime.McOp? McOpCache;
     public LispFunction? DispatchFunction
     {
         get => _dispatchFunction;
@@ -1930,7 +2338,12 @@ public class GenericFunction : LispFunction
         {
             if (argc < required) continue;
             if (info && (keysChecked || (!_hasRest && !_hasKey))
-                && argc > _requiredCount + _optionalCount) continue;
+                && argc > _requiredCount + _optionalCount
+                // A call that passes whole keyword pairs to a generic function whose keywords
+                // are checked still takes the loose path with 3 or 4 arguments; the caller
+                // checks the keywords against the cache entry (LooseKeywordsOk).
+                && !(keysChecked && argc >= 3 && argc - (_requiredCount + _optionalCount) >= 2
+                     && ((argc - (_requiredCount + _optionalCount)) & 1) == 0)) continue;
             int known = required < 1 ? 1 : required;
             if (known > argc) known = argc;
             shape |= known << (3 * argc);
@@ -1997,6 +2410,13 @@ public class GenericFunction : LispFunction
         internal readonly LispFunction Fn;
         // Fn's 1- and 2-argument bodies as function pointers, or 0.
         internal readonly nint Entry1, Entry2;
+        // A function that runs as one delegate call per argument count, for a slot whose function is
+        // a closure (the combination of before/after methods): called where ENTRY1 is 0.
+        internal Func<LispObject, LispObject>? Direct1;
+        // A slot whose first method needs the next-method state: the chain it runs, so the call needs no closure over it.
+        internal GenericFunction? ChainGf;
+        internal List<LispMethod>? Chain;
+        internal Func<LispObject, LispObject, LispObject>? Direct2;
         internal LooseSlot(LispClass? c0, LispClass? c1, LispFunction fn)
         {
             C0 = c0; C1 = c1; Fn = fn;
@@ -2371,3 +2791,14 @@ public class GenericFunction : LispFunction
 
     public override string ToString() => $"#<GENERIC-FUNCTION {Name.Name}>";
 }
+
+/// <summary>A value a call site makes once and reuses (the SITE-MEMO-LOAD / SITE-MEMO-STORE instructions):
+/// the immutable HandlerBinding of a HANDLER-CASE clause, for one.</summary>
+public sealed class SiteMemo
+{
+    public object? Value;
+}
+
+/// <summary>A read of a class's slot tables that was torn by a redefinition running in another thread
+/// (Runtime.TornOrSlotError). Not a condition: SharedInitializeCore catches it and runs the call again.</summary>
+internal sealed class TornClassTableException : Exception { }

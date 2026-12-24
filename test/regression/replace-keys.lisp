@@ -19,15 +19,16 @@
 (defun %rk-s1 (a b s) (replace a b :start1 s))
 (defun %rk-e2-s2 (a b e s) (replace a b :end2 e :start2 s))
 (defun %rk-all (a b s1 e1 s2 e2) (replace a b :start1 s1 :end1 e1 :start2 s2 :end2 e2))
+;; REPLACE with no end and starts that are raw int64 (or no keys) calls ReplaceStartsL, the others ReplaceKeys; both count here.
 ;; The generic call: a repeated keyword, :ALLOW-OTHER-KEYS, a keyword variable.
 (defun %rk-dup (a b) (replace a b :start1 1 :start1 2))
 (defun %rk-aok (a b) (replace a b :allow-other-keys t :foo 1))
 (defun %rk-var (a b k v) (replace a b k v))
 
 (deftest-emitting-only replace-keys.sil
-  (list (mapcar (lambda (f) (%rk-count "Runtime.ReplaceKeys" f))
+  (list (mapcar (lambda (f) (%rk-count "Runtime.Replace" f))
                 (list #'%rk-plain #'%rk-s1 #'%rk-e2-s2 #'%rk-all))
-        (mapcar (lambda (f) (%rk-count "Runtime.ReplaceKeys" f))
+        (mapcar (lambda (f) (%rk-count "Runtime.Replace" f))
                 (list #'%rk-dup #'%rk-aok #'%rk-var)))
   ((1 1 1 1) (0 0 0)))
 

@@ -31,7 +31,7 @@
 
 (deftest-compiled-only dotnet-member-not-found-wording.plain-task-has-no-result
   (let ((m (%dnf-message (lambda ()
-                           (dotnet:invoke (dotnet:static "System.Threading.Tasks.Task" "Run" (lambda () 42))
+                           (dotnet:invoke (dotnet:new "System.Threading.Tasks.Task" (dotnet:make-delegate "System.Action" (lambda () nil)))
                                           "Result")))))
     (and m (search "plain Task" m) (search "dotnet:static-generic" m) t))
   t)

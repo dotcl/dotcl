@@ -25,14 +25,25 @@ BASE="$ROOT/runtime/bin/$CFG/$TFM"
 DIRS=("$BASE/contrib" "$ROOT/runtime/contrib" "$ROOT/contrib")
 EXTS=(fasl sil lisp)
 
-mtime() { stat -c%y "$1" 2>/dev/null | cut -d. -f1; }
+# File times: GNU stat (Linux, MSYS) takes -c, BSD stat (macOS) takes -f. A stat
+# that understands neither would report no shadowing at all, so that is an error.
+if stat -c%Y / >/dev/null 2>&1; then
+  epoch() { stat -c%Y "$1" 2>/dev/null; }
+  mtime() { stat -c%y "$1" 2>/dev/null | cut -d. -f1; }
+elif stat -f%m / >/dev/null 2>&1; then
+  epoch() { stat -f%m "$1" 2>/dev/null; }
+  mtime() { stat -f%Sm -t '%Y-%m-%d %H:%M:%S' "$1" 2>/dev/null; }
+else
+  echo "contrib-resolve: stat cannot read file times here" >&2
+  exit 2
+fi
 # Newer by a margin. Copies made in the same operation differ by fractions of a
 # second and are not evidence of anything; a real edit is minutes or days apart.
 MARGIN=${CONTRIB_RESOLVE_MARGIN:-60}
 newer_than() {
   local a b
-  a=$(stat -c%Y "$1" 2>/dev/null) || return 1
-  b=$(stat -c%Y "$2" 2>/dev/null) || return 1
+  a=$(epoch "$1") || return 1
+  b=$(epoch "$2") || return 1
   [ $((a - b)) -gt "$MARGIN" ]
 }
 

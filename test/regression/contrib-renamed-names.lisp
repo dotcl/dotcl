@@ -2,7 +2,7 @@
 ;;; The four contribs that used to ship under an unprefixed name.
 ;;;
 ;;; advice / clrmd / decompiler / nuget are ordinary words, and dotcl pushes the
-;;; contrib directories onto asdf:*central-registry*, which ASDF consults before
+;;; contrib systems findable ahead of asdf:*central-registry*, which ASDF consults before
 ;;; the source-registry. A user with their own advice.asd therefore lost to ours
 ;;; silently -- no error, just a different system loaded. They now carry the
 ;;; dotcl- prefix the other bundled systems already had.

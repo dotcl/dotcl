@@ -15,6 +15,27 @@ public static partial class Runtime
     internal static bool PprintHoldsBlanks => _pprintActive;
     [ThreadStatic] private static TextWriter? _pprintStream; // stream being tracked
     [ThreadStatic] private static int _pprintBufferPrefixLength; // chars of the outermost block's own prefix just before the buffer
+    // The stream objects PPRINT-LOGICAL-BLOCK was opened on (innermost last), so a pretty directive
+    // aimed at a stream that wraps one of them (a two-way stream, say) can be told apart: the wrapper
+    // is not the pretty stream, and PPRINT-NEWLINE on it does nothing.
+    [ThreadStatic] private static System.Collections.Generic.List<LispObject>? _pprintBlockObjs;
+    internal static void PprintBlockObjPush(LispObject s) => (_pprintBlockObjs ??= new()).Add(s);
+    internal static void PprintBlockObjPop()
+    {
+        var l = _pprintBlockObjs;
+        if (l != null && l.Count > 0) l.RemoveAt(l.Count - 1);
+    }
+    /// <summary>True when DEST is a two-way, echo or broadcast stream that is not itself a stream a
+    /// logical block is open on: it is not a pretty printing stream, so PPRINT-NEWLINE, ~_ and ~I
+    /// have no effect on it (CLHS PPRINT-NEWLINE).</summary>
+    internal static bool PprintDestIsForeignWrapper(LispObject? dest)
+    {
+        if (dest is not (LispTwoWayStream or LispEchoStream or LispBroadcastStream)) return false;
+        var l = _pprintBlockObjs;
+        if (l == null || l.Count == 0) return false;
+        foreach (var o in l) if (ReferenceEquals(o, dest)) return false;
+        return true;
+    }
     [ThreadStatic] private static string? _pprintPerLinePrefix; // per-line prefix string (output at start of each line)
     // Pending fill break: deferred newline that fires before the next write
     [ThreadStatic] private static bool _pprintPendingFillBreak;
@@ -98,6 +119,7 @@ public static partial class Runtime
             _pprintColumn += prefixLength;
         }
 
+        PprintStructureCount++;
         _pprintActive = true;
         _pprintStream = writer;
         // Every line the block starts begins with the enclosing blocks' prefixes
@@ -155,6 +177,23 @@ public static partial class Runtime
         int i = starts[starts.Count - 1];
         var tok = _pprintDeferredNewlines[i];
         _pprintDeferredNewlines[i] = (tok.pos, tok.kind, tok.blockCol, tok.indent, tok.plp, suffixLen);
+    }
+
+    /// <summary>End a block that was left by a non-local exit. The block's newline has already
+    /// printed the prefix of the line it began, which SBCL does not do when it is unwound: take
+    /// that pending prefix off the end of the text so it is not taken for the start of the next
+    /// line of whatever is written to the stream afterwards.</summary>
+    public static void PprintEndBlockAbandoned(LispObject stream)
+    {
+        var prefix = _pprintActive ? _pprintPerLinePrefix : null;
+        PprintEndBlock();
+        // The text lives in the string stream under a two-way stream
+        while (stream is LispTwoWayStream tw) stream = tw.OutputStream;
+        if (prefix == null || prefix.Length == 0 || stream is not LispOutputStream { Writer: StringWriter sw }) return;
+        var sb = sw.GetStringBuilder();
+        int n = prefix.Length;
+        if (sb.Length > n && sb[sb.Length - n - 1] == '\n' && sb.ToString(sb.Length - n, n) == prefix)
+            sb.Length -= n;
     }
 
     /// <summary>End a pretty-printing logical block. Processes XP buffer if outermost.</summary>
@@ -1679,6 +1718,15 @@ public static partial class Runtime
         catch (System.Net.Sockets.SocketException ex) { throw StreamIOError(stream, ex); }
     }
 
+    internal static LispObject GuardStreamIO<T1, T2, T3, T4, T5, T6>(LispObject stream, T1 a1, T2 a2, T3 a3, T4 a4, T5 a5, T6 a6,
+                                                                     System.Func<T1, T2, T3, T4, T5, T6, LispObject> io)
+    {
+        try { return io(a1, a2, a3, a4, a5, a6); }
+        catch (System.IO.IOException ex) { throw StreamIOError(stream, ex); }
+        catch (System.ObjectDisposedException ex) { throw StreamIOError(stream, ex); }
+        catch (System.Net.Sockets.SocketException ex) { throw StreamIOError(stream, ex); }
+    }
+
     // The CLR wraps a socket timeout in an IOException around a SocketException;
     // use the contrib's typed condition when that class is loaded.
     private static bool IsSocketTimeout(Exception ex)
@@ -1844,9 +1892,26 @@ public static partial class Runtime
     /// given). An unsupported format is an error, as for OPEN.</summary>
     internal static string ReadSourceText(string path, LispObject? externalFormat, string who)
     {
-        if (externalFormat == null || externalFormat is Nil) return File.ReadAllText(path);
-        var enc = ParseExternalFormat(externalFormat, who);
-        return enc == null ? File.ReadAllText(path) : File.ReadAllText(path, enc);
+        string text;
+        if (externalFormat == null || externalFormat is Nil) text = File.ReadAllText(path);
+        else
+        {
+            var enc = ParseExternalFormat(externalFormat, who);
+            text = enc == null ? File.ReadAllText(path) : File.ReadAllText(path, enc);
+        }
+        return BlankShebangLine(text);
+    }
+
+    /// <summary>A source file whose first line starts with "#!" is a script (`#!/usr/bin/env dotcl`): the
+    /// line is blanked, so LOAD, COMPILE-FILE and `dotcl --load` read it as they read the same file
+    /// run as a script. Only the characters up to the line end are replaced, by spaces: line numbers and
+    /// file positions stay what they were.</summary>
+    internal static string BlankShebangLine(string text)
+    {
+        if (text.Length < 2 || text[0] != '#' || text[1] != '!') return text;
+        int end = 0;
+        while (end < text.Length && text[end] != '\n' && text[end] != '\r') end++;
+        return new string(' ', end) + text.Substring(end);
     }
 
     internal static System.Text.Encoding? ParseExternalFormat(LispObject spec, string who = "OPEN")
@@ -2221,6 +2286,7 @@ public static partial class Runtime
             originalPathname = pfs.OriginalPathname ?? LispPathname.FromString(pfs.FilePath);
 
         string direction = "INPUT";
+        LispObject directionDatum = Nil.Instance;
         bool bivalent = false;   // :element-type :default: bytes and characters
         string ifExists = "DEFAULT";
         string ifDoesNotExist = "DEFAULT";
@@ -2268,7 +2334,7 @@ public static partial class Runtime
             };
             switch (key)
             {
-                case "DIRECTION": direction = val; break;
+                case "DIRECTION": direction = val; directionDatum = options[j + 1]; break;
                 case "IF-EXISTS":
                     CheckOpenOption(val, options[j + 1], s_ifExistsValues);
                     ifExists = val; break;
@@ -2541,11 +2607,26 @@ public static partial class Runtime
                 return probeStream;
             }
             default:
-                throw new LispErrorException(new LispError($"OPEN: invalid direction {direction}"));
+                throw new LispErrorException(new LispTypeError($"OPEN: invalid direction {direction}", directionDatum,
+                    List(Startup.Sym("MEMBER"), Startup.Keyword("INPUT"), Startup.Keyword("OUTPUT"), Startup.Keyword("IO"), Startup.Keyword("PROBE"))));
         }
     }
 
     public static LispObject CloseStream(LispObject stream) => CloseStreamWithAbort(stream, abort: false);
+
+    /// <summary>(CLOSE stream) with no keyword: what the compiler calls, with no argument array.</summary>
+    public static LispObject CloseStream1(LispObject stream)
+    {
+        // A program that defined methods on CLOSE (Gray streams: :BEFORE, :AFTER, its own method) has made it a
+        // generic function; the call goes through that, as the named call it replaces did.
+        if ((_closeSym ??= Startup.Sym("CLOSE")).Function is GenericFunction gf)
+        {
+            var r = gf.Invoke1(stream);
+            return r;
+        }
+        return CloseStreamWithAbort(stream, false);
+    }
+    private static Symbol? _closeSym;
 
     public static LispObject CloseStreamWithAbort(LispObject stream, bool abort)
     {
@@ -2614,6 +2695,7 @@ public static partial class Runtime
             return r;
         }
         if (streamObj is LispSynonymStream) RequireInputDirection(streamObj, "READ-CHAR-NO-HANG");
+        CheckCharacterInput(streamObj);
         var lispStream = ResolveLispStream(streamObj);
         if (lispStream.UnreadCharValue != -1)
         {
@@ -2759,6 +2841,14 @@ public static partial class Runtime
                     ? T.Instance : Nil.Instance;
             case LispBinaryStream bin:
                 if (bin.IsClosed) throw new LispErrorException(MakeStreamError(stream, "LISTEN"));
+#if !NETSTANDARD2_0
+                // A socket: input is ready when the operating system has some. Answering T for
+                // every stream that cannot seek made a select loop built on LISTEN (usocket's
+                // WAIT-FOR-INPUT, Lem's message-waiting-p) read forever from an idle connection.
+                if ((bin.BaseStream is WriteBufferedStream wbs ? wbs.Inner : bin.BaseStream)
+                    is InterruptibleSocketStream sock)
+                    return sock.DataAvailable ? T.Instance : Nil.Instance;
+#endif
                 if (!bin.BaseStream.CanSeek) return T.Instance;
                 return bin.BaseStream.Position < bin.BaseStream.Length ? T.Instance : Nil.Instance;
             case LispTwoWayStream tw: return ListenBinary(tw.InputStream);
@@ -2820,8 +2910,24 @@ public static partial class Runtime
         _ => false
     };
 
+    /// <summary>WRITE-BYTE calls the octet-file fast path answered (tests read it).</summary>
+    [ThreadStatic] public static long WriteByteFastHits;
+
     public static LispObject WriteByte(LispObject byteObj, LispObject stream)
-        => GuardStreamIO(stream, byteObj, stream, static (b, st) => WriteByteUnguarded(b, st));
+    {
+        // An octet in range to a binary file stream of octets, the usual WRITE-BYTE: the byte to the .NET stream,
+        // without the tests for each kind of stream the general path makes (each a call to the cast helper).
+        if (byteObj is Fixnum fx && (ulong)fx.Value <= 255 && stream is LispFileStream fs && !fs.IsClosed && !fs.Bivalent
+            && fs.OutputWriter is StreamWriter sw && fs.IsPlainU8())
+        {
+            try { sw.BaseStream.WriteByte((byte)fx.Value); }
+            catch (System.IO.IOException ex) { throw StreamIOError(stream, ex); }
+            catch (System.ObjectDisposedException ex) { throw StreamIOError(stream, ex); }
+            fs.WriteByteHits++;
+            return byteObj;
+        }
+        return GuardStreamIO(stream, byteObj, stream, static (b, st) => WriteByteUnguarded(b, st));
+    }
 
     private static LispObject WriteByteUnguarded(LispObject byteObj, LispObject stream)
     {
@@ -2857,9 +2963,36 @@ public static partial class Runtime
 
     /// <summary>(READ-BYTE stream eof-error-p eof-value) for a call the compiler sees with
     /// its three arguments (the missing ones filled in): no argument array.</summary>
+    /// <summary>Multi-byte UTF-8 characters read through the whole-sequence paths of a file reader (tests read them).</summary>
+    [ThreadStatic] public static long Utf8DirectSequences;
+    [ThreadStatic] public static long Utf16DirectUnits;
+    [ThreadStatic] public static long InitialElementBlockFills;
+    [ThreadStatic] public static long InitialContentsListFast;
+    [ThreadStatic] public static long Utf16BlockChars;
+    [ThreadStatic] public static long Utf8BlockChars;
+
+    /// <summary>READ-BYTE calls the octet-file fast path answered (tests read it).</summary>
+    [ThreadStatic] public static long ReadByteFastHits;
+
     public static LispObject ReadByteDirect(LispObject stream, LispObject eofErrorP, LispObject eofValue)
-        => GuardStreamIO(stream, stream, eofErrorP, eofValue,
-                         static (st, ee, ev) => ReadByteCore(st, IsTruthy(ee), ev));
+    {
+        // A binary file stream of octets, the usual READ-BYTE: the byte of the .NET stream, with none of the
+        // tests for each kind of stream that the general path makes (each a call to the cast helper).
+        if (stream is LispFileStream fs && !fs.IsClosed && !fs.Bivalent && fs.InputReader is ByteTrackingReader btr
+            && fs.IsPlainU8())
+        {
+            int b;
+            try { b = btr.BaseStream.ReadByte(); }
+            catch (System.IO.IOException ex) { throw StreamIOError(stream, ex); }
+            catch (System.ObjectDisposedException ex) { throw StreamIOError(stream, ex); }
+            ReadByteFastHits++;
+            if (b >= 0) return Fixnum.Make(b);
+            if (IsTruthy(eofErrorP)) throw new LispErrorException(MakeEndOfFileError(stream));
+            return eofValue;
+        }
+        return GuardStreamIO(stream, stream, eofErrorP, eofValue,
+                             static (st, ee, ev) => ReadByteCore(st, IsTruthy(ee), ev));
+    }
 
     private static LispObject ReadByteCore(LispObject stream, bool eofErrorP, LispObject eofValue)
     {
@@ -2999,7 +3132,7 @@ public static partial class Runtime
     {
         if (stream is LispInstance gi && IsGrayStream(gi))
         {
-            var fn = GrayStreamLookup.GrayOrCl("STREAM-READ-BYTE")
+            var fn = GrayStreamLookup.StreamReadByte.Get()
                 ?? throw new LispErrorException(new LispError("Gray stream: STREAM-READ-BYTE not defined"));
             var r = CallForPrimary(fn, gi);
             if (r is Symbol s && s.Name == "EOF") return -1;
@@ -3043,7 +3176,7 @@ public static partial class Runtime
     {
         if (stream is LispInstance gi && IsGrayStream(gi))
         {
-            var fn = GrayStreamLookup.GrayOrCl("STREAM-WRITE-BYTE")
+            var fn = GrayStreamLookup.StreamWriteByte.Get()
                 ?? throw new LispErrorException(new LispError("Gray stream: STREAM-WRITE-BYTE not defined"));
             CallForPrimary(fn, gi, Fixnum.Make(b & 0xFF));
             return;
@@ -3325,7 +3458,7 @@ public static partial class Runtime
         // used for streams that only implement the single-element generics.
         if (stream is LispInstance grIn && IsGrayStream(grIn))
         {
-            var rsFn = GrayStreamLookup.GrayOrCl("STREAM-READ-SEQUENCE");
+            var rsFn = GrayStreamLookup.StreamReadSequence.Get();
             if (rsFn != null)
             {
                 int gEnd = end < 0 ? GraySeqLength(seq) : end;
@@ -3342,6 +3475,7 @@ public static partial class Runtime
         if (seq is LispString ls)
         {
             if (end < 0) end = ls.Length;
+            if (start < end) CheckCharacterInput(stream);
             TextReader reader = GetTextReader(stream);
             int pos = start;
             int pend = pos < end ? TakePendingUnread(stream) : -1;
@@ -3455,8 +3589,74 @@ public static partial class Runtime
     public static LispObject WriteSequence2(LispObject seq, LispObject stream)
         => WriteSequenceCore(seq, stream, 0, -1);
 
+    /// <summary>WRITE-SEQUENCE with one or both of :START and :END, each once, with an integer (or NIL for :END)
+    /// value: the keyword shapes of the string builders, without the argument array and the keyword scan. Anything
+    /// else takes the variadic entry, so the checks and the messages stay in one place.</summary>
+    private static bool TrySequenceBounds(LispObject k, LispObject v, ref int start, ref int end, ref bool seenStart, ref bool seenEnd)
+    {
+        if (k is not Symbol kw) return false;
+        if (kw.Name == "START")
+        {
+            if (seenStart || v is not Fixnum fs || fs.Value < 0) return false;
+            start = Runtime.ClampIndex(fs.Value);
+            seenStart = true;
+            return true;
+        }
+        if (kw.Name == "END")
+        {
+            if (seenEnd) return false;
+            if (v is Nil) { seenEnd = true; return true; }
+            if (v is not Fixnum fe || fe.Value < 0) return false;
+            end = Runtime.ClampIndex(fe.Value);
+            seenEnd = true;
+            return true;
+        }
+        return false;
+    }
+
+    public static LispObject WriteSequence4(LispObject seq, LispObject stream, LispObject k1, LispObject v1)
+    {
+        int start = 0, end = -1;
+        bool seenStart = false, seenEnd = false;
+        if (!TrySequenceBounds(k1, v1, ref start, ref end, ref seenStart, ref seenEnd))
+            return WriteSequence(new[] { seq, stream, k1, v1 });
+        CheckSequenceBounds("WRITE-SEQUENCE", seq, start, end);
+        return WriteSequenceCore(seq, stream, start, end);
+    }
+
+    public static LispObject WriteSequence6(LispObject seq, LispObject stream, LispObject k1, LispObject v1,
+                                            LispObject k2, LispObject v2)
+    {
+        int start = 0, end = -1;
+        bool seenStart = false, seenEnd = false;
+        if (!TrySequenceBounds(k1, v1, ref start, ref end, ref seenStart, ref seenEnd)
+            || !TrySequenceBounds(k2, v2, ref start, ref end, ref seenStart, ref seenEnd))
+            return WriteSequence(new[] { seq, stream, k1, v1, k2, v2 });
+        CheckSequenceBounds("WRITE-SEQUENCE", seq, start, end);
+        return WriteSequenceCore(seq, stream, start, end);
+    }
+
     private static LispObject WriteSequenceCore(LispObject seq, LispObject stream, int start, int end)
     {
+#if !NETSTANDARD2_0
+        // A string to a plain string output stream: its characters straight into the stream's writer.
+        if (seq is LispString fls && stream.GetType() == typeof(LispStringOutputStream))
+        {
+            var fos = System.Runtime.CompilerServices.Unsafe.As<LispStringOutputStream>(stream);
+            if (!fos.IsClosed && fos.Writer.GetType() == typeof(System.IO.StringWriter) && !_pprintActive)
+            {
+                var all = fls.Chars;
+                int e = end < 0 ? all.Length : end;
+                if (start >= 0 && start <= e && e <= all.Length)
+                {
+                    var piece = all.Slice(start, e - start);
+                    fos.Writer.Write(piece);
+                    if (piece.Length > 0) fos.AtLineStart = piece[piece.Length - 1] == '\n';
+                    return seq;
+                }
+            }
+        }
+#endif
         // Validate sequence type
         if (seq is not (LispString or LispVector or Cons or Nil))
             throw new LispErrorException(new LispTypeError("WRITE-SEQUENCE: not a proper sequence", seq, Startup.Sym("VECTOR")));
@@ -3486,7 +3686,7 @@ public static partial class Runtime
         // dotcl-gray default method loops stream-write-char / stream-write-byte.
         if (stream is LispInstance grOut && IsGrayStream(grOut))
         {
-            var wsFn = GrayStreamLookup.GrayOrCl("STREAM-WRITE-SEQUENCE");
+            var wsFn = GrayStreamLookup.StreamWriteSequence.Get();
             if (wsFn != null)
             {
                 int gEnd = end < 0 ? GraySeqLength(seq) : end;
@@ -3550,10 +3750,20 @@ public static partial class Runtime
         int lastWritten = -1;
         if (seq is LispString ls)
         {
+#if NETSTANDARD2_0
             if (end < 0) end = ls.Value.Length;
             var piece = ls.Value.Substring(start, end - start);
             writer.Write(piece);
             if (piece.Length > 0) lastWritten = piece[piece.Length - 1];
+#else
+            // The range as a span of the string's own characters: no copy of the whole string (a string
+            // held as a character array made one on every .Value) and no substring.
+            var chars = ls.Chars;
+            if (end < 0) end = chars.Length;
+            var piece = chars.Slice(start, end - start);
+            writer.Write(piece);
+            if (piece.Length > 0) lastWritten = piece[piece.Length - 1];
+#endif
         }
         else if (seq is LispVector vecCh)
         {
@@ -3656,11 +3866,19 @@ public static partial class Runtime
         => MultipleValues.Boxed(ReadLine(stream, eofErrorP, eofValue));
     public static LispObject ReadLinePrimary(LispObject stream, LispObject eofErrorP, LispObject eofValue)
         => MultipleValues.Alone(ReadLine(stream, eofErrorP, eofValue));
+    /// <summary>READ-LINE at the tail of a body whose caller passed a value mode.</summary>
+    public static LispObject ReadLineMode(LispObject stream, LispObject eofErrorP, LispObject eofValue, int mode) =>
+        mode == MultipleValues.ModePrimary ? ReadLinePrimary(stream, eofErrorP, eofValue)
+                                           : MultipleValues.PairMode(ReadLine(stream, eofErrorP, eofValue), mode);
 
     // The builder one READ-LINE collects its characters in. A line of any length was growing a
     // fresh builder chunk by chunk (about 500 bytes for 60 characters); one per thread keeps
     // its capacity. It is taken out of the field while in use, so a stream that reads another
     // line from inside this one (a Gray stream behind an echo or two-way stream) gets its own.
+    /// <summary>How many READ-LINE calls read their line one character at a time (a line that is not
+    /// wholly in the byte buffer of a character file, or that is not well-formed UTF-8, or any
+    /// other kind of stream). A diagnostic for tests; not exact when threads read lines at once.</summary>
+    public static long ReadLineCharPathCount;
     [ThreadStatic] private static System.Text.StringBuilder? t_lineBuilder;
     private static System.Text.StringBuilder TakeLineBuilder()
     {
@@ -3696,19 +3914,24 @@ public static partial class Runtime
             return line;
         }
         CheckCharacterInput(stream);
-        // A character file whose line is wholly in the buffer and ASCII: the line comes out
-        // of the byte buffer as one string.
+        // A character file whose line is wholly in the buffer: the line comes out of the byte buffer, decoded
+        // straight into the characters of the result.
+        string? fastLine = null;
+        char[]? fastChars = null;
+        bool fastNl = false;
         if (stream is LispFileStream plainFile && plainFile.IsInput
             && !plainFile.IsClosed && plainFile.UnreadCharValue == -1
             && plainFile.InputReader is ByteTrackingReader bytesIn
-            && bytesIn.TryReadLineAscii(out var fastLine, out var fastNl))
+            && (bytesIn.TryReadLineChars(out fastChars, out fastNl)
+                || bytesIn.TryReadLineInBuffer(out fastLine, out fastNl)))
         {
-            var fastResult = new LispString(fastLine);
+            var fastResult = fastLine != null ? new LispString(fastLine) : new LispString(fastChars!);
             MultipleValues.SetPair(fastResult, fastNl ? Nil.Instance : T.Instance);
             return fastResult;
         }
 
         // Read character by character to handle concatenated streams crossing boundaries
+        ReadLineCharPathCount++;
         var sb = TakeLineBuilder();
         bool foundNewline = false;
         bool gotAny = false;
@@ -3716,7 +3939,29 @@ public static partial class Runtime
         // One reader for the whole line (an echo stream's reader is made per call); it is
         // fetched again only after a concatenated stream has moved to its next component.
         TextReader reader = GetTextReader(stream);
-        while (true)
+        bool spanDone = false;
+        // A long ASCII line on a character file: take it from the bytes a block at a time.
+        if (pendingChar == -1 && stream is LispFileStream spanFile && spanFile.IsInput
+            && !spanFile.IsClosed && spanFile.UnreadCharValue == -1
+            && spanFile.InputReader is ByteTrackingReader spanReader)
+        {
+            switch (spanReader.ReadAsciiLineInto(sb, out bool spanNl))
+            {
+                case ByteTrackingReader.SpanStatus.Complete:
+                    foundNewline = spanNl;
+                    gotAny = true;
+                    spanDone = true;
+                    break;
+                case ByteTrackingReader.SpanStatus.Eof:
+                    gotAny = sb.Length > 0;
+                    spanDone = true;
+                    break;
+                case ByteTrackingReader.SpanStatus.PrefixOnly:
+                    gotAny = sb.Length > 0;
+                    break;
+            }
+        }
+        while (!spanDone)
         {
             int ch = pendingChar != -1 ? pendingChar : reader.Read();
             pendingChar = -1;
@@ -3874,8 +4119,65 @@ public static partial class Runtime
                 streamObj, Startup.Sym("STREAM")));
     }
 
+    [ThreadStatic] public static long StringUnreadFastHits;
+
+    /// <summary>READ-CHAR. The one case that matters most, an ASCII byte next on a character file stream, is all
+    /// this method holds, with no call on any path of it, so it needs no stack frame; the rest is in ReadCharMore.</summary>
     public static LispObject ReadChar(LispObject streamObj, LispObject eofErrorP, LispObject eofValue)
     {
+        if (streamObj.GetType() == typeof(LispFileStream))
+        {
+            var fs = System.Runtime.CompilerServices.Unsafe.As<LispFileStream>(streamObj);
+            if (!fs.IsClosed && fs.IsCharacterElementKnown && fs.InputReader is ByteTrackingReader btr
+                && fs.UnreadCharValue == -1)
+            {
+                if (btr.TryReadAscii(out char ac)) return LispChar.Ascii(ac);
+                return ReadCharMultibyte(btr, streamObj, eofErrorP, eofValue);
+            }
+        }
+        // A string input stream with nothing unread, open: the next character from its reader. The end of input
+        // and everything else take the long way.
+        if (streamObj.GetType() == typeof(LispStringInputStream))
+        {
+            var sis = System.Runtime.CompilerServices.Unsafe.As<LispStringInputStream>(streamObj);
+            if (sis.UnreadCharValue == -1 && !sis.IsClosed && sis.Reader is StringPositionReader spr)
+            {
+                int c = spr.Read();
+                if (c != -1) return LispChar.Make((char)c);
+            }
+        }
+        return ReadCharMore(streamObj, eofErrorP, eofValue);
+    }
+
+    /// <summary>READ-CHAR on a character file stream whose next byte is not ASCII (and nothing is unread).</summary>
+    private static LispObject ReadCharMultibyte(ByteTrackingReader btr, LispObject streamObj, LispObject eofErrorP, LispObject eofValue)
+    {
+        if (btr.TryReadMultibyte(out char mc)) return LispChar.MakeHot(mc);
+        return ReadCharMore(streamObj, eofErrorP, eofValue);
+    }
+
+    private static LispObject ReadCharMore(LispObject streamObj, LispObject eofErrorP, LispObject eofValue)
+    {
+        // A character file stream between characters with an ASCII byte next in its buffer: that byte (or
+        // the character UNREAD-CHAR put back). Anything else, or a stream of another class, takes the long way.
+        if (streamObj.GetType() == typeof(LispFileStream))
+        {
+            var fs = System.Runtime.CompilerServices.Unsafe.As<LispFileStream>(streamObj);
+            if (!fs.IsClosed && fs.IsCharacterElement && fs.InputReader is ByteTrackingReader btr)
+            {
+                int u = fs.UnreadCharValue;
+                if (u == -1)
+                {
+                    if (btr.TryReadAscii(out char fc)) return LispChar.Make(fc);
+                    if (btr.TryReadMultibyte(out fc)) return LispChar.MakeHot(fc);
+                }
+                else
+                {
+                    fs.UnreadCharValue = -1;
+                    return LispChar.Make((char)u);
+                }
+            }
+        }
         // A string input stream with nothing unread: the character straight from its reader (no
         // I/O error can come from a string). End of input, or anything else, takes the long way.
         if (streamObj.GetType() == typeof(LispStringInputStream))
@@ -3885,6 +4187,17 @@ public static partial class Runtime
             {
                 int c = spr.Read();
                 if (c != -1) return LispChar.Make((char)c);
+            }
+            else if (!sis.IsClosed)
+            {
+                // The character UNREAD-CHAR put back is the next one: the same answer the long way gives.
+                int u = sis.UnreadCharValue;
+                if (u != -1)
+                {
+                    sis.UnreadCharValue = -1;
+                    StringUnreadFastHits++;
+                    return LispChar.Make((char)u);
+                }
             }
         }
         return ReadCharGuarded(streamObj, eofErrorP, eofValue);
@@ -3916,7 +4229,7 @@ public static partial class Runtime
         // (circular-streams).
         if (streamObj is LispInstance grIn && IsGrayStream(grIn))
         {
-            var rcFn = GrayStreamLookup.GrayOrCl("STREAM-READ-CHAR");
+            var rcFn = GrayStreamLookup.StreamReadChar.Get();
             if (rcFn != null)
             {
                 var r = CallForPrimary(rcFn, grIn);
@@ -3991,49 +4304,88 @@ public static partial class Runtime
     // is not entangled with gray dispatch.
     private static LispObject PeekCharGray(LispObject peekType, LispInstance gs, LispObject eofErrorP, LispObject eofValue)
     {
-        var peekFn = GrayStreamLookup.GrayOrCl("STREAM-PEEK-CHAR")
+        var peekFn = GrayStreamLookup.StreamPeekChar.Get()
             ?? throw new LispErrorException(new LispError("Gray stream: STREAM-PEEK-CHAR not defined"));
-        var readFn = GrayStreamLookup.GrayOrCl("STREAM-READ-CHAR")
+        var readFn = GrayStreamLookup.StreamReadChar.Get()
             ?? throw new LispErrorException(new LispError("Gray stream: STREAM-READ-CHAR not defined"));
         static bool IsEof(LispObject r) => r is Symbol s && s.Name == "EOF";
-        var arg = new LispObject[] { gs };
         LispObject Eof()
         {
             if (IsTruthy(eofErrorP)) throw new LispErrorException(MakeEndOfFileError(gs));
             return eofValue;
         }
-        if (peekType is LispChar targetChar)
+        // A character or T as the peek-type: read characters until the one that matches, then
+        // put that one back with a single STREAM-UNREAD-CHAR, as SBCL does.
+        if (peekType is LispChar || peekType is T)
         {
-            while (true)
+            var unreadFn = GrayStreamLookup.StreamUnreadChar.Get()
+                ?? throw new LispErrorException(new LispError("Gray stream: STREAM-UNREAD-CHAR not defined"));
+            LispReadtable? readtable = null;
+            if (peekType is T)
             {
-                var p = CallForPrimary(peekFn, arg);
-                if (IsEof(p)) return Eof();
-                if (p is LispChar pc && pc.Value == targetChar.Value) return pc;
-                CallForPrimary(readFn, arg); // consume the non-matching char
+                var rtObj = DynamicBindings.Get(ReadtableSym);
+                readtable = rtObj is LispReadtable lrt ? lrt : Startup.StandardReadtable;
             }
-        }
-        if (peekType is T)
-        {
-            var rtObj = DynamicBindings.Get(ReadtableSym);
-            var readtable = rtObj is LispReadtable lrt ? lrt : Startup.StandardReadtable;
             while (true)
             {
-                var p = CallForPrimary(peekFn, arg);
+                var p = CallForPrimary(readFn, gs);
                 if (IsEof(p)) return Eof();
-                if (p is LispChar pc && readtable.GetSyntaxType(pc.Value) != SyntaxType.Whitespace) return pc;
-                CallForPrimary(readFn, arg); // consume the whitespace char
+                if (p is not LispChar pc) return Eof();
+                bool match = peekType is LispChar targetChar
+                    ? pc.Value == targetChar.Value
+                    : readtable!.GetSyntaxType(pc.Value) != SyntaxType.Whitespace;
+                if (match)
+                {
+                    CallForPrimary(unreadFn, gs, pc);
+                    return pc;
+                }
             }
         }
         // NIL peek-type: peek at the next character.
-        var r = CallForPrimary(peekFn, arg);
+        var r = CallForPrimary(peekFn, gs);
         return IsEof(r) ? Eof() : r;
     }
 
+    [ThreadStatic] public static long PeekCharSkipHits;
+
     public static LispObject PeekChar(LispObject peekType, LispObject streamObj, LispObject eofErrorP, LispObject eofValue)
+    {
+        if (peekType == Nil.Instance && streamObj.GetType() == typeof(LispFileStream))
+        {
+            var fs = System.Runtime.CompilerServices.Unsafe.As<LispFileStream>(streamObj);
+            if (!fs.IsClosed && fs.IsCharacterElementKnown && fs.InputReader is ByteTrackingReader btr
+                && fs.UnreadCharValue == -1 && btr.TryPeekAscii(out char ac))
+                return LispChar.Ascii(ac);
+        }
+        // The plain PEEK-CHAR NIL on a string input stream with nothing unread, open: the next character from its reader.
+        if (peekType == Nil.Instance && streamObj.GetType() == typeof(LispStringInputStream))
+        {
+            var sis = System.Runtime.CompilerServices.Unsafe.As<LispStringInputStream>(streamObj);
+            if (sis.UnreadCharValue == -1 && !sis.IsClosed && sis.Reader is StringPositionReader spr)
+            {
+                int c = spr.Peek();
+                if (c != -1) return LispChar.Make((char)c);
+            }
+        }
+        return PeekCharMore(peekType, streamObj, eofErrorP, eofValue);
+    }
+
+    private static LispObject PeekCharMore(LispObject peekType, LispObject streamObj, LispObject eofErrorP, LispObject eofValue)
     {
         if (peekType is not Nil && peekType is not T && peekType is not LispChar)
             throw new LispErrorException(new LispTypeError("PEEK-CHAR: peek-type is not NIL, T or a character", peekType,
                 List(Startup.Sym("OR"), List(Startup.Sym("MEMBER"), Nil.Instance, T.Instance), Startup.Sym("CHARACTER"))));
+        // A character file stream between characters with an ASCII byte next: the plain PEEK-CHAR NIL.
+        if (peekType is Nil && streamObj.GetType() == typeof(LispFileStream))
+        {
+            var fs = System.Runtime.CompilerServices.Unsafe.As<LispFileStream>(streamObj);
+            if (!fs.IsClosed && fs.IsCharacterElement && fs.InputReader is ByteTrackingReader btr)
+            {
+                int u = fs.UnreadCharValue;
+                if (u != -1) return LispChar.Make((char)u);
+                if (btr.TryPeekAscii(out char fc)) return LispChar.Make(fc);
+            }
+        }
         // The next character of a string input stream with nothing unread, the plain PEEK-CHAR NIL.
         if (peekType is Nil && streamObj.GetType() == typeof(LispStringInputStream))
         {
@@ -4042,6 +4394,43 @@ public static partial class Runtime
             {
                 int c = spr.Peek();
                 if (c != -1) return LispChar.Make((char)c);
+            }
+            else if (!sis.IsClosed && sis.UnreadCharValue != -1)
+            {
+                StringUnreadFastHits++;
+                return LispChar.Make((char)sis.UnreadCharValue);
+            }
+        }
+        // PEEK-CHAR T on a string input stream: the whitespace in front of the next character is consumed
+        // from the reader where it is, and the next character is answered; reaching the end takes the
+        // long way, which reports it.
+        if (peekType is T && streamObj.GetType() == typeof(LispStringInputStream))
+        {
+            var sis = System.Runtime.CompilerServices.Unsafe.As<LispStringInputStream>(streamObj);
+            if (!sis.IsClosed && sis.Reader is StringPositionReader spr)
+            {
+                var rtObj = DynamicBindings.Get(ReadtableSym);
+                var readtable = rtObj is LispReadtable lrt ? lrt : Startup.StandardReadtable;
+                int u = sis.UnreadCharValue;
+                if (u != -1)
+                {
+                    if (readtable.GetSyntaxType((char)u) != SyntaxType.Whitespace)
+                    {
+                        PeekCharSkipHits++;
+                        return LispChar.Make((char)u);
+                    }
+                    sis.UnreadCharValue = -1;
+                }
+                int c;
+                while ((c = spr.Peek()) != -1)
+                {
+                    if (readtable.GetSyntaxType((char)c) != SyntaxType.Whitespace)
+                    {
+                        PeekCharSkipHits++;
+                        return LispChar.Make((char)c);
+                    }
+                    spr.Read();
+                }
             }
         }
         return PeekCharGuarded(peekType, streamObj, eofErrorP, eofValue);
@@ -4154,12 +4543,19 @@ public static partial class Runtime
         // while the gray stream lost the character.
         if (streamObj is LispInstance grIn && IsGrayStream(grIn))
         {
-            var fn = GrayStreamLookup.GrayOrCl("STREAM-UNREAD-CHAR");
+            var fn = GrayStreamLookup.StreamUnreadChar.Get();
             if (fn != null)
             {
                 CallForPrimary(fn, grIn, lc);
                 return Nil.Instance;
             }
+        }
+        // A file or string input stream of the usual classes is its own resolved stream.
+        var st0 = streamObj.GetType();
+        if (st0 == typeof(LispFileStream) || st0 == typeof(LispStringInputStream))
+        {
+            var ls0 = System.Runtime.CompilerServices.Unsafe.As<LispStream>(streamObj);
+            if (ls0.IsInput) { ls0.UnreadCharValue = lc.Value; return Nil.Instance; }
         }
         var stream = ResolveLispStream(streamObj);
         stream.UnreadCharValue = lc.Value;
@@ -4489,17 +4885,58 @@ public static partial class Runtime
 
     public static LispObject WriteChar(LispObject ch, LispObject stream)
     {
+        // A character to an open character file stream, no pretty-printer block active: straight into the
+        // stream's column-tracking writer (no type switch, no span, one thread-static read).
+        if (ch is LispChar fc && stream.GetType() == typeof(LispFileStream))
+        {
+            var w = PlainFileCharWriter(stream);
+            if (w != null)
+            {
+                try
+                {
+                    if (w.TryWriteCharPlain(fc.Value))
+                    {
+                        System.Runtime.CompilerServices.Unsafe.As<LispFileStream>(stream).AtLineStart = fc.Value == '\n';
+                        return ch;
+                    }
+                }
+                catch (System.IO.IOException ex) { throw StreamIOError(stream, ex); }
+                catch (System.ObjectDisposedException ex) { throw StreamIOError(stream, ex); }
+            }
+        }
         // A character to an open host-writer stream (a string output stream, a
         // WITH-OUTPUT-TO-STRING), no pretty-printer block active: the writer is the stream's own
         // and cannot fail the way a file or socket can, so there is no guard to enter either.
-        if (ch is LispChar c && stream is LispOutputStream os && !_pprintActive && !os.IsClosed
-            && os.Writer is System.IO.StringWriter sw)
+        // The plain case of that, straight to the stream's builder (no writer call).
+        if (ch.GetType() == typeof(LispChar) && stream.GetType() == typeof(LispStringOutputStream) && !_pprintActive)
+        {
+            var sso = System.Runtime.CompilerServices.Unsafe.As<LispStringOutputStream>(stream);
+            if (sso.PlainBuilder is { } sb && !sso.IsClosed && sso.IsCharacterElementKnown)
+            {
+                char dc = System.Runtime.CompilerServices.Unsafe.As<LispChar>(ch).Value;
+                sb.Append(dc);
+                sso.AtLineStart = dc == '\n';
+                sso.DirectCharWrites++;
+                return ch;
+            }
+        }
+        if (ch is LispChar c && PlainStringStreamWriter(stream) is { } sw)
         {
             sw.Write(c.Value);
-            os.AtLineStart = c.Value == '\n';
+            System.Runtime.CompilerServices.Unsafe.As<LispStringOutputStream>(stream).AtLineStart = c.Value == '\n';
             return ch;
         }
         return GuardStreamIO(stream, ch, stream, static (c, st) => WriteCharUnguarded(c, st));
+    }
+
+    /// <summary>The column-tracking writer of an open character file stream when nothing but the plain path is
+    /// in play (no pretty-printer block open); else null and the caller takes the general path.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal static ColumnStreamWriter? PlainFileCharWriter(LispObject stream)
+    {
+        var fs = System.Runtime.CompilerServices.Unsafe.As<LispFileStream>(stream);
+        if (fs.IsClosed || !fs.IsCharacterElement || _pprintActive) return null;
+        return fs.OutputWriter as ColumnStreamWriter;
     }
 
     private static LispObject WriteCharUnguarded(LispObject ch, LispObject stream)
@@ -4540,11 +4977,30 @@ public static partial class Runtime
         => new LispErrorException(new LispTypeError($"{fn}: not a string: {FormatObject(obj, true)}", obj, Startup.Sym("STRING")));
 
     private static void CheckStringBounds(string fn, string s, int start, int end)
+        => CheckStringBounds(fn, s.Length, start, end);
+
+    private static void CheckStringBounds(string fn, int len, int start, int end)
     {
-        if (end > s.Length || start > end)
+        if (end > len || start > end)
             throw new LispErrorException(new LispTypeError(
-                $"{fn}: bounding indices {start} and {end} are invalid for a string of length {s.Length}",
+                $"{fn}: bounding indices {start} and {end} are invalid for a string of length {len}",
                 Fixnum.Make(start > end ? start : end), Startup.Sym("INTEGER")));
+    }
+
+    private static bool TryStringText(LispObject str, out ReadOnlySpan<char> span)
+    {
+        if (str is LispString ls)
+        {
+            span = ls.Value.AsSpan();
+            return true;
+        }
+        if (str is LispVector v && (v.IsCharVector || v.ElementTypeName == "NIL"))
+        {
+            span = v.CharSpan;
+            return true;
+        }
+        span = default;
+        return false;
     }
 
     public static LispObject WriteString(LispObject[] args)
@@ -4556,18 +5012,71 @@ public static partial class Runtime
     // form costs a LispObject[] per call for nothing -- the compiler emits a
     // direct call to these instead (see the WRITE-STRING/WRITE-LINE entries in
     // cil-forms-dispatch.lisp).
+    /// <summary>The StringWriter of an open string output stream when nothing but the plain path is in play (no
+    /// pretty-printer block open, a character stream): the writer is the stream's own and cannot fail the way a
+    /// file or socket can, so the guard and the type switches are not needed. Else null.</summary>
+    /// <summary>Writes that took the plain string-stream path. A diagnostic for tests.</summary>
+    public static long PlainStringStreamWrites;
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static System.IO.StringWriter? PlainStringStreamWriter(LispObject stream)
+    {
+        if (stream.GetType() == typeof(LispStringOutputStream) && !_pprintActive)
+        {
+            var sso = System.Runtime.CompilerServices.Unsafe.As<LispStringOutputStream>(stream);
+            if (!sso.IsClosed && sso.IsCharacterElement && sso.Writer.GetType() == typeof(System.IO.StringWriter))
+            {
+                PlainStringStreamWrites++;
+                return System.Runtime.CompilerServices.Unsafe.As<System.IO.StringWriter>(sso.Writer);
+            }
+        }
+        return null;
+    }
+
     public static LispObject WriteString2(LispObject str, LispObject stream)
-        => GuardStreamIO(stream, str, stream, static (t, st) => WriteStringSimple(t, st, false));
+    {
+        if (str is LispString pls && PlainStringStreamWriter(stream) is { } pw)
+        {
+            var s = pls.Value;
+            pw.Write(s);
+            if (s.Length > 0) System.Runtime.CompilerServices.Unsafe.As<LispStringOutputStream>(stream).AtLineStart = s[s.Length - 1] == '\n';
+            return str;
+        }
+        return GuardStreamIO(stream, str, stream, static (t, st) => WriteStringSimple(t, st, false));
+    }
 
     public static LispObject WriteString1(LispObject str)
         => WriteString2(str, DynamicBindings.Get(Startup.Sym("*STANDARD-OUTPUT*")));
 
     public static LispObject WriteString4(LispObject str, LispObject stream, LispObject start, LispObject end)
-        => GuardStreamIO(stream, str, stream, start, end,
-                         static (t, st, a, b) => WriteStringRange(t, st, a, b, false));
+    {
+        if (TryStringText(str, out var span)
+            && start is Fixnum sf && sf.Value >= 0
+            && PlainStringStreamWriter(stream) is { } pw)
+        {
+            long e = end is Fixnum ef ? ef.Value : end is Nil ? span.Length : -1;
+            if (e >= sf.Value && e <= span.Length && sf.Value <= span.Length)
+            {
+                WriteTextRange(pw, span, (int)sf.Value, (int)e);
+                if (e > sf.Value) System.Runtime.CompilerServices.Unsafe.As<LispStringOutputStream>(stream).AtLineStart = span[(int)e - 1] == '\n';
+                return str;
+            }
+        }
+        return GuardStreamIO(stream, str, stream, start, end,
+                             static (t, st, a, b) => WriteStringRange(t, st, a, b, false));
+    }
 
     public static LispObject WriteLine2(LispObject str, LispObject stream)
-        => GuardStreamIO(stream, str, stream, static (t, st) => WriteStringSimple(t, st, true));
+    {
+        if (str is LispString pls && PlainStringStreamWriter(stream) is { } pw)
+        {
+            pw.Write(pls.Value);
+            pw.Write('\n');
+            System.Runtime.CompilerServices.Unsafe.As<LispStringOutputStream>(stream).AtLineStart = true;
+            return str;
+        }
+        return GuardStreamIO(stream, str, stream, static (t, st) => WriteStringSimple(t, st, true));
+    }
 
     public static LispObject WriteLine4(LispObject str, LispObject stream, LispObject start, LispObject end)
         => GuardStreamIO(stream, str, stream, start, end,
@@ -4605,49 +5114,103 @@ public static partial class Runtime
 #endif
     }
 
+    private static void WriteTextRange(TextWriter writer, ReadOnlySpan<char> s, int start, int end)
+    {
+        if (end <= start) return;
+        if (start == 0 && end == s.Length)
+        {
+            if (writer.GetType() == typeof(System.IO.StringWriter))
+            {
+#if NETSTANDARD2_0
+                ((System.IO.StringWriter)writer).GetStringBuilder().Append(s.ToString());
+#else
+                ((System.IO.StringWriter)writer).GetStringBuilder().Append(s);
+#endif
+                return;
+            }
+#if NETSTANDARD2_0
+            writer.Write(s.ToString());
+#else
+            writer.Write(s);
+#endif
+            return;
+        }
+        var slice = s.Slice(start, end - start);
+        if (writer.GetType() == typeof(System.IO.StringWriter))
+        {
+#if NETSTANDARD2_0
+            ((System.IO.StringWriter)writer).GetStringBuilder().Append(slice.ToString());
+#else
+            ((System.IO.StringWriter)writer).GetStringBuilder().Append(slice);
+#endif
+            return;
+        }
+#if NETSTANDARD2_0
+        writer.Write(slice.ToString());
+#else
+        writer.Write(slice);
+#endif
+    }
+
     private static LispObject WriteStringRange(LispObject str, LispObject stream,
                                                LispObject startArg, LispObject endArg, bool newline)
     {
-        string s = StringDesignatorText(str, newline);
         string fname = newline ? "WRITE-LINE" : "WRITE-STRING";
+        string? lit = null;
+        ReadOnlySpan<char> span;
+        if (str is LispString ls)
+        {
+            lit = ls.Value;
+            span = lit.AsSpan();
+        }
+        else if (str is LispVector vec && (vec.IsCharVector || vec.ElementTypeName == "NIL"))
+        {
+            span = vec.CharSpan;
+        }
+        else
+        {
+            throw NotAString(fname, str);
+        }
         CheckNotByteStream(stream, fname);
         if (startArg is not Fixnum sf || sf.Value < 0)
             throw new LispErrorException(new LispTypeError(fname + ": invalid :START value", startArg));
         int start = Runtime.ClampIndex(sf.Value);
-        int end = s.Length;
+        int len = span.Length;
+        int end = len;
         if (endArg is not Nil)
         {
             if (endArg is not Fixnum ef || ef.Value < 0)
                 throw new LispErrorException(new LispTypeError(fname + ": invalid :END value", endArg));
             end = Runtime.ClampIndex(ef.Value);
         }
-        CheckStringBounds(fname, s, start, end);
+        CheckStringBounds(fname, len, start, end);
         if (!_pprintActive && (stream is LispFileStream || stream is LispOutputStream))
         {
             var plainWriter = GetTextWriter(stream);
-            WriteTextRange(plainWriter, s, start, end);
+            WriteTextRange(plainWriter, span, start, end);
             if (newline)
             {
                 plainWriter.Write('\n');
                 ((LispStream)stream).AtLineStart = true;
             }
             else if (end > start)
-                ((LispStream)stream).AtLineStart = s[end - 1] == '\n';
+                ((LispStream)stream).AtLineStart = span[end - 1] == '\n';
             return str;
         }
         var writer = ResolveOutputStreamDesignator(stream);
         bool unrelated = PprintUnrelatedWriter(writer);
-        bool partial = start != 0 || end != s.Length;
+        bool partial = start != 0 || end != len;
+        string full = lit ?? span.ToString();
         if (newline)
         {
             if (writer is GrayStreamTextWriter grayWriter && partial && (!_pprintActive || unrelated))
             {
-                grayWriter.WriteRange(s, start, end);
+                grayWriter.WriteRange(full, start, end);
                 writer.Write('\n');
                 UpdateAtLineStart(stream, '\n');
                 return str;
             }
-            WriteLineText(writer, start == 0 && end == s.Length ? s : s.Substring(start, end - start));
+            WriteLineText(writer, (start == 0 && end == len) ? full : full.Substring(start, end - start));
             UpdateAtLineStart(stream, '\n');
         }
         else
@@ -4655,11 +5218,11 @@ public static partial class Runtime
             if (!unrelated) PprintFlushPendingBreak(writer);
             if (writer is GrayStreamTextWriter grayWriter && partial && (!_pprintActive || unrelated))
             {
-                grayWriter.WriteRange(s, start, end);
-                if (end > start) UpdateAtLineStart(stream, s[end - 1]);
+                grayWriter.WriteRange(full, start, end);
+                if (end > start) UpdateAtLineStart(stream, full[end - 1]);
                 return str;
             }
-            string text = (start == 0 && end == s.Length) ? s : s.Substring(start, end - start);
+            string text = (start == 0 && end == len) ? full : full.Substring(start, end - start);
             if (!unrelated) text = PprintPrefixLiteralNewlines(text);
             writer.Write(text);
             if (!unrelated) PprintTrackWrite(text);
@@ -5711,6 +6274,14 @@ public static partial class Runtime
         return Nil.Instance;
     }
 
+    /// <summary>The truename of a file that exists (symbolic links resolved, as RENAME-FILE's
+    /// second and third values are), else its absolute path.</summary>
+    private static LispObject TruenameOrFullPath(string file)
+    {
+        try { return Truename(LispPathname.FromString(Path.GetFullPath(file))); }
+        catch (LispErrorException) { return LispPathname.FromString(Path.GetFullPath(file)); }
+    }
+
     public static LispObject RenameFile(LispObject filespec, LispObject newName)
     {
         string oldFile = ResolvePhysicalPath(filespec);
@@ -5732,7 +6303,7 @@ public static partial class Runtime
         }
 
         // Get old truename before renaming
-        var oldTruename = LispPathname.FromString(Path.GetFullPath(oldFile));
+        var oldTruename = TruenameOrFullPath(oldFile);
 
         // Build defaulted-new-name preserving logical pathname type
         // CLHS: defaulted-new-name = (merge-pathnames new-name filespec)
@@ -5794,7 +6365,7 @@ public static partial class Runtime
 #endif
 
         // Return 3 values: defaulted-new-name, old-truename, new-truename
-        var newTruename = LispPathname.FromString(Path.GetFullPath(targetFile));
+        var newTruename = TruenameOrFullPath(targetFile);
         return MultipleValues.Values(defaultedNewName, oldTruename, newTruename);
     }
 
@@ -6057,7 +6628,7 @@ public static partial class Runtime
             }
             return new LispString(str);
         }
-        throw new LispErrorException(new LispTypeError("GET-OUTPUT-STREAM-STRING: not a string output stream", stream));
+        throw new LispErrorException(new LispTypeError("GET-OUTPUT-STREAM-STRING: not a string output stream", stream, Startup.Sym("STREAM")));
     }
 
     public static LispObject MakeStringInputStream(LispObject[] args)
@@ -6136,6 +6707,13 @@ public static partial class Runtime
         writeSeqFn.SetDirectDelegate((Func<LispObject, LispObject, LispObject>)((seq, stream) =>
             Runtime.GuardStreamIO(stream, seq, stream,
                                   static (sq, st) => Runtime.WriteSequence2(sq, st))));
+        // One and two keyword pairs (:start / :end): no argument array, no keyword scan.
+        writeSeqFn.SetDirectDelegate((Func<LispObject, LispObject, LispObject, LispObject, LispObject>)((seq, stream, k1, v1) =>
+            Runtime.GuardStreamIO(stream, seq, stream, k1, v1,
+                                  static (sq, st, a, b) => Runtime.WriteSequence4(sq, st, a, b))));
+        writeSeqFn.SetDirectDelegate((Func<LispObject, LispObject, LispObject, LispObject, LispObject, LispObject, LispObject>)((seq, stream, k1, v1, k2, v2) =>
+            Runtime.GuardStreamIO(stream, seq, stream, k1, v1, k2, v2,
+                                  static (sq, st, a, b, c, d) => Runtime.WriteSequence6(sq, st, a, b, c, d))));
         Emitter.CilAssembler.RegisterFunction("WRITE-SEQUENCE", writeSeqFn);
 
         // --- READ-FROM-STRING ---

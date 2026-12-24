@@ -53,6 +53,10 @@
                                  (cond ((member name '(array vector string base-string simple-base-string
                                                        bit-vector simple-bit-vector))
                                         (intern (symbol-name name) :keyword))
+                                       ;; the classes that have a method of their own above under
+                                       ;; the name of a class they are a subclass of
                                        ((eq name 'simple-vector) :vector)
+                                       ((eq name 'simple-array) :array)
+                                       ((eq name 'simple-string) :string)
                                        (t :t)))))
   (t t))

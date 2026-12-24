@@ -146,7 +146,7 @@ public partial class CilAssembler
         LispObject result;
         try
         {
-            try { result = fn(); }
+            try { result = LispFunction.RunUnderBaseKeeper(fn); }
             catch (InvalidProgramException) when (asm._il.ILOffset > LargeMethodIl)
             {
                 throw TooLargeError(asm._il.ILOffset);
@@ -1333,8 +1333,66 @@ public partial class CilAssembler
                 _lastPushedType = typeof(Symbol);
                 break;
             }
+            case "SITE-MEMO-LOAD":
+            case "SITE-MEMO-STORE":
+            {
+                // A value this call site makes once and every later execution reuses: LOAD pushes it
+                // (null until it is stored), STORE pops one and keeps it. The two instructions of a site
+                // name the same cell by ID. In memory the cell is a rooted constant; in a FASL it is a
+                // static field of its own for the site; with no type to hang one on, and in a library
+                // compiled against the library ABI (which has no such cell), LOAD answers null and STORE
+                // drops the value, so the site makes its value afresh each time.
+                var memoId = GetString(Cadr(c));
+                bool memoLoad = op == "SITE-MEMO-LOAD";
+                bool noCell = false;
+                System.Reflection.Emit.FieldBuilder? memoField = null;
+                SiteMemo? memoCell = null;
+                if (_faslMode)
+                {
+                    if (_faslStructMap?.UninternedTypeBuilder != null && _faslStructMap.SymFnSiteInitIl != null
+#if NET9_0_OR_GREATER
+                        && !LibraryAbiIL.Active
+#endif
+                        )
+                    {
+                        _siteMemoFields ??= new();
+                        if (!_siteMemoFields.TryGetValue(memoId, out memoField))
+                            _siteMemoFields[memoId] = memoField = _faslStructMap.CreateInlineCacheField(typeof(object));
+                    }
+                    else noCell = true;
+                }
+                else
+                {
+                    _siteMemoCells ??= new();
+                    if (!_siteMemoCells.TryGetValue(memoId, out memoCell))
+                        _siteMemoCells[memoId] = memoCell = new SiteMemo();
+                }
+                if (memoLoad)
+                {
+                    if (noCell) _il.Emit(OpCodes.Ldnull);
+                    else if (memoField != null) _il.Emit(OpCodes.Ldsfld, memoField);
+                    else
+                    {
+                        EmitConstantAs(AddDataConstant(memoCell!), typeof(SiteMemo));
+                        _il.Emit(OpCodes.Ldfld, typeof(SiteMemo).GetField(nameof(SiteMemo.Value))!);
+                    }
+                    _lastPushedType = typeof(object);
+                }
+                else if (noCell) _il.Emit(OpCodes.Pop);
+                else if (memoField != null) _il.Emit(OpCodes.Stsfld, memoField);
+                else
+                {
+                    var tmp = _il.DeclareLocal(typeof(object));
+                    _il.Emit(OpCodes.Stloc, tmp);
+                    EmitConstantAs(AddDataConstant(memoCell!), typeof(SiteMemo));
+                    _il.Emit(OpCodes.Ldloc, tmp);
+                    _il.Emit(OpCodes.Stfld, typeof(SiteMemo).GetField(nameof(SiteMemo.Value))!);
+                }
+                break;
+            }
             case "READER-IC":
             case "SLOT-VALUE-IC":
+            case "SLOT-BOUNDP-IC":
             {
                 // (reader obj) inline-cached simple slot read. OBJ is
                 // already on the stack (LispObject). Call Runtime.ReaderIC(obj, cell),
@@ -1342,7 +1400,7 @@ public partial class CilAssembler
                 // SLOT-VALUE-IC is (slot-value obj 'name), the cell holding NAME.
                 var ricName = GetString(Cadr(c));
                 var ricPkg = GetString(Caddr(c));
-                var ricMethod = _methodCache[op == "READER-IC" ? "Runtime.ReaderIC" : "Runtime.SlotValueIC"];
+                var ricMethod = _methodCache[op == "READER-IC" ? "Runtime.ReaderIC" : op == "SLOT-BOUNDP-IC" ? "Runtime.SlotBoundpIC" : "Runtime.SlotValueIC"];
                 if (_faslMode)
                 {
                     // The global constant pool is not serialized into a .fasl, so the
@@ -1360,6 +1418,26 @@ public partial class CilAssembler
                     var cell = new ReaderCache(Startup.SymInPkg(ricName, ricPkg));
                     EmitConstantAs(AddDataConstant(cell), typeof(ReaderCache));
                     _il.Emit(OpCodes.Call, ricMethod);
+                }
+                break;
+            }
+            case "SLOT-VALUE-SET-IC":
+            {
+                // (setf (slot-value obj 'name) newval): OBJ and NEWVAL are on the stack in that order.
+                // Call Runtime.SlotValueSetIC(obj, newval, cell); the cell is the one SLOT-VALUE-IC uses.
+                var svsName = GetString(Cadr(c));
+                var svsPkg = GetString(Caddr(c));
+                var svsMethod = _methodCache["Runtime.SlotValueSetIC"];
+                if (_faslMode)
+                {
+                    EmitFaslInlineCacheCell(svsName, svsPkg, typeof(ReaderCache));
+                    _il.Emit(OpCodes.Call, svsMethod);
+                }
+                else
+                {
+                    var cell = new ReaderCache(Startup.SymInPkg(svsName, svsPkg));
+                    EmitConstantAs(AddDataConstant(cell), typeof(ReaderCache));
+                    _il.Emit(OpCodes.Call, svsMethod);
                 }
                 break;
             }
@@ -1430,12 +1508,29 @@ public partial class CilAssembler
                 if (!_typedForm!.SelfFree) EmitTypedSelfCount(_typedForm);
                 _il.Emit(OpCodes.Call, _typedSelfMethod);
                 break;
+            case "TYPED-ENTRY-P":
+            {
+                // (:typed-entry-p "LD>L"): the LispFunction is on the stack; a bool is left, true when the function
+                // has a typed entry of that signature.
+                var tsig = GetString(Cadr(c));
+#if NET9_0_OR_GREATER
+                if (LibraryAbiIL.Active) { _il.Emit(OpCodes.Pop); _il.Emit(OpCodes.Ldc_I4_0); break; }
+#endif
+                _il.Emit(OpCodes.Ldc_I4, TypedEntrySig.Code(tsig));
+                _il.Emit(OpCodes.Call, typeof(LispFunction).GetMethod("HasTypedEntry")!);
+                break;
+            }
             case "CALL-TYPED-ENTRY":
             {
                 // (:call-typed-entry "LD>L"): a call to a global function through
                 // its typed entry. The LispFunction and the raw arguments are on
                 // the stack; the raw result is left.
                 var sig = GetString(Cadr(c));
+                // A compiled-in library reaches the runtime through LibraryAbi only: the typed call
+                // is made as the ordinary call, with the raw arguments boxed.
+#if NET9_0_OR_GREATER
+                if (LibraryAbiIL.Active) { EmitBoxedInvokeOfTypedCall(sig); break; }
+#endif
                 _il.Emit(OpCodes.Ldc_I4, TypedEntrySig.Code(sig));
                 _il.Emit(OpCodes.Call, LispFunction.TypedCallMethod(sig));
                 break;
@@ -1454,6 +1549,9 @@ public partial class CilAssembler
                 break;
             case "MAKE-FUNCTION-DIRECT":
                 HandleMakeFunctionDirect(c);
+                break;
+            case "MAKE-TYPED-FUNCTION-DIRECT":
+                HandleMakeTypedFunctionDirect(c);
                 break;
             case "MAKE-CLOSURE":
                 HandleMakeClosure(c);

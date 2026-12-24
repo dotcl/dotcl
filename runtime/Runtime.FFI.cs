@@ -9,7 +9,7 @@ using System.Runtime.InteropServices;
 /// Dynamic native FFI via NativeLibrary + DynamicMethod + calli.
 /// Supports (dotcl::%ffi-call dll func arg-types ret-type &rest args).
 /// </summary>
-static class NativeFFI
+internal static class NativeFFI
 {
     // Cache: (dll, func, sigKey) -> DynamicMethod
     static readonly Dictionary<(string, string, string), DynamicMethod> _methodCache = new();
@@ -59,7 +59,30 @@ static class NativeFFI
 
     static bool IsVoidType(Type t) => t == typeof(void);
 
-    static object? ConvertArg(LispObject arg, Type targetType)
+    /// <summary>V when it is in [LO, HI] -- the signed and the unsigned range of the declared width, so that -1 and
+    /// 4294967295 both pass for a 32-bit parameter as they do in C -- else a Lisp error that names the value and the
+    /// type. A value outside both used to be cut to the low bits and passed (abs(2^40) was abs(0)).</summary>
+    static long FitsWidth(long v, long lo, long hi, string type)
+    {
+        if (v < lo || v > hi)
+            throw new LispErrorException(new LispError(
+                $"dotnet:ffi: the integer {v} does not fit {type} (it takes {lo} to {hi})"));
+        return v;
+    }
+
+    static LispErrorException IntegerArgTypeError(LispObject arg, string spec, int bits, bool signed)
+    {
+        LispObject ty = new Cons(Startup.Sym(signed ? "SIGNED-BYTE" : "UNSIGNED-BYTE"), new Cons(Fixnum.Make(bits), Nil.Instance));
+        return new LispErrorException(new LispTypeError(
+            $"dotnet:ffi: the value {(arg is Nil ? "NIL" : arg is T ? "T" : arg.ToString())} is not of type ({(signed ? "SIGNED-BYTE" : "UNSIGNED-BYTE")} {bits}) for a {spec} argument",
+            arg, ty));
+    }
+
+    /// <summary>ARG as the value of a native parameter of TARGETTYPE. STRICT (a call argument that is not
+    /// declared :bool) refuses NIL and T for an integer parameter, as a type error, the way an
+    /// implementation with a typed foreign call does: NIL used to become 0 (a descriptor of 0 is stdin).
+    /// A callback result is converted with STRICT false, where NIL for 0 stays.</summary>
+    static object? ConvertArg(LispObject arg, Type targetType, bool strict = false)
     {
         if (targetType == typeof(IntPtr))
         {
@@ -69,15 +92,16 @@ static class NativeFFI
             if (arg is LispDotNetObject dno && dno.Value is IntPtr ip) return ip;
             if (arg is Nil) return IntPtr.Zero;
             if (arg is LispString ls)
-                return Marshal.StringToHGlobalAnsi(ls.Value);
+                return TempString(ls.Value);
             if (arg is LispVector v && v.IsCharVector)
-                return Marshal.StringToHGlobalAnsi(v.ToCharString());
+                return TempString(v.ToCharString());
             throw new LispErrorException(new LispError(
                 $"dotnet:ffi: cannot convert {arg} to :ptr"));
         }
         if (targetType == typeof(bool) || targetType == typeof(int))
         {
-            if (arg is Fixnum fx) return (int)fx.Value;
+            if (arg is Fixnum fx) return (int)FitsWidth(fx.Value, int.MinValue, uint.MaxValue, ":int32");
+            if (strict && arg is Nil or T && targetType == typeof(int)) throw IntegerArgTypeError(arg, ":int", 32, true);
             if (arg is Nil) return 0;
             if (arg is T) return 1;
             throw new LispErrorException(new LispError(
@@ -85,13 +109,15 @@ static class NativeFFI
         }
         if (targetType == typeof(uint))
         {
-            if (arg is Fixnum fx) return (uint)fx.Value;
+            if (arg is Fixnum fx) return (uint)FitsWidth(fx.Value, int.MinValue, uint.MaxValue, ":uint32");
+            if (strict && arg is Nil or T) throw IntegerArgTypeError(arg, ":uint", 32, false);
             if (arg is Nil) return 0u;
             throw new LispErrorException(new LispError(
                 $"dotnet:ffi: cannot convert {arg} to :uint32"));
         }
         if (targetType == typeof(long))
         {
+            if (strict && arg is Nil or T) throw IntegerArgTypeError(arg, ":long", 64, true);
             if (arg is Nil) return 0L;
             if (arg is Fixnum or Bignum) return Runtime.ToLong(arg, "dotnet:ffi");
             throw new LispErrorException(new LispError(
@@ -99,6 +125,7 @@ static class NativeFFI
         }
         if (targetType == typeof(ulong))
         {
+            if (strict && arg is Nil or T) throw IntegerArgTypeError(arg, ":ulong", 64, false);
             if (arg is Nil) return 0UL;
             // 2^63..2^64-1 arrive as Bignum
             if (arg is Fixnum or Bignum) return Runtime.ToULong(arg, "dotnet:ffi");
@@ -128,25 +155,25 @@ static class NativeFFI
         }
         if (targetType == typeof(short))
         {
-            if (arg is Fixnum fx) return (short)fx.Value;
+            if (arg is Fixnum fx) return (short)FitsWidth(fx.Value, short.MinValue, ushort.MaxValue, ":int16");
             throw new LispErrorException(new LispError(
                 $"dotnet:ffi: cannot convert {arg} to :int16"));
         }
         if (targetType == typeof(ushort))
         {
-            if (arg is Fixnum fx) return (ushort)fx.Value;
+            if (arg is Fixnum fx) return (ushort)FitsWidth(fx.Value, short.MinValue, ushort.MaxValue, ":uint16");
             throw new LispErrorException(new LispError(
                 $"dotnet:ffi: cannot convert {arg} to :uint16"));
         }
         if (targetType == typeof(sbyte))
         {
-            if (arg is Fixnum fx) return (sbyte)fx.Value;
+            if (arg is Fixnum fx) return (sbyte)FitsWidth(fx.Value, sbyte.MinValue, byte.MaxValue, ":int8");
             throw new LispErrorException(new LispError(
                 $"dotnet:ffi: cannot convert {arg} to :int8"));
         }
         if (targetType == typeof(byte))
         {
-            if (arg is Fixnum fx) return (byte)fx.Value;
+            if (arg is Fixnum fx) return (byte)FitsWidth(fx.Value, sbyte.MinValue, byte.MaxValue, ":uint8");
             throw new LispErrorException(new LispError(
                 $"dotnet:ffi: cannot convert {arg} to :uint8"));
         }
@@ -182,10 +209,11 @@ static class NativeFFI
     /// arrived: on ARM64 the fixed and the variadic calling conventions put
     /// floats in different places.
     /// </summary>
-    static (List<Type> Types, int FixedCount) ParseArgTypes(LispObject argTypesList)
+    static (List<Type> Types, int FixedCount, ulong BoolMask) ParseArgTypes(LispObject argTypesList)
     {
         var types = new List<Type>();
         int fixedCount = -1;
+        ulong boolMask = 0;
         for (var cur = argTypesList; cur is Cons c; cur = c.Cdr)
         {
             if (IsVarargsMarker(c.Car))
@@ -196,9 +224,17 @@ static class NativeFFI
                 fixedCount = types.Count;
                 continue;
             }
+            if (types.Count < 64 && IsBoolKey(c.Car)) boolMask |= 1UL << types.Count;
             types.Add(KeyToType(c.Car));
         }
-        return (types, fixedCount < 0 ? types.Count : fixedCount);
+        return (types, fixedCount < 0 ? types.Count : fixedCount, boolMask);
+    }
+
+    /// <summary>A :bool / :boolean argument key: it takes T and NIL as 1 and 0, where an integer parameter does not.</summary>
+    static bool IsBoolKey(LispObject key)
+    {
+        var name = (key is Symbol sym ? sym.Name : key is LispString s ? s.Value : "").ToUpperInvariant();
+        return name is "BOOL" or "BOOLEAN" or ":BOOL" or ":BOOLEAN";
     }
 
     static bool IsVarargsMarker(LispObject o)
@@ -325,30 +361,41 @@ static class NativeFFI
     }
 
     static object?[] BuildInvokeArgs(IntPtr funcPtr, List<Type> argTypes, int fixedCount,
-                                     CallPlan plan, LispObject[] nativeArgs)
+                                     CallPlan plan, LispObject[] nativeArgs, ulong boolMask = 0)
     {
         var invokeArgs = new object?[plan.CallTypes.Count + 1];
         invokeArgs[0] = plan.SysVAl >= 0 ? SetAlThunk(funcPtr, plan.SysVAl) : funcPtr;
         int k = 1;
-        for (int i = 0; i < fixedCount; i++)
-            invokeArgs[k++] = ConvertArg(nativeArgs[i], argTypes[i]);
-        for (int i = 0; i < plan.PadGp; i++) invokeArgs[k++] = 0L;
-        for (int i = 0; i < plan.PadFp; i++) invokeArgs[k++] = 0.0;
-        for (int i = fixedCount; i < argTypes.Count; i++)
-            invokeArgs[k++] = plan.StackSlots
-                ? VariadicSlot(nativeArgs[i], argTypes[i])
-                : ConvertVariadicArg(nativeArgs[i], argTypes[i]);
+        try
+        {
+            for (int i = 0; i < fixedCount; i++)
+                invokeArgs[k++] = ConvertArg(nativeArgs[i], argTypes[i], strict: !IsBoolArg(boolMask, i));
+            for (int i = 0; i < plan.PadGp; i++) invokeArgs[k++] = 0L;
+            for (int i = 0; i < plan.PadFp; i++) invokeArgs[k++] = 0.0;
+            for (int i = fixedCount; i < argTypes.Count; i++)
+                invokeArgs[k++] = plan.StackSlots
+                    ? VariadicSlot(nativeArgs[i], argTypes[i], !IsBoolArg(boolMask, i))
+                    : ConvertVariadicArg(nativeArgs[i], argTypes[i], !IsBoolArg(boolMask, i));
+        }
+        catch
+        {
+            // An argument that did not convert: the strings the earlier ones were copied to are no call's to free.
+            FreeTempStrings(TakeTempStrings());
+            throw;
+        }
         return invokeArgs;
     }
 
     /// <summary>A variadic argument as the 64-bit stack slot Apple ARM64 passes it
     /// in: integers sign- or zero-extended per their declared type, floats promoted
     /// to double and passed as its bits.</summary>
-    static long VariadicSlot(LispObject arg, Type declared)
+    static bool IsBoolArg(ulong mask, int i) => i < 64 && (mask >> i & 1UL) != 0;
+
+    static long VariadicSlot(LispObject arg, Type declared, bool strict)
     {
         if (IsFpType(declared))
             return BitConverter.DoubleToInt64Bits((double)ConvertArg(arg, typeof(double))!);
-        return ConvertArg(arg, declared) switch
+        return ConvertArg(arg, declared, strict) switch
         {
             IntPtr ip => ip.ToInt64(),
             int i => i,
@@ -374,14 +421,14 @@ static class NativeFFI
     /// <summary>The value for a variadic argument declared as T: a float is
     /// promoted to double, and passed as its bits where the ABI wants it in an
     /// integer register.</summary>
-    static object? ConvertVariadicArg(LispObject arg, Type declared)
+    static object? ConvertVariadicArg(LispObject arg, Type declared, bool strict)
     {
         if (declared == typeof(float) || declared == typeof(double))
         {
             var d = (double)ConvertArg(arg, typeof(double))!;
             return VariadicFloatsAsIntegerBits ? BitConverter.DoubleToInt64Bits(d) : (object)d;
         }
-        return ConvertArg(arg, declared);
+        return ConvertArg(arg, declared, strict);
     }
 
     public static LispObject Call(
@@ -390,7 +437,7 @@ static class NativeFFI
         LispObject[] nativeArgs)
     {
         Emitter.CilAssembler.EnsureEmitAllowed("native FFI call");
-        var (argTypes, fixedCount) = ParseArgTypes(argTypesList);
+        var (argTypes, fixedCount, boolMask) = ParseArgTypes(argTypesList);
 
         var retType = retTypeKw is Nil ? typeof(void) : KeyToType(retTypeKw);
 
@@ -426,6 +473,7 @@ static class NativeFFI
                 // calli: pops funcPtr last, args before it
                 il.EmitCalli(OpCodes.Calli, CallingConvention.StdCall,
                              actualRet, callTypes.ToArray());
+                il.Emit(OpCodes.Call, _noteErrnoMI);
                 il.Emit(OpCodes.Ret);
                 _methodCache[cacheKey] = dm;
             }
@@ -436,10 +484,132 @@ static class NativeFFI
         var funcPtr = NativeLibrary.GetExport(libHandle, func);
 
         // Build invoke args: [funcPtr, nativeArg0, nativeArg1, ...]
-        var invokeArgs = BuildInvokeArgs(funcPtr, argTypes, fixedCount, plan, nativeArgs);
+        var invokeArgs = BuildInvokeArgs(funcPtr, argTypes, fixedCount, plan, nativeArgs, boolMask);
 
         var result = InvokeNative(dm, invokeArgs);
         return ConvertReturn(result, retType);
+    }
+
+    // What a call through %FFI-CALL-PTR needs that depends only on the argument type list and the
+    // return type: the parsed types, the plan, and the DynamicMethod. A call site passes the same
+    // quoted list every time, so this is found by the list's identity (and checked element by element,
+    // so a list that was changed since is parsed again), instead of parsing the keywords, building the
+    // signature string and taking the method cache's lock on every call.
+    sealed class PtrCallEntry
+    {
+        public LispObject[] Keys = null!;
+        public LispObject Ret = null!;
+        public List<Type> ArgTypes = null!;
+        public int FixedCount;
+        public ulong BoolMask;
+        public Type RetType = null!;
+        public CallPlan Plan = null!;
+        public DynamicMethod Dm = null!;
+        // Dm called without reflection: takes the argument array InvokeNative builds, unboxes each
+        // element and makes the native call. DynamicMethod.Invoke binds and boxes on every call.
+        public Func<object?[], object?> Call = null!;
+        // The typed fast stub (see TryCallPtrFast), when the signature is one it takes.
+        public FastKind[]? FastArgs;
+        public FastKind FastRet;
+        public FastStub? Fast;
+        public LispObject? ListRef;
+    }
+
+    static Func<object?[], object?> BuildCallStub(IList<Type> callTypes, Type retType)
+    {
+        var actualRet = IsVoidType(retType) ? null : retType;
+        var wrapper = new DynamicMethod("ffi_stub", typeof(object), new[] { typeof(object?[]) },
+                                        typeof(NativeFFI), skipVisibility: true);
+        var il = wrapper.GetILGenerator();
+        for (int i = 0; i < callTypes.Count; i++)
+        {
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldc_I4, i + 1);
+            il.Emit(OpCodes.Ldelem_Ref);
+            il.Emit(OpCodes.Unbox_Any, callTypes[i]);
+        }
+        il.Emit(OpCodes.Ldarg_0);
+        il.Emit(OpCodes.Ldc_I4_0);
+        il.Emit(OpCodes.Ldelem_Ref);
+        il.Emit(OpCodes.Unbox_Any, typeof(IntPtr));
+        il.EmitCalli(OpCodes.Calli, CallingConvention.StdCall, actualRet, callTypes.ToArray());
+        il.Emit(OpCodes.Call, _noteErrnoMI);
+        if (actualRet == null) il.Emit(OpCodes.Ldnull);
+        else if (actualRet.IsValueType) il.Emit(OpCodes.Box, actualRet);
+        il.Emit(OpCodes.Ret);
+        return (Func<object?[], object?>)wrapper.CreateDelegate(typeof(Func<object?[], object?>));
+    }
+
+    static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LispObject, List<PtrCallEntry>>
+        _ptrCallEntries = new();
+
+    // The same entries by the keywords in the list (and the return type), for a call site that builds
+    // its list at call time: the identity of such a list is new on every call. The key is a hash of the
+    // identities of the keywords; the entries under it are checked element by element.
+    static readonly Dictionary<int, List<PtrCallEntry>> _ptrCallEntriesByContent = new();
+
+    static int PtrCallContentHash(LispObject argTypesList, LispObject retTypeKw)
+    {
+        int h = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(retTypeKw);
+        for (var cur = argTypesList; cur is Cons c; cur = c.Cdr)
+            h = h * 31 + System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(c.Car);
+        return h;
+    }
+
+    static PtrCallEntry? MatchPtrCallEntry(List<PtrCallEntry> entries, LispObject argTypesList, LispObject retTypeKw)
+    {
+        foreach (var e in entries)
+        {
+            if (!ReferenceEquals(e.Ret, retTypeKw)) continue;
+            int i = 0;
+            var cur = argTypesList;
+            for (; cur is Cons c && i < e.Keys.Length; cur = c.Cdr, i++)
+                if (!ReferenceEquals(e.Keys[i], c.Car)) break;
+            if (i == e.Keys.Length && cur is not Cons) return e;
+        }
+        return null;
+    }
+
+    static PtrCallEntry? FindPtrCallEntry(LispObject argTypesList, LispObject retTypeKw)
+    {
+        if (_ptrCallEntries.TryGetValue(argTypesList, out var entries))
+        {
+            lock (entries)
+            {
+                var hit = MatchPtrCallEntry(entries, argTypesList, retTypeKw);
+                if (hit != null) return hit;
+            }
+        }
+        var key = PtrCallContentHash(argTypesList, retTypeKw);
+        lock (_ptrCallEntriesByContent)
+        {
+            return _ptrCallEntriesByContent.TryGetValue(key, out var byContent)
+                ? MatchPtrCallEntry(byContent, argTypesList, retTypeKw) : null;
+        }
+    }
+
+    static void RememberPtrCallEntry(LispObject argTypesList, PtrCallEntry entry)
+    {
+        var keys = new List<LispObject>();
+        for (var cur = argTypesList; cur is Cons c; cur = c.Cdr) keys.Add(c.Car);
+        entry.Keys = keys.ToArray();
+        var entries = _ptrCallEntries.GetOrCreateValue(argTypesList);
+        lock (entries)
+        {
+            if (entries.Count > 8) entries.RemoveAt(0);
+            entries.Add(entry);
+        }
+        var key = PtrCallContentHash(argTypesList, entry.Ret);
+        lock (_ptrCallEntriesByContent)
+        {
+            if (!_ptrCallEntriesByContent.TryGetValue(key, out var byContent))
+                _ptrCallEntriesByContent[key] = byContent = new List<PtrCallEntry>();
+            if (MatchPtrCallEntry(byContent, argTypesList, entry.Ret) == null)
+            {
+                if (byContent.Count > 8) byContent.RemoveAt(0);
+                byContent.Add(entry);
+            }
+        }
     }
 
     /// <summary>
@@ -452,7 +622,13 @@ static class NativeFFI
         LispObject[] nativeArgs)
     {
         Emitter.CilAssembler.EnsureEmitAllowed("native FFI call");
-        var (argTypes, fixedCount) = ParseArgTypes(argTypesList);
+        var known = FindPtrCallEntry(argTypesList, retTypeKw);
+        if (known != null && nativeArgs.Length == known.ArgTypes.Count)
+        {
+            var fast = BuildInvokeArgs(funcPtr, known.ArgTypes, known.FixedCount, known.Plan, nativeArgs, known.BoolMask);
+            return ConvertReturn(InvokeNative(known.Dm, fast, known.Call), known.RetType);
+        }
+        var (argTypes, fixedCount, boolMask) = ParseArgTypes(argTypesList);
 
         var retType = retTypeKw is Nil ? typeof(void) : KeyToType(retTypeKw);
 
@@ -481,16 +657,217 @@ static class NativeFFI
                 il.Emit(OpCodes.Ldarg_0);
                 il.EmitCalli(OpCodes.Calli, CallingConvention.StdCall,
                              actualRet, callTypes.ToArray());
+                il.Emit(OpCodes.Call, _noteErrnoMI);
                 il.Emit(OpCodes.Ret);
                 _methodCache[cacheKey] = dm;
             }
         }
 
-        var invokeArgs = BuildInvokeArgs(funcPtr, argTypes, fixedCount, plan, nativeArgs);
+        var invokeArgs = BuildInvokeArgs(funcPtr, argTypes, fixedCount, plan, nativeArgs, boolMask);
 
         var result = InvokeNative(dm, invokeArgs);
-        return ConvertReturn(result, retType);
+        var converted = ConvertReturn(result, retType);
+        var newEntry = new PtrCallEntry
+        {
+            Ret = retTypeKw, ArgTypes = argTypes, FixedCount = fixedCount, BoolMask = boolMask, RetType = retType, Plan = plan, Dm = dm, Call = BuildCallStub(plan.CallTypes, retType)
+        };
+        PrepareFast(newEntry);
+        RememberPtrCallEntry(argTypesList, newEntry);
+        return converted;
     }
+
+    // ---- Typed fast path -------------------------------------------------------------------
+    // A call whose arguments are all integers or pointers (at most 6) and whose result is an integer,
+    // a pointer or void goes through a stub typed (IntPtr, long x6) -> long: no argument array, no
+    // boxing, no reflection. Everything else (floats, variadic, small integer types, a string or a
+    // vector as a pointer argument) takes the general path above, as do arguments the fast conversion
+    // does not accept; those conversions, and their errors, are the ones ConvertArg makes.
+    /// <summary>Off: every call goes the general way. For comparing the two paths.</summary>
+    public static bool TypedStubs = true;
+
+    enum FastKind : byte { None, I32, U32, I64, U64, Ptr, Void }
+
+    static FastKind FastKindOf(Type t) =>
+        t == typeof(int) ? FastKind.I32 : t == typeof(uint) ? FastKind.U32
+        : t == typeof(long) ? FastKind.I64 : t == typeof(ulong) ? FastKind.U64
+        : t == typeof(IntPtr) ? FastKind.Ptr : t == typeof(void) ? FastKind.Void : FastKind.None;
+
+    delegate long FastStub(IntPtr fn, long a0, long a1, long a2, long a3, long a4, long a5);
+
+    static FastStub? BuildFastStub(FastKind[] args, FastKind ret, IList<Type> callTypes, Type retType)
+    {
+        var dm = new DynamicMethod("ffi_fast", typeof(long),
+            new[] { typeof(IntPtr), typeof(long), typeof(long), typeof(long), typeof(long), typeof(long), typeof(long) },
+            typeof(NativeFFI), skipVisibility: true);
+        var il = dm.GetILGenerator();
+        for (int i = 0; i < args.Length; i++)
+        {
+            il.Emit(OpCodes.Ldarg, i + 1);
+            switch (args[i])
+            {
+                case FastKind.I32: il.Emit(OpCodes.Conv_I4); break;
+                case FastKind.U32: il.Emit(OpCodes.Conv_U4); break;
+                case FastKind.Ptr: il.Emit(OpCodes.Conv_I); break;
+            }
+        }
+        il.Emit(OpCodes.Ldarg_0);
+        var actualRet = ret == FastKind.Void ? null : retType;
+        il.EmitCalli(OpCodes.Calli, CallingConvention.StdCall, actualRet, callTypes.ToArray());
+        il.Emit(OpCodes.Call, _noteErrnoMI);
+        switch (ret)
+        {
+            case FastKind.Void: il.Emit(OpCodes.Ldc_I8, 0L); break;
+            case FastKind.I32: il.Emit(OpCodes.Conv_I8); break;
+            case FastKind.U32: il.Emit(OpCodes.Conv_U8); break;
+            case FastKind.Ptr: il.Emit(OpCodes.Conv_I8); break;
+        }
+        il.Emit(OpCodes.Ret);
+        return (FastStub)dm.CreateDelegate(typeof(FastStub));
+    }
+
+    /// <summary>The fast stub for an entry, or null when its signature is not one the fast path takes.</summary>
+    static void PrepareFast(PtrCallEntry e)
+    {
+        if (e.FixedCount != e.ArgTypes.Count || e.ArgTypes.Count > 6) return;
+        if (e.Plan.SysVAl >= 0 || e.Plan.PadGp != 0 || e.Plan.PadFp != 0 || e.Plan.StackSlots) return;
+        if (e.Plan.CallTypes.Count != e.ArgTypes.Count) return;
+        var kinds = new FastKind[e.ArgTypes.Count];
+        for (int i = 0; i < kinds.Length; i++)
+        {
+            kinds[i] = FastKindOf(e.ArgTypes[i]);
+            if (kinds[i] == FastKind.None || kinds[i] == FastKind.Void) return;
+        }
+        var ret = FastKindOf(e.RetType);
+        if (ret == FastKind.None) return;
+        e.FastArgs = kinds;
+        e.FastRet = ret;
+        e.Fast = BuildFastStub(kinds, ret, e.Plan.CallTypes, e.RetType);
+    }
+
+    /// <summary>One argument as the 64-bit slot the fast stub takes; false when the general path
+    /// has to convert it.</summary>
+    static bool FastArg(LispObject arg, FastKind kind, bool strict, out long slot)
+    {
+        slot = 0;
+        if (strict && kind is FastKind.I32 or FastKind.U32 or FastKind.I64 or FastKind.U64 && arg is Nil or T) return false;
+        switch (kind)
+        {
+            case FastKind.I32:
+                if (arg is Fixnum f32) { slot = (int)f32.Value; return true; }
+                if (arg is Nil) return true;
+                if (arg is T) { slot = 1; return true; }
+                return false;
+            case FastKind.U32:
+                if (arg is Fixnum fu32) { slot = (uint)fu32.Value; return true; }
+                return arg is Nil;
+            case FastKind.I64:
+                if (arg is Nil) return true;
+                if (arg is Fixnum or Bignum) { slot = Runtime.ToLong(arg, "dotnet:ffi"); return true; }
+                return false;
+            case FastKind.U64:
+                if (arg is Nil) return true;
+                if (arg is Fixnum or Bignum) { slot = (long)Runtime.ToULong(arg, "dotnet:ffi"); return true; }
+                return false;
+            case FastKind.Ptr:
+                if (arg is Fixnum or Bignum) { slot = Runtime.ToPointerBits(arg, "dotnet:ffi"); return true; }
+                if (arg is LispDotNetObject dno && dno.Value is IntPtr ip) { slot = ip.ToInt64(); return true; }
+                return arg is Nil;
+            default: return false;
+        }
+    }
+
+    // The entries of the fast path by the identity of the call site's type list: a small direct-mapped
+    // table checked without a lock, then the keys of the list element by element (so a list that was
+    // changed since is looked up again). The general lookup behind it takes a lock.
+    static readonly PtrCallEntry?[] s_fastEntries = new PtrCallEntry?[64];
+
+    static PtrCallEntry? FastEntryFor(LispObject argTypesList, LispObject retTypeKw)
+    {
+        int slot = (System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(argTypesList) * 31
+                    ^ System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(retTypeKw)) & 63;
+        var c = System.Threading.Volatile.Read(ref s_fastEntries[slot]);
+        if (c != null && ReferenceEquals(c.ListRef, argTypesList) && ReferenceEquals(c.Ret, retTypeKw))
+        {
+            var keys = c.Keys;
+            int i = 0;
+            var cur = argTypesList;
+            for (; cur is Cons k && i < keys.Length; cur = k.Cdr, i++)
+                if (!ReferenceEquals(keys[i], k.Car)) break;
+            if (i == keys.Length && cur is not Cons) return c;
+        }
+        var e = FindPtrCallEntry(argTypesList, retTypeKw);
+        if (e != null && e.Fast != null)
+        {
+            e.ListRef = argTypesList;
+            System.Threading.Volatile.Write(ref s_fastEntries[slot], e);
+        }
+        return e;
+    }
+
+    /// <summary>The call through the fast stub, or null when this call has to take the general path.
+    /// ARGS holds the native arguments from FIRST on.</summary>
+    internal static LispObject? TryCallPtrFast(IntPtr funcPtr, LispObject argTypesList, LispObject retTypeKw,
+                                               LispObject[] args, int first)
+    {
+        if (!TypedStubs) return null;
+        var e = FastEntryFor(argTypesList, retTypeKw);
+        var stub = e?.Fast;
+        if (stub == null) return null;
+        var kinds = e!.FastArgs!;
+        int n = kinds.Length;
+        if (args.Length - first != n) return null;
+        long a0 = 0, a1 = 0, a2 = 0, a3 = 0, a4 = 0, a5 = 0;
+        for (int i = 0; i < n; i++)
+        {
+            if (!FastArg(args[first + i], kinds[i], !IsBoolArg(e.BoolMask, i), out var slot)) return null;
+            switch (i)
+            {
+                case 0: a0 = slot; break;
+                case 1: a1 = slot; break;
+                case 2: a2 = slot; break;
+                case 3: a3 = slot; break;
+                case 4: a4 = slot; break;
+                default: a5 = slot; break;
+            }
+        }
+        // As InvokeNative: the depth the callback trampoline looks at, and the error a callback left.
+        t_nativeDepth++;
+        long raw;
+        try { raw = stub(funcPtr, a0, a1, a2, a3, a4, a5); }
+        catch
+        {
+            t_callbackEscape = null;
+            throw;
+        }
+        finally { t_nativeDepth--; }
+        var escape = t_callbackEscape;
+        if (escape != null)
+        {
+            t_callbackEscape = null;
+            t_escapeReported = false;
+            escape.Throw();
+        }
+        return e.FastRet switch
+        {
+            FastKind.I32 => Fixnum.Make((int)raw),
+            FastKind.U32 or FastKind.I64 => Fixnum.Make(raw),
+            FastKind.U64 => Runtime.MakeUnsigned64((ulong)raw),
+            FastKind.Ptr => Runtime.PointerToLisp(new IntPtr(raw)),
+            _ => Nil.Instance,
+        };
+    }
+
+    // errno as the native call left it: read in the call stub right after the call, before the
+    // runtime has had a chance to touch it, and kept per thread for LAST-ERRNO.
+    [ThreadStatic] static int t_lastErrno;
+    public static void NoteErrno()
+    {
+#if NET5_0_OR_GREATER
+        t_lastErrno = Marshal.GetLastSystemError();
+#endif
+    }
+    public static int LastErrno => t_lastErrno;
+    static readonly MethodInfo _noteErrnoMI = typeof(NativeFFI).GetMethod(nameof(NoteErrno))!;
 
     // --- Reverse callbacks: expose a Lisp function as a native function pointer. ---
 
@@ -530,23 +907,80 @@ static class NativeFFI
         // An exception can not unwind through native frames (the process aborts),
         // so it waits until the native call returns to InvokeNative. Until then
         // further callbacks on this thread return a zero value without running.
-        if (t_callbackEscape != null) return NativeDefault(e.RetType);
+        if (t_callbackEscape != null)
+        {
+            // A callback that arrives while an earlier one's error is still waiting for this native
+            // call to return is dropped. For a call that does not return soon (an event loop) that
+            // would otherwise be silent: say so, once for each deferred error.
+            if (!t_escapeReported)
+            {
+                t_escapeReported = true;
+                ReportDeferredCallbackError(t_callbackEscape.SourceException);
+            }
+            return NativeDefault(e.RetType);
+        }
         try { return RunCallback(e, nativeArgs); }
         catch (Exception ex)
         {
             t_callbackEscape = System.Runtime.ExceptionServices.ExceptionDispatchInfo.Capture(ex);
+            t_escapeReported = false;
             return NativeDefault(e.RetType);
         }
     }
 
     [ThreadStatic] static int t_nativeDepth;
+    [ThreadStatic] static bool t_escapeReported;
+
+    static void ReportDeferredCallbackError(Exception ex)
+    {
+        try
+        {
+            var w = Runtime.GetOutputWriter(DynamicBindings.Get(Startup.SymInPkg("*ERROR-OUTPUT*", "COMMON-LISP")));
+            w.WriteLine("callback error deferred: " + (Runtime.IsLispControlFlowException(ex) ? "a non-local exit is waiting for the foreign call to return" : ex.Message));
+            w.Flush();
+        }
+        catch (Exception) { }
+    }
     [ThreadStatic] static System.Runtime.ExceptionServices.ExceptionDispatchInfo? t_callbackEscape;
 
-    static object? InvokeNative(DynamicMethod dm, object?[] invokeArgs)
+    // A string passed where a pointer is declared is copied to native memory for the call, and freed when the
+    // call returns (as P/Invoke does for a marshalled string): the pointers are kept here from the moment the
+    // arguments are converted until the call that takes them has made its way back.
+    [ThreadStatic] static List<IntPtr>? t_tempStrings;
+
+    /// <summary>String arguments copied to native memory, and how many of them were freed (read by tests).</summary>
+    internal static long StringArgsAllocated, StringArgsFreed;
+
+    static IntPtr TempString(string s)
     {
+        var p = Marshal.StringToHGlobalAnsi(s);
+        (t_tempStrings ??= new List<IntPtr>()).Add(p);
+        System.Threading.Interlocked.Increment(ref StringArgsAllocated);
+        return p;
+    }
+
+    /// <summary>The strings the arguments just converted for this thread's next call own, taken off the list so that a call
+    /// made from a callback while this one runs keeps its own.</summary>
+    static List<IntPtr>? TakeTempStrings()
+    {
+        var l = t_tempStrings;
+        if (l == null || l.Count == 0) return null;
+        t_tempStrings = null;
+        return l;
+    }
+
+    static void FreeTempStrings(List<IntPtr>? l)
+    {
+        if (l == null) return;
+        foreach (var p in l) { Marshal.FreeHGlobal(p); System.Threading.Interlocked.Increment(ref StringArgsFreed); }
+    }
+
+    static object? InvokeNative(DynamicMethod dm, object?[] invokeArgs, Func<object?[], object?>? call = null)
+    {
+        var temps = TakeTempStrings();
         t_nativeDepth++;
         object? result;
-        try { result = dm.Invoke(null, invokeArgs); }
+        try { result = call != null ? call(invokeArgs) : dm.Invoke(null, invokeArgs); }
         catch
         {
             // The call itself failed (not a callback): an error that a callback
@@ -554,11 +988,12 @@ static class NativeFFI
             t_callbackEscape = null;
             throw;
         }
-        finally { t_nativeDepth--; }
+        finally { t_nativeDepth--; FreeTempStrings(temps); }
         var escape = t_callbackEscape;
         if (escape != null)
         {
             t_callbackEscape = null;
+            t_escapeReported = false;
             escape.Throw();
         }
         return result;

@@ -175,8 +175,13 @@ class Program
         if (!OperatingSystem.IsWindows() && (StdinPoll.FdClosedAtStart(1) || Console.IsOutputRedirected))
         {
             var rawOut = new RawStdoutStream(closedAtStart: StdinPoll.FdClosedAtStart(1));
-            var outWriter = new System.IO.StreamWriter(rawOut, utf8NoBom, 4096) { AutoFlush = true };
-            Console.SetOut(outWriter);
+            // Line buffered, as SBCL's is: the bytes of a line go out in one write when its newline is
+            // written (or on FINISH-OUTPUT, before this process waits on standard input, before it starts a
+            // child, before anything goes to standard error, and at exit). With AutoFlush every Write
+            // call was a system call, and WRITE-LINE is two of them.
+            Console.SetOut(new StdoutLineWriter(new System.IO.StreamWriter(rawOut, utf8NoBom, 4096)));
+            Console.SetError(new FlushStdoutFirstWriter(Console.Error));
+            AppDomain.CurrentDomain.ProcessExit += (_, _) => StdoutLineWriter.FlushPending();
         }
 
         // Enable ANSI VT100 escape sequences on Windows legacy conhost (cmd.exe).
@@ -2033,6 +2038,7 @@ and invoked by the MSBuild integration; they are intentionally omitted here.");
     static void RunCoreFasl(string filePath)
     {
         var asm = RuntimeLoadContext.LoadCoreFrom(filePath);
+        ProfileMark("  core-assembly-load");
         // The core's generation stamp is read off this assembly, not off the file:
         // see Startup.CoreGeneration.
         Startup.CoreAssembly = asm;
@@ -2046,11 +2052,13 @@ and invoked by the MSBuild integration; they are intentionally omitted here.");
             System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static)
             ?? throw new InvalidOperationException($"FASL core {filePath}: ModuleInit method not found");
 
+        ProfileMark("  core-reflect");
         var packageSym = Startup.Sym("*PACKAGE*");
         var oldPackage = DynamicBindings.Get(packageSym);
         try
         {
             mi.Invoke(null, null);
+            ProfileMark("  ModuleInit");
         }
         finally
         {
@@ -2587,6 +2595,7 @@ sealed class StdinDecoder : System.IO.TextReader
             return _rawQueue.Dequeue();
         }
         if (_eof) return -1;
+        StdoutLineWriter.FlushPending();
         int v = _s.ReadByte();
         if (v < 0) _eof = true;
         return v;
@@ -2599,6 +2608,7 @@ sealed class StdinDecoder : System.IO.TextReader
     {
         while (_pos >= _len && !_eof)
         {
+            StdoutLineWriter.FlushPending();
             int n = _s.Read(_b, 0, _b.Length);
             if (n <= 0) { _eof = true; break; }
             _len = _d.GetChars(_b, 0, n, _c, 0, false);

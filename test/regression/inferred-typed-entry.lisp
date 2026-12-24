@@ -59,7 +59,9 @@
 (deftest-emitting-only inferred-typed-entry.signatures
   (mapcar #'%ite-sig '(%ite-fib %ite-tak %ite-half %ite-sfib %ite-byte
                        %ite-norec %ite-integer %ite-undeclared %ite-notinline))
-  ("L>L" "LLL>L" "D>D" "L>L" "L>L" nil nil nil nil))
+  ;; %ITE-INTEGER (result not fixnum) and %ITE-UNDECLARED (an undeclared parameter) get no INFERRED
+  ;; entry; the entry their own declarations give (declared-typed-entry.lisp), with an object result.
+  ("L>L" "LLL>L" "D>D" "L>L" "L>L" nil "L>O" "LO>O" nil))
 
 (deftest inferred-typed-entry.values
   (list (%ite-fib 25) (%ite-tak 18 12 6) (%ite-half 100d0) (%ite-sfib 20) (%ite-byte 200)

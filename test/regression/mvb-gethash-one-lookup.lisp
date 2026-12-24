@@ -73,4 +73,6 @@
     (list (uses-channel #'mgl-hit) (uses-channel #'mgl-miss)
           (uses-channel #'mgl-hit-d) (uses-channel #'mgl-miss-d)
           (uses-channel #'mgl-5)))
-  (nil nil nil nil t))
+  ;; MGL-5 binds three variables: its GETHASH answers the capture mode itself (GETHASH-MODE) now,
+  ;; where it used to publish the pair for CAPTUREPAIR.
+  (nil nil nil nil nil))

@@ -171,6 +171,7 @@ public partial class CilAssembler
 
         public FaslStructInternMap(string modulePrefix)
         {
+            CilAssembler.ResetStructAnalysis();
             // A new file: MAKE-LOAD-FORM answers are remembered per file.
             s_mlfMemo = new Dictionary<LispObject, LispObject>(ReferenceEqualityComparer.Instance);
             _prefix = modulePrefix;
@@ -188,7 +189,7 @@ public partial class CilAssembler
         }
 
         // --- LispInstance make-load-form registry ---
-        private record InstanceEntry(string Key, LispObject? InitForm, List<LispInstance> InitDeps);
+        private record InstanceEntry(string Key, LispObject? InitForm, List<LispObject> InitDeps);
         private readonly Dictionary<LispObject, InstanceEntry> _instanceMap =
             new(ReferenceEqualityComparer.Instance);
         private readonly List<LispObject> _instanceOrder = new();
@@ -204,7 +205,7 @@ public partial class CilAssembler
             if (_instanceMap.TryGetValue(li, out var existing))
                 return existing.Key;
             var key = _prefix + ".inst." + _instanceOrder.Count;
-            var deps = new List<LispInstance>();
+            var deps = new List<LispObject>();
             if (initForm != null && initForm is not Nil)
                 CollectInstanceRefs(initForm, deps, new HashSet<LispObject>(ReferenceEqualityComparer.Instance));
             _instanceMap[li] = new InstanceEntry(key, initForm, deps);
@@ -213,10 +214,13 @@ public partial class CilAssembler
             return key;
         }
 
-        internal static void CollectInstanceRefs(LispObject form, List<LispInstance> result,
+        internal static void CollectInstanceRefs(LispObject form, List<LispObject> result,
             HashSet<LispObject> seen)
         {
             if (form is LispInstance li) { if (seen.Add(li)) result.Add(li); return; }
+            // A structure that is saved through the make-load-form registry (not rebuilt from its
+            // slots where it is used) is created and looked up by key, like an instance.
+            if (form is LispStruct ls) { if (seen.Add(ls) && CilAssembler.StructUsesRegistry(ls)) result.Add(ls); return; }
             if (form is Cons c && seen.Add(c))
             {
                 CollectInstanceRefs(c.Car, result, seen);
@@ -282,6 +286,25 @@ public partial class CilAssembler
             } while (found);
             return result;
         }
+
+        /// <summary>Init forms of instances that are created but still waiting (their
+        /// dependencies wait on them in turn): for the end of the outermost creation,
+        /// where every instance of the group exists.</summary>
+        public List<(string key, LispObject initForm)> FlushCreatedInitForms()
+        {
+            var result = new List<(string, LispObject)>();
+            foreach (var li in _instanceOrder)
+            {
+                if (_initialized.Contains(li) || !_created.Contains(li)) continue;
+                _initialized.Add(li);
+                if (_instanceMap.TryGetValue(li, out var entry) && entry.InitForm != null && entry.InitForm is not Nil)
+                    result.Add((entry.Key, entry.InitForm));
+            }
+            return result;
+        }
+
+        /// <summary>Nesting depth of EnsureInstanceCreatedTopLevel calls.</summary>
+        internal int EnsureDepth;
 
         /// <summary>Emit remaining init forms (those still pending, e.g. from cyclic deps).</summary>
         public List<(string key, LispObject initForm)> FlushRemainingInitForms()
@@ -536,6 +559,7 @@ public partial class CilAssembler
         /// instructions. Paired with EndFormLiterals.</summary>
         internal void BeginFormLiterals(LispObject instrList)
         {
+            CilAssembler.ResetStructAnalysis();
             var shared = CollectCrossLiteralNodes(instrList, out var roots, _crossLiteralSlots);
             CrossLiteralShared = shared.Count > 0 ? shared : null;
             CrossLiteralRoots = shared.Count > 0 ? roots : null;

@@ -24,25 +24,25 @@
 (declaim (inline single-float-bits double-float-bits
                  bits-single-float bits-double-float))
 
+;; The conversions are the runtime's own functions, which take and return SIGNED bit patterns.
+;; Going through DOTNET:STATIC looked the method up by reflection on every call (about 1.5 us;
+;; jzon parses every decimal through BITS-DOUBLE-FLOAT).
 (defun single-float-bits (float)
-  (ldb (byte 32 0)
-       (dotnet:static "System.BitConverter" "SingleToInt32Bits" float)))
+  (ldb (byte 32 0) (dotcl-internal::single-float-bits float)))
 
 (defun double-float-bits (float)
-  (ldb (byte 64 0)
-       (dotnet:static "System.BitConverter" "DoubleToInt64Bits" float)))
+  (ldb (byte 64 0) (dotcl-internal::double-float-bits float)))
 
 ;; Both take a SIGNED .NET integer, and (ldb (byte N 0) ...) is always
 ;; non-negative. Marshalling reinterprets an unsigned N-bit pattern for a signed
 ;; target, so the pattern goes straight in; and a .NET float arrives as a
 ;; single-float, so nothing needs coercing on the way out.
 (defun bits-single-float (bits)
-  (dotnet:static "System.BitConverter" "Int32BitsToSingle"
-                 (ldb (byte 32 0) bits)))
+  (dotcl-internal::make-single-float (ldb (byte 32 0) bits)))
 
 (defun bits-double-float (bits)
-  (dotnet:static "System.BitConverter" "Int64BitsToDouble"
-                 (ldb (byte 64 0) bits)))
+  (let ((b (ldb (byte 64 0) bits)))
+    (dotcl-internal::make-double-float (if (logbitp 63 b) (- b (expt 2 64)) b))))
 
 ;; As sb-ext:float-nan-p and sb-ext:float-infinity-p: read the exponent and
 ;; the fraction from the bits, so no comparison (which a NaN never satisfies)

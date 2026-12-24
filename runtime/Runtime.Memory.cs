@@ -16,6 +16,59 @@ public static partial class Runtime
         return PointerToLisp(Marshal.AllocHGlobal(size));
     }
 
+    // (dotnet:mem-read-utf8 pointer &optional count) -> string, byte count; or NIL when the bytes are not
+    // something a plain decode gives the same string for as the portable code (invalid UTF-8, or a
+    // character outside the BMP): the caller then takes its portable path. Without COUNT the string ends
+    // at the first zero byte.
+    public static unsafe LispObject MemReadUtf8(LispObject[] args)
+    {
+        if (args.Length < 1) throw ArgError("dotnet:mem-read-utf8", 1, args.Length);
+        var addr = AddressArg(args[0], "dotnet:mem-read-utf8", "pointer");
+        var b = (byte*)addr;
+        long n;
+        if (args.Length > 1 && args[1] is not Nil) n = AddressArg(args[1], "dotnet:mem-read-utf8", "count");
+        else { n = 0; while (b[n] != 0) n++; }
+        if (n < 0 || n > int.MaxValue) return Nil.Instance;
+        var chars = new char[n];
+        long i = 0;
+        for (; i < n; i++)
+        {
+            byte c = b[i];
+            if (c >= 0x80) break;
+            chars[i] = (char)c;
+        }
+        string s;
+        if (i == n) s = new string(chars);
+        else
+        {
+            try { s = new System.Text.UTF8Encoding(false, true).GetString(b, (int)n); }
+            catch (ArgumentException) { return Nil.Instance; }
+            foreach (var ch in s) if (char.IsSurrogate(ch)) return Nil.Instance;
+        }
+        var result = new LispString(s);
+        MultipleValues.SetPair(result, Fixnum.Make(n));
+        return result;
+    }
+
+    // (dotnet:alloc-utf8 string) -> pointer, size, or NIL (a character outside the BMP or a lone surrogate)
+    // Allocates like dotnet:alloc-mem (free it with dotnet:free-mem) and stores the UTF-8 bytes of STRING
+    // followed by one zero byte.
+    public static unsafe LispObject AllocUtf8(LispObject[] args)
+    {
+        if (args.Length < 1) throw ArgError("dotnet:alloc-utf8", 1, args.Length);
+        if (args[0] is not LispString ls) return Nil.Instance;
+        var s = ls.Value;
+        foreach (var ch in s) if (char.IsSurrogate(ch)) return Nil.Instance;
+        var enc = System.Text.Encoding.UTF8;
+        int n = enc.GetByteCount(s);
+        var p = Marshal.AllocHGlobal(n + 1);
+        fixed (char* cp = s) enc.GetBytes(cp, s.Length, (byte*)p, n);
+        ((byte*)p)[n] = 0;
+        var ptr = PointerToLisp(p);
+        MultipleValues.SetPair(ptr, Fixnum.Make(n + 1));
+        return ptr;
+    }
+
     // (dotnet:free-mem addr)
     public static LispObject FreeMem(LispObject[] args)
     {
@@ -24,12 +77,15 @@ public static partial class Runtime
         return Nil.Instance;
     }
 
+    // The normalized name of each type keyword seen, so the three string operations run once per name.
+    static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string> _cffiTypeNames = new();
+
     static string CffiTypeName(LispObject kw)
     {
         var raw = kw is Symbol s ? s.Name :
                   kw is LispString ls ? ls.Value :
                   kw.ToString() ?? "";
-        return raw.TrimStart(':').ToUpperInvariant().Replace("-", "_");
+        return _cffiTypeNames.GetOrAdd(raw, static r => r.TrimStart(':').ToUpperInvariant().Replace("-", "_"));
     }
 
 
@@ -37,15 +93,21 @@ public static partial class Runtime
     // C unsigned 64-bit values above 2^63-1 arrive as Bignum, so a plain
     // Fixnum cast is not enough; and reads must come back non-negative.
 
+    /// <summary>The value is not of the integer type the memory access takes: a TYPE-ERROR, as a safe
+    /// store of the wrong value is in SBCL (SIMPLE-TYPE-ERROR). Callers that probe the width of a word
+    /// (hyperluminal-mem) catch TYPE-ERROR / SIMPLE-ERROR, not a bare ERROR.</summary>
+    private static LispErrorException MemTypeError(string who, LispObject v, LispObject expected, string what)
+        => new LispErrorException(new LispTypeError($"{who}: {FormatObject(v, true)} {what}", v, expected));
+
     /// Coerce a Lisp integer to ulong, accepting the full 0..2^64-1 range.
     internal static ulong ToULong(LispObject v, string who)
     {
         System.Numerics.BigInteger b;
         if (v is Fixnum fx) b = fx.Value;
         else if (v is Bignum bn) b = bn.Value;
-        else throw new LispErrorException(new LispError($"{who}: not an integer: {v}"));
+        else throw MemTypeError(who, v, Startup.Sym("INTEGER"), "not an integer");
         if (b < 0 || b > ulong.MaxValue)
-            throw new LispErrorException(new LispError($"{who}: {b} out of range for unsigned 64-bit"));
+            throw MemTypeError(who, v, List(Startup.Sym("UNSIGNED-BYTE"), Fixnum.Make(64)), "out of range for unsigned 64-bit");
         return (ulong)b;
     }
 
@@ -55,9 +117,9 @@ public static partial class Runtime
         System.Numerics.BigInteger b;
         if (v is Fixnum fx) return fx.Value;
         else if (v is Bignum bn) b = bn.Value;
-        else throw new LispErrorException(new LispError($"{who}: not an integer: {v}"));
+        else throw MemTypeError(who, v, Startup.Sym("INTEGER"), "not an integer");
         if (b < long.MinValue || b > long.MaxValue)
-            throw new LispErrorException(new LispError($"{who}: {b} out of range for signed 64-bit"));
+            throw MemTypeError(who, v, List(Startup.Sym("SIGNED-BYTE"), Fixnum.Make(64)), "out of range for signed 64-bit");
         return (long)b;
     }
 
@@ -146,26 +208,39 @@ public static partial class Runtime
         var typeName = CffiTypeName(args[1]);
         var addr = AddressArg(args[2], "dotnet:mem-write", "pointer");
         var offset = args.Length > 3 ? AddressArg(args[3], "dotnet:mem-write", "offset") : 0;
-        var ptr = new IntPtr(addr + offset);
+        return MemWriteCore(value, typeName, new IntPtr(addr + offset));
+    }
+
+    /// An integer written into a 8 / 16 / 32-bit slot: the signed and the unsigned range of the width both pass
+    /// (-1 and 255 for a byte, as for a native call argument); anything else is a TYPE-ERROR, not the low bits.
+    static long MemSmall(LispObject v, long lo, long hi, int bits)
+    {
+        if (v is Fixnum f && f.Value >= lo && f.Value <= hi) return f.Value;
+        throw MemTypeError("dotnet:mem-write", v, List(Startup.Sym("INTEGER"), Fixnum.Make(lo), Fixnum.Make(hi)),
+            v is Fixnum or Bignum ? $"does not fit {bits} bits" : "not an integer");
+    }
+
+    static LispObject MemWriteCore(LispObject value, string typeName, IntPtr ptr)
+    {
         switch (typeName)
         {
             case "CHAR": case "INT8":
             case "UNSIGNED_CHAR": case "UINT8":
-                Marshal.WriteByte(ptr, (byte)((Fixnum)value).Value); break;
+                Marshal.WriteByte(ptr, (byte)MemSmall(value, sbyte.MinValue, byte.MaxValue, 8)); break;
             case "SHORT": case "INT16":
             case "UNSIGNED_SHORT": case "UINT16":
-                Marshal.WriteInt16(ptr, (short)((Fixnum)value).Value); break;
+                Marshal.WriteInt16(ptr, (short)MemSmall(value, short.MinValue, ushort.MaxValue, 16)); break;
             case "INT": case "INT32": case "BOOL": case "BOOLEAN":
             case "UNSIGNED_INT": case "UINT32":
-                Marshal.WriteInt32(ptr, (int)((Fixnum)value).Value); break;
+                Marshal.WriteInt32(ptr, (int)MemSmall(value, int.MinValue, uint.MaxValue, 32)); break;
             case "LONG":
                 if (CLongSize == 8) Marshal.WriteInt64(ptr, ToLong(value, "dotnet:mem-write"));
-                else Marshal.WriteInt32(ptr, (int)((Fixnum)value).Value);
+                else Marshal.WriteInt32(ptr, (int)MemSmall(value, int.MinValue, uint.MaxValue, 32));
                 break;
             case "UNSIGNED_LONG": case "ULONG":
                 if (CLongSize == 8)
                     Marshal.WriteInt64(ptr, unchecked((long)ToULong(value, "dotnet:mem-write")));
-                else Marshal.WriteInt32(ptr, (int)((Fixnum)value).Value);
+                else Marshal.WriteInt32(ptr, (int)MemSmall(value, int.MinValue, uint.MaxValue, 32));
                 break;
             case "LONG_LONG": case "INT64":
                 Marshal.WriteInt64(ptr, ToLong(value, "dotnet:mem-write")); break;
@@ -360,7 +435,12 @@ public static partial class Runtime
         var funcPtr = new IntPtr(AddressArg(args[0], "dotnet:%ffi-call-ptr", "function pointer"));
         var argTypesList = args[1];
         var retType = args[2];
-        var nativeArgs = args.Skip(3).ToArray();
+#if DOTCL_EMIT
+        Emitter.CilAssembler.EnsureEmitAllowed("native FFI call");
+        if (NativeFFI.TryCallPtrFast(funcPtr, argTypesList, retType, args, 3) is { } fast) return fast;
+#endif
+        var nativeArgs = new LispObject[args.Length - 3];
+        Array.Copy(args, 3, nativeArgs, 0, nativeArgs.Length);
 #if DOTCL_EMIT
         return NativeFFI.CallPtr(funcPtr, argTypesList, retType, nativeArgs);
 #else

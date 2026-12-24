@@ -237,6 +237,16 @@ public static class ControlFlowFilters
     /// catching the invocation only to rethrow it left a live handler funclet at
     /// each one. The cost was quadratic in the number of levels crossed and the
     /// stack it held eventually killed the process.</summary>
+    /// <summary>The filter of RESTART-CASE: the index in CLUSTER of the restart EX invokes, or -1. A
+    /// restart made without a tag is its own tag.</summary>
+    public static int RestartCaseCluster(object ex, LispRestart[] cluster)
+    {
+        if (ex is not RestartInvocationException rie) return -1;
+        for (int i = 0; i < cluster.Length; i++)
+            if (ReferenceEquals(rie.Tag, cluster[i].Tag)) return i;
+        return -1;
+    }
+
     public static int RestartCaseTag(object ex, object[] tags)
     {
         if (ex is not RestartInvocationException rie) return -1;
@@ -471,6 +481,22 @@ public static unsafe class ThrowReturn
         r = s.Pending!;
         s.Pending = null;
         return r;
+    }
+
+    /// <summary>Before a CATCH body's direct self-call of a typed entry: arm the callee (the same function) to claim
+    /// the catch just entered, so its THROW may return to it instead of raising an exception. Pair with FinishTyped.</summary>
+    public static void ArmTyped(LispFunction self, object state)
+    {
+        var s = System.Runtime.CompilerServices.Unsafe.As<CatchState>(state);
+        s.ArmIdx = s.Count - 1; s.ArmFn = self;
+    }
+
+    /// <summary>After that call: disarm, and take the value of a THROW that returned.</summary>
+    public static LispObject FinishTyped(LispObject r, object state)
+    {
+        var s = System.Runtime.CompilerServices.Unsafe.As<CatchState>(state);
+        s.ArmFn = null;
+        return Take(s, r);
     }
 
     public static bool IsReturned(LispObject r) => ReferenceEquals(r, Sentinel);

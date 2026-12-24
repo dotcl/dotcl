@@ -490,6 +490,18 @@ public static partial class Runtime
                 Array.Copy(args, 1, rest, 0, rest.Length);
                 return Runtime.Format(dest, rest);
             }).WithArgCount(2, -1));
+        // The index the set operations (UNION, INTERSECTION, ...) build over a long LIST2: a hash set of the keys
+        // under EQL, EQUAL or EQUALP, sized once. Not a hash table: no dictionary of boxed keys and values, no
+        // fixnum side index, no growth.
+        Startup.RegisterBinary("%SET-INDEX-NEW", (kind, count) =>
+            new LispSetIndex(((Symbol)kind).Name, count is Fixnum cf ? (int)System.Math.Min(cf.Value, 1 << 20) : 0));
+        Startup.RegisterBinary("%SET-INDEX-ADD", (index, key) =>
+        {
+            ((LispSetIndex)index).Keys.Add(key);
+            return key;
+        });
+        Startup.RegisterBinary("%SET-INDEX-HAS", (index, key) =>
+            ((LispSetIndex)index).Keys.Contains(key) ? T.Instance : Nil.Instance);
         Startup.RegisterBinary("%FORMAT-D", Runtime.FormatD);
         Startup.RegisterBinary("%FORMAT-X", Runtime.FormatX);
         Startup.RegisterBinary("%FORMAT-B", Runtime.FormatB);
@@ -970,13 +982,23 @@ public static partial class Runtime
         Emitter.CilAssembler.RegisterFunction("%MINI-MEMO",
             new LispFunction(args => {
                 Runtime.CheckArityExact("%MINI-MEMO", args, 1);
-                return _miniMemo.TryGetValue(args[0], out var box) && box.Value != null
-                    ? box.Value : Nil.Instance;
+                return Runtime.MiniMemoGet(args[0]) ?? Nil.Instance;
             }, "%MINI-MEMO", 1));
+        // Whether the tree-walk evaluator has checked this form's shape already (see %MINI-FORM-SHAPE-PROBLEM).
+        // Direct registrations: a one- or two-argument call allocates no argument array.
+        Startup.RegisterUnary("%MINI-FORM-OK-P", Runtime.MiniFormOkP);
+        Startup.RegisterUnary("%MINI-FORM-SEEN-P", Runtime.MiniFormSeenP);
+        Startup.RegisterUnary("%MINI-LOAD-TIME-VALUE", Runtime.MiniLoadTimeValue);
+        Startup.RegisterBinary("%SET-MINI-LOAD-TIME-VALUE", Runtime.SetMiniLoadTimeValue);
+        Startup.RegisterUnary("%MINI-FINGERPRINT", Runtime.MiniFingerprint);
+        Startup.RegisterBinary("%MINI-FINGERPRINT-P", Runtime.MiniFingerprintP);
+        Startup.RegisterUnary("%MINI-PLAIN-OP-P", op => op is Symbol sy && sy.MiniPlainOp ? T.Instance : Nil.Instance);
+        Startup.RegisterUnary("%SET-MINI-PLAIN-OP", op => { if (op is Symbol sy) sy.MiniPlainOp = true; return op; });
+        Startup.RegisterBinary("%SET-MINI-FORM-OK", Runtime.SetMiniFormOk);
         Emitter.CilAssembler.RegisterFunction("%SET-MINI-MEMO",
             new LispFunction(args => {
                 Runtime.CheckArityExact("%SET-MINI-MEMO", args, 2);
-                _miniMemo.GetValue(args[0], _ => new StrongBox<LispObject?>()).Value = args[1];
+                Runtime.MiniMemoSet(args[0], args[1]);
                 return args[1];
             }, "%SET-MINI-MEMO", 2));
 
@@ -1013,9 +1035,9 @@ public static partial class Runtime
                     || !Compat.TryEnsureSufficientExecutionStack())
                     return MiniExpandUncached(form);
                 var tokens = MiniExpansionTokens.Current(sym);
-                if (tokens.Usable && _miniExpansions.TryGetValue(cons, out var box))
+                if (tokens.Usable)
                 {
-                    var e = box.Entry;
+                    var e = MiniExpansionGet(cons);
                     if (e != null && e.MadeFrom(tokens) && e.EnvFree)
                         return e.Expansion;
                 }
@@ -1026,8 +1048,7 @@ public static partial class Runtime
                 var expanded = expander == null ? form : MacroexpandOnceOrSelfWithoutHook(form, new Cons(Nil.Instance, Nil.Instance));
                 if (expander != null) Runtime.AnnounceToMacroexpandHook(form);
                 if (tokens.Usable)
-                    _miniExpansions.GetValue(cons, _ => new MiniExpansionBox()).Entry
-                        = new MiniExpansion(tokens, true, expanded);
+                    MiniExpansionSet(cons, new MiniExpansion(tokens, true, expanded));
                 return expanded;
             }, "%MINI-MACROEXPAND-1-CACHED", 1));
 
@@ -1047,8 +1068,7 @@ public static partial class Runtime
                     {
                         bool envFree = !MentionsGlobalSymbolMacro(cons, tokens.GsmTable)
                                        && !MentionsGlobalSymbolMacro(expanded, tokens.GsmTable);
-                        _miniExpansions.GetValue(cons, _ => new MiniExpansionBox()).Entry
-                            = new MiniExpansion(tokens, envFree, expanded);
+                        MiniExpansionSet(cons, new MiniExpansion(tokens, envFree, expanded));
                     }
                 }
                 return expanded;
@@ -1755,7 +1775,19 @@ public static partial class Runtime
             var self = Runtime.EnterInterruptibleWait();
             try
             {
-                System.Threading.Thread.Sleep((int)(secs * 1000));
+                // In slices, so that Ctrl+C (which only sets a flag) is delivered while a long sleep is
+                // in progress instead of after it. INTERRUPT-THREAD still ends a slice at once.
+                long totalMs = secs * 1000 >= long.MaxValue / 2 ? long.MaxValue / 2 : (long)(secs * 1000);
+                if (totalMs <= 0) System.Threading.Thread.Sleep(0);
+                else
+                {
+                    var sw = System.Diagnostics.Stopwatch.StartNew();
+                    for (long left = totalMs; left > 0; left = totalMs - sw.ElapsedMilliseconds)
+                    {
+                        System.Threading.Thread.Sleep((int)System.Math.Min(left, 50L));
+                        ConditionSystem.CheckInterrupt();
+                    }
+                }
             }
             catch (System.Threading.ThreadInterruptedException) { interrupted = true; }
             finally { Runtime.LeaveInterruptibleWait(self); }
@@ -1765,56 +1797,23 @@ public static partial class Runtime
                 throw new System.Threading.ThreadInterruptedException();
             return Nil.Instance;
         });
-        Emitter.CilAssembler.RegisterFunction("DECODE-UNIVERSAL-TIME", new LispFunction(args => {
+        var decodeFn = new LispFunction(args => {
             if (args.Length < 1 || args.Length > 2)
                 throw new LispErrorException(new LispProgramError("DECODE-UNIVERSAL-TIME: expected 1-2 args"));
-            long ut = UniversalTimeInteger("DECODE-UNIVERSAL-TIME", args[0], 0);
-            if (args.Length == 2 && args[1] is not Nil) CheckTimeZone("DECODE-UNIVERSAL-TIME", args[1]);
-            var epoch = new System.DateTime(1900, 1, 1, 0, 0, 0, System.DateTimeKind.Utc);
-            // The calendar here covers years 1 to 9999; a time outside it has no decoding.
-            if (ut < -59_000_000_000L || ut > 255_000_000_000L)
-                throw new LispErrorException(new LispTypeError(
-                    "DECODE-UNIVERSAL-TIME: the time is outside the years 1 to 9999", args[0], Startup.Sym("INTEGER")));
-            var dtUtc = epoch.AddSeconds(ut);
-            System.DateTime dt;
-            LispObject daylightP;
-            LispObject zone;
-            // A NIL time zone means none was given (the current one), as in SBCL:
-            // libraries pass their own optional TIME-ZONE argument straight through.
-            if (args.Length == 2 && args[1] is not Nil) {
-                var tzNum = Runtime.AsNumber(args[1]);
-                long offsetSeconds = (long)System.Math.Round(Arithmetic.ToDouble(Arithmetic.Multiply(tzNum, new Fixnum(3600))));
-                dt = epoch.AddSeconds(ut - offsetSeconds);
-                daylightP = Nil.Instance;
-                zone = args[1];
-            } else {
-                dt = dtUtc.ToLocalTime();
-                var tzInfo = System.TimeZoneInfo.Local;
-                bool isDst = tzInfo.IsDaylightSavingTime(dtUtc);
-                daylightP = isDst ? T.Instance : Nil.Instance;
-                double utcOffsetHours = StandardUtcOffsetHours(tzInfo, dtUtc);
-                zone = (-utcOffsetHours == (long)(-utcOffsetHours)) ? (LispObject)Fixnum.Make((long)(-utcOffsetHours)) : new DoubleFloat(-utcOffsetHours);
-            }
-            int dow = ((int)dt.DayOfWeek + 6) % 7;
-            return MultipleValues.Values(
-                Fixnum.Make(dt.Second),
-                Fixnum.Make(dt.Minute),
-                Fixnum.Make(dt.Hour),
-                Fixnum.Make(dt.Day),
-                Fixnum.Make(dt.Month),
-                Fixnum.Make(dt.Year),
-                Fixnum.Make(dow),
-                daylightP,
-                zone
-            );
-        }, "DECODE-UNIVERSAL-TIME", -1));
+            return DecodeUniversalTimeCore(args[0], args.Length == 2 ? args[1] : null, args.Length == 2, MultipleValues.TakeMode());
+        }, "DECODE-UNIVERSAL-TIME", -1);
+        decodeFn.SetDirectDelegate((Func<LispObject, LispObject>)(a => DecodeUniversalTimeCore(a, null, false, MultipleValues.TakeMode())));
+        decodeFn.SetDirectDelegate((Func<LispObject, LispObject, LispObject>)((a, b) => DecodeUniversalTimeCore(a, b, true, MultipleValues.TakeMode())));
+        decodeFn.MarkMvModeEntry(1);
+        decodeFn.MarkMvModeEntry(2);
+        Emitter.CilAssembler.RegisterFunction("DECODE-UNIVERSAL-TIME", decodeFn);
         Emitter.CilAssembler.RegisterFunction("GET-DECODED-TIME", new LispFunction(_ => {
             if (_.Length != 0) throw new LispErrorException(new LispProgramError("GET-DECODED-TIME: wrong number of arguments: " + _.Length + " (expected 0)"));
             var now = System.DateTime.Now;
             var nowUtc = System.DateTime.UtcNow;
             var tzInfo = System.TimeZoneInfo.Local;
             bool isDst = tzInfo.IsDaylightSavingTime(nowUtc);
-            double utcOffsetHours = StandardUtcOffsetHours(tzInfo, nowUtc);
+            LispObject zone = NegatedHoursObject(StandardUtcOffset(tzInfo, nowUtc));
             int dow = ((int)now.DayOfWeek + 6) % 7;
             return MultipleValues.Values(
                 Fixnum.Make(now.Second),
@@ -1825,7 +1824,7 @@ public static partial class Runtime
                 Fixnum.Make(now.Year),
                 Fixnum.Make(dow),
                 isDst ? T.Instance : Nil.Instance,
-                (-utcOffsetHours == (long)(-utcOffsetHours)) ? (LispObject)Fixnum.Make((long)(-utcOffsetHours)) : new DoubleFloat(-utcOffsetHours)
+                zone
             );
         }, "GET-DECODED-TIME", -1));
         Emitter.CilAssembler.RegisterFunction("ENCODE-UNIVERSAL-TIME", new LispFunction(args => {
@@ -1915,6 +1914,12 @@ public static partial class Runtime
         // %REGISTER-TYPE-EXPANDER
         Emitter.CilAssembler.RegisterFunction("%REGISTER-TYPE-EXPANDER",
             new LispFunction(args => {
+                // An expander may end in a call that returns several values (INTERN, FIND-SYMBOL,
+                // GETHASH): the expansion is its first value only, so the callers get a plain object.
+                var rawExpander = args[1];
+                LispObject expander = rawExpander is LispFunction
+                    ? new LispFunction(a => Runtime.UnwrapMv(Runtime.Funcall(rawExpander, a)), "DEFTYPE-EXPANDER", -1)
+                    : rawExpander;
                 // Keyed by the symbol (see Runtime.TypeExpanderKey): a deftype
                 // answers for its own symbol only. It must neither hijack a
                 // built-in (SB-XC:COMPLEX vs CL:COMPLEX) nor a same-named type
@@ -1922,13 +1927,13 @@ public static partial class Runtime
                 if (args[0] is Symbol s)
                 {
                     Runtime.CheckTypeNameAvailable(s, "DEFTYPE");
-                    Runtime.TypeExpanders[Runtime.TypeExpanderKey(s)] = args[1];
+                    Runtime.TypeExpanders[Runtime.TypeExpanderKey(s)] = expander;
                     System.Threading.Interlocked.Increment(ref Runtime.TypeExpanderEpoch);
                     TypeParser.InvalidateCache(s.Name);
                 }
                 else
                 {
-                    Runtime.TypeExpanders[args[0].ToString()!] = args[1];
+                    Runtime.TypeExpanders[args[0].ToString()!] = expander;
                     System.Threading.Interlocked.Increment(ref Runtime.TypeExpanderEpoch);
                 }
                 return args[0];

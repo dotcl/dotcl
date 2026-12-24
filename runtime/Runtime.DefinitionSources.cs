@@ -52,6 +52,9 @@ public static partial class Runtime
     {
         var home = head.HomePackage?.Name;
         if (home == "COMMON-LISP") return DefinerKind(head.Name);
+        // DEFCLASS and DEFINE-CONDITION expand into these (see %DEFMETHOD in the compiler): same definitions
+        if (home == "DOTCL-INTERNAL")
+            return head.Name switch { "%DEFMETHOD" => "METHOD", "%DEFCLASS" => "CLASS", _ => null };
         return head.Name == "DEFINE-PACKAGE" && home != null && home.StartsWith("UIOP", StringComparison.Ordinal)
             ? "PACKAGE" : null;
     }
@@ -143,6 +146,13 @@ public static partial class Runtime
     /// for a DEFGENERIC the methods of its :METHOD options.</summary>
     private static void DefinerEntries(Cons c, List<(DefinitionEntry Entry, int Line)> names, int line)
     {
+        // DEFCLASS expands a slot's accessor methods into one call (see %DEFINE-SLOT-ACCESSOR-METHODS in the
+        // compiler): the methods it makes are the ones the %DEFMETHOD forms it replaced made.
+        if (c.Car is Symbol { Name: "%DEFINE-SLOT-ACCESSOR-METHODS" } && c.Cdr is Cons)
+        {
+            SlotAccessorEntries(c, names, line);
+            return;
+        }
         if (DefinerEntry(c) is not { } entry) return;
         names.Add((entry, line));
         if (entry.Kind is not ("GENERIC-FUNCTION" or "SETF-GENERIC-FUNCTION") || c.Cdr is not Cons nameCell
@@ -152,6 +162,33 @@ public static partial class Runtime
         for (var o = llCell.Cdr; o is Cons oc; o = oc.Cdr)
             if (oc.Car is Cons opt && opt.Car is Symbol k && k.Name == "METHOD" && k.HomePackage?.Name == "KEYWORD")
                 names.Add((new DefinitionEntry(entry.Sym, methodKind, MethodDetailFromSource(opt.Cdr)), line));
+    }
+
+    private static void SlotAccessorEntries(Cons c, List<(DefinitionEntry Entry, int Line)> names, int line)
+    {
+        var args = new List<LispObject>();
+        for (var a = c.Cdr; a is Cons ac; a = ac.Cdr)
+            args.Add(a is Cons q && ac.Car is Cons qc && qc.Car is Symbol { Name: "QUOTE" } && qc.Cdr is Cons qv ? qv.Car : ac.Car);
+        if (args.Count != 5 || args[0] is not Symbol cls) return;
+        var reader = DetailText(new List<LispObject>(), new List<LispObject> { cls });
+        var writer = DetailText(new List<LispObject>(), new List<LispObject> { T.Instance, cls });
+        void Add(LispObject names0, bool readerMethod)
+        {
+            for (var n = names0; n is Cons nc; n = nc.Cdr)
+                if (nc.Car is Symbol s)
+                {
+                    if (readerMethod) names.Add((new DefinitionEntry(s, "METHOD", reader), line));
+                    else names.Add((new DefinitionEntry(s, "METHOD", writer), line));
+                }
+        }
+        for (var n = args[2]; n is Cons nc; n = nc.Cdr)
+            if (nc.Car is Symbol s)
+            {
+                names.Add((new DefinitionEntry(s, "METHOD", reader), line));
+                names.Add((new DefinitionEntry(s, "SETF-METHOD", writer), line));
+            }
+        Add(args[3], true);
+        Add(args[4], false);
     }
 
     /// <summary>What a definer form (DEFUN, DEFVAR, ...) defines, or null.</summary>
@@ -361,8 +398,8 @@ public static partial class Runtime
     // When a definition was removed (FMAKUNBOUND, REMOVE-METHOD): a record
     // older than that, from a fasl table resolved only now, is not taken.
     // A null detail stands for every method.
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(Symbol Sym, string Kind, string? Detail), long>
-        s_defRemoved = new();
+    private static System.Collections.Concurrent.ConcurrentDictionary<(Symbol Sym, string Kind, string? Detail), long>? _lz_s_defRemoved;
+    private static System.Collections.Concurrent.ConcurrentDictionary<(Symbol Sym, string Kind, string? Detail), long> s_defRemoved => System.Threading.Volatile.Read(ref _lz_s_defRemoved) ?? System.Threading.Interlocked.CompareExchange(ref _lz_s_defRemoved, new(), null) ?? _lz_s_defRemoved!;
 
     // Writers of the tables above take this lock; s_defEntriesByName (the
     // entries of s_defKindSources by symbol name) is read under it too.
@@ -1236,5 +1273,34 @@ public static partial class Runtime
             // Return null to let the Lisp compiler handle it instead.
         }
         return null;
+    }
+}
+
+public static partial class Runtime
+{
+    /// <summary>The name of a function object, as a symbol or (SETF symbol), or NIL when it has none (a
+    /// closure, a lambda, a function the system made for itself). A generic function answers its name. A
+    /// named function holds only the text of its name, so the symbol is the one of that name in some package whose
+    /// function (or setf function) is this object.</summary>
+    public static LispObject FunctionNameOf(LispObject arg)
+    {
+        if (arg is GenericFunction) return GenericFunctionName(arg);
+        if (arg is not LispFunction lf || lf.Name is not { Length: > 0 } name) return Nil.Instance;
+        var target = UntracedFunction(lf);
+        bool isSetf = name.Length > 7 && name.StartsWith("(SETF ", StringComparison.Ordinal) && name[^1] == ')';
+        var symName = isSetf ? name.Substring(6, name.Length - 7) : name;
+        foreach (var pkg in Package.AllPackages)
+        {
+            var (sym, status) = pkg.FindSymbol(symName);
+            if (status == SymbolStatus.None || sym is null) continue;
+            if (isSetf)
+            {
+                if (sym.SetfFunction is { } sf && ReferenceEquals(UntracedFunction(sf), target))
+                    return new Cons(Startup.Sym("SETF"), new Cons(sym, Nil.Instance));
+            }
+            else if (sym.Function is { } f && ReferenceEquals(UntracedFunction(f), target))
+                return sym;
+        }
+        return Nil.Instance;
     }
 }

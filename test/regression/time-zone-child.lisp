@@ -87,4 +87,9 @@
   (tzc-values "America/New_York" "(decode-universal-time 3939602399 0)")
   59 59 5 3 11 2024 6 nil 0)
 
+(deftest time-zone-child.fractional-zone-rational
+  (tzc-values "Asia/Kolkata"
+              "(list (multiple-value-list (decode-universal-time 3900000000)) (nth-value 8 (get-decoded-time)))")
+  ((0 50 2 3 8 2023 3 nil -11/2) -11/2))
+
 ) ; #-windows

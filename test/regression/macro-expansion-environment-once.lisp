@@ -1,10 +1,12 @@
-;;; A macro that takes &ENVIRONMENT runs once, where the environment is real.
+;;; A macro that takes &ENVIRONMENT runs where the environment is real, and more than once only for the
+;;; analysis that decides which variables need a cell (which expands it with the declaration frames
+;;; code generation will have): a handful of times, never once per variable or per form.
 
 (defvar cl-user::*meo-calls* nil)
 
 (defun meo-call-once (value calls)
   (list value
-        (length calls)
+        (<= 1 (length calls) 4)
         (first calls)))
 
 (defun meo-run-compile-file (fn-name lines)
@@ -32,7 +34,7 @@
                                (let ((f (meo-closure x)))
                                  (funcall f) (funcall f) x))))))
       (meo-call-once (funcall f) cl-user::*meo-calls*)))
-  (2 1 (:lexical t nil)))
+  (2 t (:lexical t nil)))
 
 (deftest-emitting-only meo-closure-compile-file-expands-once
   (let ((cl-user::*meo-calls* nil))
@@ -50,7 +52,7 @@
         "    (let ((f (meo-closure-cf x)))"
         "      (funcall f) (funcall f) x)))"))
      cl-user::*meo-calls*))
-  (2 1 (:lexical t nil)))
+  (2 t (:lexical t nil)))
 
 (defmacro meo-setq (var &environment env)
   (push 1 cl-user::*meo-calls*)
@@ -63,7 +65,7 @@
   (let ((cl-user::*meo-calls* nil))
     (let ((f (compile nil '(lambda () (let ((x 1)) (meo-setq x))))))
       (meo-call-once (funcall f) cl-user::*meo-calls*)))
-  (2 1 1))
+  (2 t 1))
 
 (deftest-emitting-only meo-setq-compile-file-expands-once
   (let ((cl-user::*meo-calls* nil))
@@ -79,7 +81,7 @@
         "      `(quote :not-lexical)))"
         "(defun meo-setq-cf-fn () (let ((x 1)) (meo-setq-cf x)))"))
      cl-user::*meo-calls*))
-  (2 1 1))
+  (2 t 1))
 
 (defmacro meo-symbol-macro (&environment env)
   (push 1 cl-user::*meo-calls*)
@@ -92,7 +94,7 @@
                              (symbol-macrolet ((meo-x 42))
                                (meo-symbol-macro))))))
       (meo-call-once (funcall f) cl-user::*meo-calls*)))
-  (42 1 1))
+  (42 t 1))
 
 (deftest-emitting-only meo-symbol-macro-compile-file-expands-once
   (let ((cl-user::*meo-calls* nil))
@@ -108,4 +110,4 @@
         "(defun meo-symbol-macro-cf-fn ()"
         "  (symbol-macrolet ((meo-x 42)) (meo-symbol-macro-cf)))"))
      cl-user::*meo-calls*))
-  (42 1 1))
+  (42 t 1))

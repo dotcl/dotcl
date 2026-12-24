@@ -357,6 +357,7 @@ public static class Startup
         if (_initialized) return;
         _initialized = true;
         CallTls.Claim();
+        NativeEnv.Initialize();
 
         // Resolve shared-framework assemblies by simple name when the default loader
         // can't satisfy a strong-name reference. The dotcl runtime is a plain net10.0
@@ -610,6 +611,8 @@ public static class Startup
         var starPackage = InternExport("*PACKAGE*");
         starPackage.IsSpecial = true;
         starPackage.Value = CLUser;
+        starPackage.ValueMustBePackage = true;
+        starPackage.EverDynamicallyBound = true; // so a plain SETQ is checked (DynamicBindings.SetChecked)
 
         // Console.In throws PlatformNotSupportedException on Android (no-console host),
         // so fall back to StringReader/StringWriter. Console.Out/Console.Error are
@@ -820,7 +823,8 @@ public static class Startup
         readtable.IsSpecial = true;
         StandardReadtable = LispReadtable.CreateStandard();
         Reader.RegisterStandardMacros(StandardReadtable);
-        readtable.Value = StandardReadtable.Clone(); // current readtable is a copy of standard
+        var initialReadtable = StandardReadtable.Clone(); // current readtable is a copy of standard
+        readtable.Value = initialReadtable;
         FaslReadtable = StandardReadtable.Clone();
         Reader.RegisterFaslMacros(FaslReadtable);
 
@@ -1401,18 +1405,34 @@ public static class Startup
         public readonly Symbol Sym;
         public SymFrontSlot(string name, Symbol sym) { Name = name; Sym = sym; }
     }
+    // Two ways: the identity hash picks a PAIR of slots (an even index and the next), a name may sit in
+    // either, and a name is only moved out of the way when both are taken. With one slot, two names whose
+    // identity hashes collided (the hash is a per-thread sequence, so which pairs collide depends on what the
+    // process hashed before) replaced each other on every call: a new SymFrontSlot (32 B) and a lookup in
+    // _symCache for each, so a call path using both allocated 64 B more in one process than in another.
     private static readonly SymFrontSlot?[] _symFront = new SymFrontSlot?[4096];
+    private static int _symFrontEvict;
+    internal static long SymFrontMisses;
 
     public static Symbol Sym(string name)
     {
-        var slot = _symFront[System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(name) & 4095];
-        if (slot != null && ReferenceEquals(slot.Name, name)) return slot.Sym;
+        int h = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(name) & 4094;
+        var a = _symFront[h];
+        if (a != null && ReferenceEquals(a.Name, name)) return a.Sym;
+        var b = _symFront[h + 1];
+        if (b != null && ReferenceEquals(b.Name, name)) return b.Sym;
         return SymSlow(name);
     }
 
     private static Symbol Pinned(string name, Symbol sym)
     {
-        _symFront[System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(name) & 4095] = new SymFrontSlot(name, sym);
+        SymFrontMisses++;
+        int h = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(name) & 4094;
+        var slot = new SymFrontSlot(name, sym);
+        // An empty slot first, then the one that was not the last to be replaced.
+        if (_symFront[h] == null) _symFront[h] = slot;
+        else if (_symFront[h + 1] == null) _symFront[h + 1] = slot;
+        else _symFront[h + ((_symFrontEvict++) & 1)] = slot;
         return sym;
     }
 
@@ -1808,6 +1828,7 @@ public static class Startup
         MakeCondClass("DIVISION-BY-ZERO", arithmeticError);
         MakeCondClass("CONTROL-ERROR", error);
         MakeCondClass("PROGRAM-ERROR", error);
+        MakeCondClass("FORMAT-ERROR", error);
         MakeCondClassWithSlots("FILE-ERROR", error, "PATHNAME");
         var streamError = MakeCondClassWithSlots("STREAM-ERROR", error, "STREAM");
         MakeCondClass("END-OF-FILE", streamError);
@@ -1890,13 +1911,26 @@ public static class Startup
         MakeClass("SYNONYM-STREAM", stream_class);
         MakeClass("TWO-WAY-STREAM", stream_class);
         MakeClass("LOGICAL-PATHNAME", pathname_);
+        // MOP metaobject hierarchy (AMOP 5.3): SPECIALIZER under METAOBJECT, CLASS under SPECIALIZER,
+        // GENERIC-FUNCTION under METAOBJECT and FUNCALLABLE-STANDARD-OBJECT, METHOD and SLOT-DEFINITION
+        // under METAOBJECT. Made before the classes that inherit from them.
+        var metaobject = MakeClass("METAOBJECT", stdObj);
+        metaobject.IsBuiltIn = false;
+        var specializer = MakeClass("SPECIALIZER", metaobject);
+        specializer.IsBuiltIn = false;
+        // FUNCALLABLE-STANDARD-OBJECT: funcallable instances; base of GFs. FUNCTION comes before
+        // STANDARD-OBJECT, the order GENERIC-FUNCTION uses and the order SBCL has: a class inheriting
+        // from both must have a consistent linearisation (cl-data-structures writes its operation
+        // classes that way).
+        var funcallableStdObj = MakeClass("FUNCALLABLE-STANDARD-OBJECT", function_, stdObj);
+        funcallableStdObj.IsBuiltIn = false;
         // GENERIC-FUNCTION inherits from both FUNCTION and STANDARD-OBJECT per CLHS
         // (funcallable standard objects are standard-objects)
-        var genericFunction = MakeClass("GENERIC-FUNCTION", function_, stdObj);
+        var genericFunction = MakeClass("GENERIC-FUNCTION", metaobject, funcallableStdObj);
         genericFunction.IsBuiltIn = false;
         var standardGenericFunction = MakeClass("STANDARD-GENERIC-FUNCTION", genericFunction);
         standardGenericFunction.IsBuiltIn = false;
-        var class_ = MakeClass("CLASS", stdObj);
+        var class_ = MakeClass("CLASS", specializer);
         class_.IsBuiltIn = false;
         var builtInClass = MakeClass("BUILT-IN-CLASS", class_);
         builtInClass.IsBuiltIn = false;  // BUILT-IN-CLASS is a metaclass, not a built-in type
@@ -1904,7 +1938,7 @@ public static class Startup
         standardClass.IsBuiltIn = false;
         var structureClass = MakeClass("STRUCTURE-CLASS", class_);
         structureClass.IsBuiltIn = false;  // STRUCTURE-CLASS is a metaclass, not a built-in type
-        var method_ = MakeClass("METHOD", stdObj);
+        var method_ = MakeClass("METHOD", metaobject);
         method_.IsBuiltIn = false;
         var standardMethod = MakeClass("STANDARD-METHOD", method_);
         standardMethod.IsBuiltIn = false;
@@ -1914,13 +1948,14 @@ public static class Startup
         standardReaderMethod.IsBuiltIn = false;
         var standardWriterMethod = MakeClass("STANDARD-WRITER-METHOD", standardAccessorMethod);
         standardWriterMethod.IsBuiltIn = false;
-        MakeClass("METHOD-COMBINATION", tClass);
+        var methodCombination = MakeClass("METHOD-COMBINATION", metaobject);
+        methodCombination.IsBuiltIn = false;
         MakeClass("PACKAGE", tClass);
         var structureObject = MakeClass("STRUCTURE-OBJECT", tClass);
         structureObject.IsStructureClass = true;
 
         // MOP: slot definition classes (AMOP hierarchy)
-        var slotDefinition = MakeClass("SLOT-DEFINITION", stdObj);
+        var slotDefinition = MakeClass("SLOT-DEFINITION", metaobject);
         slotDefinition.IsBuiltIn = false;  // allow Lisp code to subclass
         var standardSlotDefinition = MakeClass("STANDARD-SLOT-DEFINITION", slotDefinition);
         standardSlotDefinition.IsBuiltIn = false;
@@ -1933,15 +1968,11 @@ public static class Startup
         var stdEffectiveSlot = MakeClass("STANDARD-EFFECTIVE-SLOT-DEFINITION", standardSlotDefinition, effectiveSlotDefinition);
         stdEffectiveSlot.IsBuiltIn = false;
         // MOP: specializer hierarchy
-        var specializer = MakeClass("SPECIALIZER", stdObj);
-        specializer.IsBuiltIn = false;
         var eqlSpecializer = MakeClass("EQL-SPECIALIZER", specializer);
         eqlSpecializer.IsBuiltIn = false;
 
         // MOP: AMOP-required classes not yet in the hierarchy
         // METAOBJECT: base class for all metaobjects (classes, GFs, methods, slot defs)
-        var metaobject = MakeClass("METAOBJECT", stdObj);
-        metaobject.IsBuiltIn = false;
         // FUNCALLABLE-STANDARD-OBJECT: funcallable instances; base of GFs.
         //
         // FUNCTION before STANDARD-OBJECT, which is the order GENERIC-FUNCTION
@@ -1953,8 +1984,6 @@ public static class Startup
         // cl-data-structures writes its operation classes) had no consistent
         // linearisation at all: "inconsistent precedence graph" from a
         // hierarchy that is perfectly consistent on its own.
-        var funcallableStdObj = MakeClass("FUNCALLABLE-STANDARD-OBJECT", function_, stdObj);
-        funcallableStdObj.IsBuiltIn = false;
         // FORWARD-REFERENCED-CLASS: placeholder for not-yet-defined classes
         var forwardRefClass = MakeClass("FORWARD-REFERENCED-CLASS", class_);
         forwardRefClass.IsBuiltIn = false;
@@ -2227,6 +2256,19 @@ public static class Startup
     public static bool HasFeature(string name) => _features.Contains(name);
 
     /// <summary>Register a function in the DOTCL package (exported).</summary>
+    private static LispObject StreamFd(LispObject s)
+    {
+        if (s is not LispStream { IsClosed: false }) return Nil.Instance;
+        System.IO.Stream? under = s switch {
+            LispFileStream fs => fs.InputReader is ByteTrackingReader r ? r.BaseStream
+                : fs.OutputWriter is StreamWriter w ? w.BaseStream : null,
+            LispBinaryStream bs => bs.BaseStream,
+            _ => null };
+        if (under is not FileStream f) return Nil.Instance;
+        try { return Fixnum.Make((long)f.SafeFileHandle.DangerousGetHandle()); }
+        catch (ObjectDisposedException) { return Nil.Instance; }
+    }
+
     private static void RegisterDotcl(string name, LispFunction fn, string? doc = null)
     {
         var (sym, _) = DotclPkg.Intern(name);
@@ -2414,12 +2456,23 @@ public static class Startup
             }, "(SETF SYMBOL-GLOBAL-VALUE)", 2);
         }
 
+        // dotcl:last-errno: errno left by the most recent foreign call (:ffi-call, cffi) on this thread.
+#if DOTCL_EMIT
+        RegisterDotcl("LAST-ERRNO", new LispFunction(args => (LispObject)Fixnum.Make(NativeFFI.LastErrno)).WithArgCount(0, 0));
+#else
+        RegisterDotcl("LAST-ERRNO", new LispFunction(args => (LispObject)Fixnum.Make(0)).WithArgCount(0, 0));
+#endif
         // dotcl:getenv: get environment variable (like sb-posix:getenv on SBCL)
         RegisterDotcl("GETENV", new LispFunction(args => {
             var name = Runtime.StringValueOrNull(args[0]) ?? args[0].ToString();
-            var val = System.Environment.GetEnvironmentVariable(name);
+            var val = NativeEnv.Get(name);
             return val != null ? (LispObject)new LispString(val) : Nil.Instance;
         }).WithArgCount(1, 1));
+
+        // dotcl:sxhash-equalp: SXHASH for EQUALP; (equalp x y) implies the same value
+        // (the hash the EQUALP hash tables use), a non-negative fixnum.
+        RegisterDotcl("SXHASH-EQUALP", new LispFunction(args =>
+            Fixnum.Make(LispHashTable.EqualpHashCode(args[0]) & 0x7fffffff), "SXHASH-EQUALP", 1).WithArgCount(1, 1));
 
         // dotcl:getpid: the process id (like sb-posix:getpid on SBCL).
         RegisterDotcl("GETPID", new LispFunction(_ => Fixnum.Make(
@@ -2429,6 +2482,32 @@ public static class Startup
             System.Environment.ProcessId
 #endif
             ), "GETPID", 0).WithArgCount(0, 0));
+
+        // dotcl:unix-time: the wall clock as two values, whole seconds since 1970-01-01T00:00:00Z and
+        // the nanoseconds past that second (a multiple of 100: DateTime ticks).
+        RegisterDotcl("UNIX-TIME", new LispFunction(_ =>
+        {
+            long ticks = System.DateTime.UtcNow.Ticks - 621355968000000000L;
+            return MultipleValues.Values(Fixnum.Make(ticks / 10_000_000L), Fixnum.Make(ticks % 10_000_000L * 100L));
+        }, "UNIX-TIME", 0).WithArgCount(0, 0),
+            "(dotcl:unix-time) -> seconds, nanoseconds -- the wall clock since 1970-01-01T00:00:00Z, to 100 ns.");
+
+        // dotcl:float-nan-p, dotcl:float-infinity-p: tests of a single or double float; any other argument is a
+        // type-error. A float of dotcl never traps, so these are how a program sees such a value.
+        RegisterDotcl("FLOAT-NAN-P", new LispFunction(args => args[0] switch
+        {
+            SingleFloat sf => float.IsNaN(sf.Value) ? T.Instance : Nil.Instance,
+            DoubleFloat df => double.IsNaN(df.Value) ? T.Instance : Nil.Instance,
+            _ => throw new LispErrorException(new LispTypeError("FLOAT-NAN-P: not a float", args[0], Sym("FLOAT")))
+        }, "FLOAT-NAN-P", 1).WithArgCount(1, 1),
+            "(dotcl:float-nan-p x) -- true when the single or double float X is a NaN.");
+        RegisterDotcl("FLOAT-INFINITY-P", new LispFunction(args => args[0] switch
+        {
+            SingleFloat sf => float.IsInfinity(sf.Value) ? T.Instance : Nil.Instance,
+            DoubleFloat df => double.IsInfinity(df.Value) ? T.Instance : Nil.Instance,
+            _ => throw new LispErrorException(new LispTypeError("FLOAT-INFINITY-P: not a float", args[0], Sym("FLOAT")))
+        }, "FLOAT-INFINITY-P", 1).WithArgCount(1, 1),
+            "(dotcl:float-infinity-p x) -- true when the single or double float X is a positive or negative infinity.");
 
         // dotcl:string-to-octets, dotcl:octets-to-string: as in sb-ext.
         RegisterDotcl("STRING-TO-OCTETS", new LispFunction(Runtime.StringToOctets, "STRING-TO-OCTETS")
@@ -2443,7 +2522,7 @@ public static class Startup
                 throw new LispErrorException(new LispProgramError("SETENV: requires 2 arguments"));
             var name = Runtime.StringValueOrNull(args[0]) ?? args[0].ToString();
             var value = Runtime.StringValueOrNull(args[1]) ?? args[1].ToString();
-            System.Environment.SetEnvironmentVariable(name, value);
+            NativeEnv.Set(name, value);
             return args[1];
         }).WithArgCount(2, 2));
 
@@ -2453,7 +2532,7 @@ public static class Startup
             if (args.Length < 1)
                 throw new LispErrorException(new LispProgramError("UNSETENV: requires 1 argument"));
             var name = Runtime.StringValueOrNull(args[0]) ?? args[0].ToString();
-            System.Environment.SetEnvironmentVariable(name, null);
+            NativeEnv.Unset(name);
             return Nil.Instance;
         }).WithArgCount(1, 1));
 
@@ -2619,11 +2698,20 @@ public static class Startup
             new LispFunction(args => Runtime.GreaterEqual(args[0], args[1]),
                              "%FIXNUM-GE-OBJECT", 2));
 
+        // MAKE-STRING with a char[] backing, which the compiler rewrites a LET-bound string to (see
+        // %DECLARE-MAKE-STRING-BINDINGS); the interpreter reaches it as an ordinary call.
+        Emitter.CilAssembler.RegisterFunction("%MAKE-STRING-CHARS",
+            new LispFunction(args => Runtime.MakeStringChars(args[0], args[1]), "%MAKE-STRING-CHARS", 2));
+
         // The other DOTIMES intrinsic, for the same reason: the count clamped
         // into int64 once before the loop (Runtime.DotimesLimit).
         Emitter.CilAssembler.RegisterFunction("%DOTIMES-LIMIT",
             new LispFunction(args => Fixnum.Make(Runtime.DotimesLimit(args[0])),
                              "%DOTIMES-LIMIT", 1));
+        // The DOTIMES increment: the compiler emits a raw add for it, but code that
+        // runs the expansion by applying the operator needs a function.
+        Emitter.CilAssembler.RegisterFunction("%DOTIMES-1+",
+            new LispFunction(args => Runtime.Increment(args[0]), "%DOTIMES-1+", 1));
         Emitter.CilAssembler.RegisterFunction("%LOOP-LIMIT-FLOOR",
             new LispFunction(args => Fixnum.Make(Runtime.LoopLimitFloor(args[0])),
                              "%LOOP-LIMIT-FLOOR", 1));
@@ -2714,7 +2802,9 @@ public static class Startup
         // it mutates the Lisp-side *macros* table (which bypasses RegisterMacroFunction).
         Emitter.CilAssembler.RegisterFunction("%CHECK-PACKAGE-LOCK",
             new LispFunction(args => {
-                if (args.Length < 1 || args[0] is not Symbol s) return Nil.Instance;
+                // T is not a Symbol object of its own: it stands for COMMON-LISP:T.
+                Symbol? s = args.Length < 1 ? null : args[0] as Symbol ?? (args[0] is T ? Sym("T") : null);
+                if (s == null) return Nil.Instance;
                 var ctx = args.Length > 1 && args[1] is LispString ls ? ls.Value : "DEFINE";
                 Runtime.CheckPackageLock(s, ctx);
                 return Nil.Instance;
@@ -2834,7 +2924,26 @@ public static class Startup
                 var sa = Runtime.ScriptArgs;
                 for (int i = sa.Count - 1; i >= 0; i--)
                     result = new Cons(new LispString(sa[i]), result);
-                result = new Cons(new LispString("--"), result);
+                // An application fasl (SAVE-APPLICATION sets UIOP::*IMAGE-DUMPED-P* to :EXECUTABLE) takes
+                // everything after the first element as the user's arguments, so a "--" here would
+                // come back as the first of them.
+                bool dumpedApplication = false;
+                try
+                {
+                    var uiopPackage = Package.FindPackage("UIOP");
+                    if (uiopPackage != null)
+                    {
+                        var (dumped, found) = uiopPackage.FindSymbol("*IMAGE-DUMPED-P*");
+                        if (found != SymbolStatus.None)
+                        {
+                            var dumpedValue = DynamicBindings.TryGet(dumped, out var dv) ? dv : dumped.Value;
+                            dumpedApplication = dumpedValue is Symbol { Name: "EXECUTABLE" };
+                        }
+                    }
+                }
+                catch (Exception) { }
+                if (!dumpedApplication)
+                    result = new Cons(new LispString("--"), result);
                 // Leading element stands in for argv[0]; uiop ignores anything
                 // before the "--" delimiter.
                 result = new Cons(new LispString("dotcl"), result);
@@ -2938,6 +3047,11 @@ public static class Startup
 
         // dotcl:emit-pool-stats: (total-entries dynamic-methods data-literals committed-bytes)
         // Diagnostic for the CilAssembler constant-pool retention leak.
+        // dotcl::literal-walk-count: the number of nodes the shared-node walk of the literal
+        // emitter has visited so far (a diagnostic; compare it before and after a compile-file).
+        RegisterDotclInternal("LITERAL-WALK-COUNT",
+            new LispFunction(_ => new Fixnum(Emitter.CilAssembler.SharedLiteralVisits), "LITERAL-WALK-COUNT", 0));
+
         RegisterDotcl("EMIT-POOL-STATS", new LispFunction(Runtime.EmitPoolStats, "EMIT-POOL-STATS", 0));
 
         // dotcl:collect-invoke-stats: (flag) -> previous flag value.
@@ -2976,6 +3090,99 @@ public static class Startup
             LispFunction.ResetInvokeSlowStats();
             return Nil.Instance;
         }, "RESET-INVOKE-SLOW-STATS", 0));
+
+        // dotcl::%dotnet-fast-call-hits: how many plain dotnet:invoke / dotnet:static calls the
+        // direct-mapped call table answered (tests count that the path was taken).
+        RegisterDotcl("%DOTNET-FAST-CALL-HITS", new LispFunction(args => {
+            if (args.Length != 0)
+                throw new LispErrorException(new LispProgramError(
+                    "%DOTNET-FAST-CALL-HITS: takes no arguments"));
+            return Fixnum.Make(System.Threading.Interlocked.Read(ref Runtime.FastCallHits));
+        }, "%DOTNET-FAST-CALL-HITS", 0));
+
+        // dotcl::%dotnet-call-out-plan-hits: how many dotnet:call-out calls found their candidate methods in
+        // the cache instead of searching the type's methods.
+        RegisterDotcl("%DOTNET-CALL-OUT-PLAN-HITS", new LispFunction(args => {
+            if (args.Length != 0)
+                throw new LispErrorException(new LispProgramError(
+                    "%DOTNET-CALL-OUT-PLAN-HITS: takes no arguments"));
+            return Fixnum.Make(System.Threading.Interlocked.Read(ref Runtime.CallOutPlanHits));
+        }, "%DOTNET-CALL-OUT-PLAN-HITS", 0));
+
+        // dotcl::%dotnet-bound-plan-hits: how many calls of a params / optional-parameter method used the
+        // bound plan kept for their argument types instead of the binder.
+        RegisterDotcl("%DOTNET-BOUND-PLAN-HITS", new LispFunction(args => {
+            if (args.Length != 0)
+                throw new LispErrorException(new LispProgramError(
+                    "%DOTNET-BOUND-PLAN-HITS: takes no arguments"));
+            return Fixnum.Make(System.Threading.Interlocked.Read(ref Runtime.BoundPlanHits));
+        }, "%DOTNET-BOUND-PLAN-HITS", 0));
+
+        // dotcl::%dotnet-property-indexer-hits: how many property-with-arguments calls (match.Groups[1]) indexed
+        // the property's value directly, without a failed method lookup first.
+        RegisterDotcl("%DOTNET-PROPERTY-INDEXER-HITS", new LispFunction(args => {
+            if (args.Length != 0)
+                throw new LispErrorException(new LispProgramError(
+                    "%DOTNET-PROPERTY-INDEXER-HITS: takes no arguments"));
+            return Fixnum.Make(System.Threading.Interlocked.Read(ref Runtime.PropertyIndexerHits));
+        }, "%DOTNET-PROPERTY-INDEXER-HITS", 0));
+
+        // dotcl::%dotnet-exact-arg-hits: how many string / fixnum arguments of plain dotnet:invoke / dotnet:static
+        // calls were converted by the exact class test instead of the general conversion switch.
+        RegisterDotcl("%DOTNET-EXACT-ARG-HITS", new LispFunction(args => {
+            if (args.Length != 0)
+                throw new LispErrorException(new LispProgramError(
+                    "%DOTNET-EXACT-ARG-HITS: takes no arguments"));
+            return Fixnum.Make(System.Threading.Interlocked.Read(ref Runtime.FastExactArgs));
+        }, "%DOTNET-EXACT-ARG-HITS", 0));
+
+        // dotcl::%dotnet-closed-extension-hits: how many extension-method calls (LINQ Select / Where / ToList ...) took the
+        // closed method and delegate an earlier call with the same receiver type and Lisp function had made.
+        RegisterDotcl("%DOTNET-CLOSED-EXTENSION-HITS", new LispFunction(args => {
+            if (args.Length != 0)
+                throw new LispErrorException(new LispProgramError(
+                    "%DOTNET-CLOSED-EXTENSION-HITS: takes no arguments"));
+            return Fixnum.Make(System.Threading.Interlocked.Read(ref Runtime.ClosedExtensionHits));
+        }, "%DOTNET-CLOSED-EXTENSION-HITS", 0));
+
+        // dotcl::%dotnet-fast-new-hits: how many dotnet:new calls of a constructor an earlier call had chosen were
+        // answered from the direct-mapped constructor table.
+        RegisterDotcl("%DOTNET-FAST-NEW-HITS", new LispFunction(args => {
+            if (args.Length != 0)
+                throw new LispErrorException(new LispProgramError(
+                    "%DOTNET-FAST-NEW-HITS: takes no arguments"));
+            return Fixnum.Make(System.Threading.Interlocked.Read(ref Runtime.FastNewHits));
+        }, "%DOTNET-FAST-NEW-HITS", 0));
+
+        // dotcl::%dotnet-general-invoke-calls: how many dotnet:invoke calls reached the general path (after the fast
+        // paths, the closed-extension table and the property indexer declined them).
+        RegisterDotcl("%DOTNET-GENERAL-INVOKE-CALLS", new LispFunction(args => {
+            if (args.Length != 0)
+                throw new LispErrorException(new LispProgramError(
+                    "%DOTNET-GENERAL-INVOKE-CALLS: takes no arguments"));
+            return Fixnum.Make(System.Threading.Interlocked.Read(ref Runtime.GeneralInvokeCalls));
+        }, "%DOTNET-GENERAL-INVOKE-CALLS", 0));
+
+        // dotcl::%dotnet-generic-enumerable-hits: how many calls of a generic method over IEnumerable<T> with a value-type
+        // array (Enumerable.Count(int[])) took the closed method an earlier call had made.
+        RegisterDotcl("%DOTNET-GENERIC-ENUMERABLE-HITS", new LispFunction(args => {
+            if (args.Length != 0)
+                throw new LispErrorException(new LispProgramError(
+                    "%DOTNET-GENERIC-ENUMERABLE-HITS: takes no arguments"));
+            return Fixnum.Make(System.Threading.Interlocked.Read(ref Runtime.GenericEnumerableHits));
+        }, "%DOTNET-GENERIC-ENUMERABLE-HITS", 0));
+
+#if DOTCL_EMIT
+        // dotcl::%ffi-string-arg-stats: (allocated . freed) -- string arguments of dotnet:%ffi-call copied to native memory
+        // for a pointer parameter, and how many of those copies have been freed after their call.
+        RegisterDotcl("%FFI-STRING-ARG-STATS", new LispFunction(args => {
+            if (args.Length != 0)
+                throw new LispErrorException(new LispProgramError(
+                    "%FFI-STRING-ARG-STATS: takes no arguments"));
+            return new Cons(Fixnum.Make(System.Threading.Interlocked.Read(ref NativeFFI.StringArgsAllocated)),
+                            Fixnum.Make(System.Threading.Interlocked.Read(ref NativeFFI.StringArgsFreed)));
+        }, "%FFI-STRING-ARG-STATS", 0));
+#endif
 
         // dotcl:alloc-report: print per-type allocation counters. Only non-zero
         // when the runtime was started with DOTCL_ALLOC_PROF=1.
@@ -3032,6 +3239,82 @@ public static class Startup
             return Nil.Instance;
         }, "ALLOC-STACKS", -1).WithArgCount(0, 1));
 
+        // dotcl:stream-direct-char-writes: how many WRITE-CHAR calls on a string output stream went straight to its
+        // builder (for tests; 0 for any other stream).
+        RegisterDotcl("STREAM-DIRECT-CHAR-WRITES", new LispFunction(args => {
+            return args[0] is LispStringOutputStream sso ? Fixnum.Make(sso.DirectCharWrites) : Fixnum.Make(0);
+        }, "STREAM-DIRECT-CHAR-WRITES", 1).WithArgCount(1, 1));
+
+        // dotcl:stream-multibyte-reads: how many READ-CHAR calls on a character file stream were answered by the
+        // multi-byte fast path (for tests; 0 for a stream that has none).
+        RegisterDotcl("STREAM-MULTIBYTE-READS", new LispFunction(args => {
+            return args[0] is LispFileStream { InputReader: ByteTrackingReader btr }
+                ? Fixnum.Make(btr.MultibyteFastHits) : Fixnum.Make(0);
+        }, "STREAM-MULTIBYTE-READS", 1).WithArgCount(1, 1));
+
+        // dotcl:stream-fast-reads: how many READ-CHAR / PEEK-CHAR calls on a character file stream took the plain
+        // ASCII path (for tests; 0 for a stream that has none).
+        RegisterDotcl("STREAM-FAST-READS", new LispFunction(args => {
+            return args[0] is LispFileStream { InputReader: ByteTrackingReader btr }
+                ? Fixnum.Make(btr.AsciiFastHits) : Fixnum.Make(0);
+        }, "STREAM-FAST-READS", 1).WithArgCount(1, 1));
+
+        // dotcl:stream-spanning-lines: READ-LINE calls on a character file stream that took the ASCII block path.
+        RegisterDotcl("STREAM-SPANNING-LINES", new LispFunction(args => {
+            return args[0] is LispFileStream { InputReader: ByteTrackingReader btr }
+                ? Fixnum.Make(btr.SpanLineHits) : Fixnum.Make(0);
+        }, "STREAM-SPANNING-LINES", 1).WithArgCount(1, 1));
+
+        // dotcl:stream-fast-writes: how many WRITE-CHAR / TERPRI calls on a character file stream took the plain
+        // path (for tests; 0 for a stream that has none).
+        RegisterDotcl("STREAM-FAST-WRITES", new LispFunction(args => {
+            return args[0] is LispFileStream { OutputWriter: ColumnStreamWriter csw }
+                ? Fixnum.Make(csw.PlainHits) : Fixnum.Make(0);
+        }, "STREAM-FAST-WRITES", 1).WithArgCount(1, 1));
+
+        // dotcl:stream-fd: the operating system file descriptor behind a file stream (ECL EXT:FILE-STREAM-FD,
+        // SBCL SB-SYS:FD-STREAM-FD): a fixnum on Unix, the OS handle value on Windows, NIL for a stream with no
+        // .NET FileStream under it or one that is closed.
+        RegisterDotcl("STREAM-FD", new LispFunction(args => StreamFd(args[0]), "STREAM-FD", 1).WithArgCount(1, 1),
+            "The operating system file descriptor of a file stream, or NIL when it has none or is closed.");
+
+        // dotcl:stream-flush-count: Flush calls on a character file stream's writer (for tests).
+        RegisterDotcl("STREAM-FLUSH-COUNT", new LispFunction(args => {
+            return args[0] is LispFileStream { OutputWriter: ColumnStreamWriter csw }
+                ? Fixnum.Make(csw.FlushCount) : Fixnum.Make(0);
+        }, "STREAM-FLUSH-COUNT", 1).WithArgCount(1, 1));
+
+        // dotcl:sym-front-collision-bytes: bytes per Startup.Sym call over two names that share a front-cache pair
+        // (for a test). Names are copies of "CAR" and "CDR" taken until their identity hashes pick the same pair.
+        RegisterDotcl("SYM-FRONT-COLLISION-BYTES", new LispFunction(args => {
+            string a = null!, b = null!;
+            for (int i = 0; i < 200000; i++)
+            {
+                var x = new string("CAR".ToCharArray());
+                var y = new string("CDR".ToCharArray());
+                if ((System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(x) & 4095)
+                    == (System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(y) & 4095))
+                { a = x; b = y; break; }
+            }
+            if (a == null) return Nil.Instance;
+            // Right answers first: both copies resolve to the symbols their names say, from either slot.
+            for (int i = 0; i < 50; i++)
+            {
+                if (!ReferenceEquals(Startup.Sym(a), Startup.Sym("CAR")) || !ReferenceEquals(Startup.Sym(b), Startup.Sym("CDR"))
+                    || !ReferenceEquals(Startup.Sym(a), Startup.Sym(a)))
+                    return Fixnum.Make(-1);
+            }
+#if NETSTANDARD2_0
+            return Nil.Instance;   // no per-thread allocation counter here
+#else
+            for (int i = 0; i < 100; i++) { Startup.Sym(a); Startup.Sym(b); }
+            long before = GC.GetAllocatedBytesForCurrentThread();
+            for (int i = 0; i < 10000; i++) { Startup.Sym(a); Startup.Sym(b); }
+            long bytes = GC.GetAllocatedBytesForCurrentThread() - before;
+            return Fixnum.Make(bytes);
+#endif
+        }, "SYM-FRONT-COLLISION-BYTES", 0).WithArgCount(0, 0));
+
         // dotcl:alloc-reset: zero all per-type counters.
         RegisterDotcl("ALLOC-RESET", new LispFunction(args => {
             Diagnostics.AllocCounter.Reset();
@@ -3058,12 +3341,25 @@ public static class Startup
                 w.WriteLine($"| {p,-9} | {s,10:F3} | {pct,3:F0} | {c,10:N0} |");
             }
             w.WriteLine($"| {"TOTAL",-9} | {total,10:F3} |    |            |");
+            var passes = Diagnostics.PassTimer.Snapshot();
+            if (passes.Count > 0)
+            {
+                double ptotal = 0;
+                foreach (var p in passes) ptotal += p.Excl;
+                w.WriteLine();
+                w.WriteLine("| compiler stage              |  calls | exclusive s |  % | inclusive s |  max ms |");
+                w.WriteLine("|-----------------------------|--------|-------------|----|-------------|---------|");
+                foreach (var p in passes)
+                    w.WriteLine($"| {p.Name,-27} | {p.Calls,6:N0} | {p.Excl,11:F3} | {(ptotal > 0 ? p.Excl * 100.0 / ptotal : 0),3:F0} | {p.Incl,11:F3} | {p.Max * 1000,7:F1} |");
+                w.WriteLine($"| {"TOTAL",-27} |        | {ptotal,11:F3} |    |             |         |");
+            }
             w.Flush();
             return Nil.Instance;
         }, "PHASE-REPORT", 0).WithArgCount(0, 0));
 
         RegisterDotcl("PHASE-RESET", new LispFunction(args => {
             Diagnostics.PhaseTimer.Reset();
+            Diagnostics.PassTimer.Reset();
             return Nil.Instance;
         }, "PHASE-RESET", 0).WithArgCount(0, 0));
 
@@ -3142,6 +3438,19 @@ public static class Startup
             return Emitter.TypedEntrySig.InvokeBoxed(fn, del, sig, rest);
         }, "DOTCL::%INVOKE-TYPED", -1));
 
+        // The compiler's exclusive-time stage profiler (see PassTimer): (%pass-time name thunk) runs THUNK,
+        // charging NAME; %pass-prof-enabled-p says whether DOTCL_PHASE_PROF=1 was set.
+        RegisterDotclInternal("%PASS-PROF-ENABLED-P", new LispFunction(args =>
+            Diagnostics.PassTimer.Enabled ? T.Instance : Nil.Instance, "DOTCL:%PASS-PROF-ENABLED-P", 0));
+        RegisterDotclInternal("%PASS-TIME", new LispFunction(args => {
+            if (args.Length != 2 || args[1] is not LispFunction thunk)
+                throw new LispErrorException(new LispProgramError(
+                    "DOTCL:%PASS-TIME: requires (name thunk)"));
+            if (!Diagnostics.PassTimer.Enabled) return thunk.Invoke0();
+            var name = args[0] is LispString ls ? ls.Value : args[0].ToString()!;
+            return Diagnostics.PassTimer.Time(name, () => thunk.Invoke0());
+        }, "DOTCL:%PASS-TIME", 2));
+
         RegisterDotclInternal("%PHASE-TIME", new LispFunction(args => {
             if (args.Length != 2 || args[1] is not LispFunction thunk)
                 throw new LispErrorException(new LispProgramError(
@@ -3170,8 +3479,14 @@ public static class Startup
             psi.RedirectStandardError = true;
             psi.UseShellExecute = false;
             psi.CreateNoWindow = true;
+            // (run-process exe args :input nil): the child's standard input is closed at
+            // once instead of inherited, so a child that reads it sees end of file.
+            var closeInput = args.Length >= 4 && args[2] is Symbol ks && ks.Name == "INPUT"
+                             && ReferenceEquals(args[3], Nil.Instance);
+            if (closeInput) psi.RedirectStandardInput = true;
             try {
                 using var proc = System.Diagnostics.Process.Start(psi)!;
+                if (closeInput) proc.StandardInput.Close();
                 // Read stdout and stderr concurrently to avoid pipe buffer deadlock
                 var stdoutTask = proc.StandardOutput.ReadToEndAsync();
                 var stderrTask = proc.StandardError.ReadToEndAsync();
@@ -3182,7 +3497,7 @@ public static class Startup
             } catch (System.Exception ex) {
                 return Runtime.List(new Fixnum(1), new LispString(ex.Message), new LispString(""));
             }
-        }).WithArgCount(1, 2);
+        }).WithKeyArgs(1, 2, false, "INPUT");
         RegisterDotcl("RUN-PROCESS", runProcess);
         RegisterDotcl("%RUN-PROCESS", runProcess); // backward-compat alias
 
@@ -3308,18 +3623,40 @@ public static class Startup
                 throw new LispErrorException(new LispTypeError("PROCESS-EXIT-CODE: not a process", args[0]));
             return p.Process.HasExited ? (LispObject)new Fixnum(p.Process.ExitCode) : Nil.Instance;
         }).WithArgCount(1, 1));
-        // process-kill: terminate the process (and its tree); returns NIL.
+        // process-kill: stop the process (and its tree); returns NIL. With no signal the process is
+        // asked to stop with SIGTERM (so it can clean up, and exits with 143 as under SBCL's
+        // UIOP:TERMINATE-PROCESS) and killed if it is still there 3 seconds later; Windows has no such
+        // signal and kills at once. A signal of :KILL or 9 kills at once; any other signal (a number, or
+        // :TERM :INT :HUP :QUIT) is sent to the process group as it is.
         RegisterDotcl("PROCESS-KILL", new LispFunction(args => {
             if (args[0] is not LispProcess p)
                 throw new LispErrorException(new LispTypeError("PROCESS-KILL: not a process", args[0]));
+            int? signal = null;
+            if (args.Length > 1 && args[1] is not Nil)
+            {
+                signal = args[1] switch
+                {
+                    Fixnum f => (int)f.Value,
+                    Symbol s => s.Name switch
+                    {
+                        "KILL" => 9, "TERM" => 15, "INT" => 2, "HUP" => 1, "QUIT" => 3,
+                        _ => throw new LispErrorException(new LispTypeError("PROCESS-KILL: unknown signal", args[1])),
+                    },
+                    _ => throw new LispErrorException(new LispTypeError("PROCESS-KILL: signal is a number or a keyword", args[1])),
+                };
+            }
             try
             {
                 if (!p.Process.HasExited)
-                    p.Process.Kill();
+                {
+                    if (signal == null) p.Process.Terminate();
+                    else if (signal == 9) p.Process.Kill();
+                    else p.Process.Signal(signal.Value);
+                }
             }
             catch { }
             return Nil.Instance;
-        }).WithArgCount(1, 1));
+        }).WithArgCount(1, 2));
 
         // precompiled-only toggle: when set, runtime code generation
         // (eval/compile, define-class, FFI) throws. Mirrors DotclHost.PrecompiledOnly.
@@ -3400,6 +3737,9 @@ public static class Startup
                  : Runtime.SetfNameTarget(args[0]) is Symbol t && t.IsSetfInlineProclaimed)
                     ? (LispObject)T.Instance : Nil.Instance,
                 "GLOBAL-INLINE-P", 1).WithArgCount(1, 1));
+        RegisterDotcl("FUNCTION-NAME",
+            new LispFunction(args => Runtime.FunctionNameOf(args[0]),
+                             "FUNCTION-NAME", 1).WithArgCount(1, 1));
         RegisterDotcl("FUNCTION-LAMBDA-LIST",
             new LispFunction(args => Runtime.FunctionLambdaList(args[0]),
                              "FUNCTION-LAMBDA-LIST", 1).WithArgCount(1, 1));
@@ -3773,14 +4113,33 @@ public static class Startup
             "(dotnet:make-ffi-callback fn arg-types ret-type) => pointer\nExpose the Lisp function FN as a native function pointer callable from C. ARG-TYPES\nis a list of type keywords, RET-TYPE a keyword or NIL for void.");
 #endif
         RegisterDotNet(DotNetPkg, "%FFI-CALL-PTR", new LispFunction(Runtime.FfiCallPtr, "DOTNET:%FFI-CALL-PTR", -1).WithArgCount(3, -1));
+#if DOTCL_EMIT
+        // (dotnet:%ffi-typed-stubs [on]): whether integer / pointer calls take the typed fast path; returns the setting.
+        RegisterDotNet(DotNetPkg, "%FFI-TYPED-STUBS", new LispFunction(a => {
+            if (a.Length > 0) NativeFFI.TypedStubs = a[0] is not Nil;
+            return NativeFFI.TypedStubs ? T.Instance : (LispObject)Nil.Instance;
+        }, "DOTNET:%FFI-TYPED-STUBS", -1).WithArgCount(0, 1));
+#else
+        RegisterDotNet(DotNetPkg, "%FFI-TYPED-STUBS", new LispFunction(a => (LispObject)Nil.Instance, "DOTNET:%FFI-TYPED-STUBS", -1).WithArgCount(0, 1));
+#endif
         RegisterDotNet(DotNetPkg, "ALLOC-MEM", new LispFunction(Runtime.AllocMem, "DOTNET:ALLOC-MEM", -1).WithArgCount(1, 1),
             "(dotnet:alloc-mem size) => pointer\nAllocate SIZE bytes of unmanaged memory and return a pointer. Free it with\ndotnet:free-mem.");
         RegisterDotNet(DotNetPkg, "FREE-MEM", new LispFunction(Runtime.FreeMem, "DOTNET:FREE-MEM", -1).WithArgCount(1, 1),
             "(dotnet:free-mem pointer) => nil\nFree unmanaged memory previously allocated with dotnet:alloc-mem.");
-        RegisterDotNet(DotNetPkg, "MEM-READ", new LispFunction(Runtime.MemRead, "DOTNET:MEM-READ", -1).WithArgCount(2, 3),
+        var memReadFn = new LispFunction(Runtime.MemRead, "DOTNET:MEM-READ", -1).WithArgCount(2, 3);
+        memReadFn.SetDirectDelegate((Func<LispObject, LispObject, LispObject>)Runtime.MemRead2);
+        memReadFn.SetDirectDelegate((Func<LispObject, LispObject, LispObject, LispObject>)Runtime.MemRead3);
+        RegisterDotNet(DotNetPkg, "MEM-READ", memReadFn,
             "(dotnet:mem-read type pointer &optional offset) => value\nRead a value of TYPE (e.g. :int, :double, :pointer, \"int\") from unmanaged memory\nat POINTER plus optional OFFSET bytes. TYPE comes first, as it does in\ndotnet:mem-write.");
-        RegisterDotNet(DotNetPkg, "MEM-WRITE", new LispFunction(Runtime.MemWrite, "DOTNET:MEM-WRITE", -1).WithArgCount(3, 4),
+        var memWriteFn = new LispFunction(Runtime.MemWrite, "DOTNET:MEM-WRITE", -1).WithArgCount(3, 4);
+        memWriteFn.SetDirectDelegate((Func<LispObject, LispObject, LispObject, LispObject>)Runtime.MemWrite3);
+        memWriteFn.SetDirectDelegate((Func<LispObject, LispObject, LispObject, LispObject, LispObject>)Runtime.MemWrite4);
+        RegisterDotNet(DotNetPkg, "MEM-WRITE", memWriteFn,
             "(dotnet:mem-write value type pointer &optional offset) => value\nWrite VALUE as TYPE into unmanaged memory at POINTER plus optional OFFSET bytes.");
+        RegisterDotNet(DotNetPkg, "MEM-READ-UTF8", new LispFunction(Runtime.MemReadUtf8, "DOTNET:MEM-READ-UTF8", -1).WithArgCount(1, 2),
+            "(dotnet:mem-read-utf8 pointer &optional count) => string, byte-count\nDecode COUNT bytes of UTF-8 at POINTER (up to the first zero byte when COUNT is\nomitted) into a string. NIL when the bytes are not valid UTF-8 or name a character\noutside the BMP.");
+        RegisterDotNet(DotNetPkg, "ALLOC-UTF8", new LispFunction(Runtime.AllocUtf8, "DOTNET:ALLOC-UTF8", -1).WithArgCount(1, 1),
+            "(dotnet:alloc-utf8 string) => pointer, size\nAllocate a zero-terminated UTF-8 copy of STRING like dotnet:alloc-mem (free it with\ndotnet:free-mem). SIZE counts the zero byte. NIL when STRING holds a character outside the BMP or is not a plain string.");
         RegisterDotNet(DotNetPkg, "TYPE-SIZE", new LispFunction(Runtime.TypeSize, "DOTNET:TYPE-SIZE", -1).WithArgCount(1, 1),
             "(dotnet:type-size type) => bytes\nReturn the marshalled size in bytes of TYPE (cf. C sizeof).");
         RegisterDotNet(DotNetPkg, "TYPE-ALIGN", new LispFunction(Runtime.TypeAlign, "DOTNET:TYPE-ALIGN", -1).WithArgCount(1, 1),

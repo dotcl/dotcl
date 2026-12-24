@@ -36,6 +36,7 @@ public static partial class Runtime
     private static bool TrySmallRational(LispObject a, LispObject b, char op, out LispObject result)
     {
         result = null!;
+        if (a is Number sa && b is Number sb) { var fast = SmallRational.Op(sa, sb, op); if (fast != null) { result = fast; return true; } }
         if (!SmallRationalParts(a, out long n1, out long d1) || !SmallRationalParts(b, out long n2, out long d2))
             return false;
         long n, d;
@@ -142,6 +143,7 @@ public static partial class Runtime
     {
         if (a is Fixnum fa)
             return Bignum.MakeInteger(new System.Numerics.BigInteger(fa.Value) + 1);
+        if (a is Ratio { IsSmall: true } sr && sr.NumL <= long.MaxValue - sr.DenL) return Ratio.MakeSmall(sr.NumL + sr.DenL, sr.DenL);
         if (a is Ratio r) return Ratio.MakeReduced(r.Numerator + r.Denominator, r.Denominator);
         return Arithmetic.Add(AsNumber("+", a), Fixnum.Make(1));
     }
@@ -159,6 +161,7 @@ public static partial class Runtime
     {
         if (a is Fixnum fa)
             return Bignum.MakeInteger(new System.Numerics.BigInteger(fa.Value) - 1);
+        if (a is Ratio { IsSmall: true } sr && sr.NumL >= long.MinValue + sr.DenL) return Ratio.MakeSmall(sr.NumL - sr.DenL, sr.DenL);
         if (a is Ratio r) return Ratio.MakeReduced(r.Numerator - r.Denominator, r.Denominator);
         return Arithmetic.Subtract(AsNumber("-", a), Fixnum.Make(1));
     }
@@ -378,6 +381,32 @@ public static partial class Runtime
         return r;
     }
 
+
+    /// <summary>A + B for a raw double A and an object B, as a raw double: a double-float or a
+    /// fixnum of at most 2^53 in magnitude is added without boxing; anything else takes the generic
+    /// Add and the checked unbox (a non-double result is the declaration's type error).</summary>
+    public static double AddDoubleObj(double a, LispObject b)
+    {
+        if (b is DoubleFloat d) return a + d.Value;
+        if (b is Fixnum f && f.Value >= -(1L << 53) && f.Value <= (1L << 53)) return a + (double)f.Value;
+        return UnboxDoubleChecked(Add(new DoubleFloat(a), b));
+    }
+
+    /// <summary>A - B, see AddDoubleObj.</summary>
+    public static double SubtractDoubleObj(double a, LispObject b)
+    {
+        if (b is DoubleFloat d) return a - d.Value;
+        if (b is Fixnum f && f.Value >= -(1L << 53) && f.Value <= (1L << 53)) return a - (double)f.Value;
+        return UnboxDoubleChecked(Subtract(new DoubleFloat(a), b));
+    }
+
+    /// <summary>A * B, see AddDoubleObj.</summary>
+    public static double MultiplyDoubleObj(double a, LispObject b)
+    {
+        if (b is DoubleFloat d) return a * d.Value;
+        if (b is Fixnum f && f.Value >= -(1L << 53) && f.Value <= (1L << 53)) return a * (double)f.Value;
+        return UnboxDoubleChecked(Multiply(new DoubleFloat(a), b));
+    }
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static long AddFixnumChecked(long a, long b)
     {
@@ -522,7 +551,8 @@ public static partial class Runtime
             return new SingleFloat(sfa.Value / sfb.Value);
         if ((a is DoubleFloat || b is DoubleFloat)
             && a is Number na && b is Number nb && na is not LispComplex && nb is not LispComplex)
-            return new DoubleFloat(Arithmetic.ToDouble(na) / Arithmetic.ToDouble(nb));
+            // A rational too large for a double is an error, as in every other mixed operation, not an infinity.
+            return new DoubleFloat(Arithmetic.ToDoubleChecked(na, "/") / Arithmetic.ToDoubleChecked(nb, "/"));
         return DivideSlow(a, b);
     }
 
@@ -552,6 +582,16 @@ public static partial class Runtime
     /// carries them.
     /// </summary>
     [MethodImpl(MethodImplOptions.NoInlining)]
+    /// <summary>A finite double RESULT too large for the single-float it is about to become, of an operation
+    /// whose argument was a bignum or a ratio (so its float contagion is single-float): FLOATING-POINT-OVERFLOW,
+    /// not the infinity the narrowing would make. LIKE is the argument that decides the format.</summary>
+    internal static void CheckSingleResult(double r, LispObject operand, string op, LispObject like)
+    {
+        if (like is DoubleFloat || double.IsInfinity(r) || double.IsNaN(r)) return;
+        if ((operand is Bignum || operand is Ratio) && System.Math.Abs(r) > float.MaxValue)
+            throw FloatingPointOverflow(op, operand);
+    }
+
     internal static LispErrorException FloatingPointOverflow(string operation, params LispObject[] operands)
     {
         var op = Startup.Sym(operation);
@@ -726,6 +766,7 @@ public static partial class Runtime
     {
         if (a is Fixnum fa && b is Fixnum fb)
             return fa.Value > fb.Value ? T.Instance : Nil.Instance;
+        if (TryCompareBignum(a, b, out int vc)) return vc > 0 ? T.Instance : Nil.Instance;
         if (a is DoubleFloat da)
         {
             if (b is DoubleFloat db) return da.Value > db.Value ? T.Instance : Nil.Instance;
@@ -744,6 +785,7 @@ public static partial class Runtime
     {
         if (a is Fixnum fa && b is Fixnum fb)
             return fa.Value < fb.Value ? T.Instance : Nil.Instance;
+        if (TryCompareBignum(a, b, out int vc)) return vc < 0 ? T.Instance : Nil.Instance;
         if (a is DoubleFloat da)
         {
             if (b is DoubleFloat db) return da.Value < db.Value ? T.Instance : Nil.Instance;
@@ -839,6 +881,7 @@ public static partial class Runtime
     {
         if (a is Fixnum fa && b is Fixnum fb)
             return fa.Value >= fb.Value ? T.Instance : Nil.Instance;
+        if (TryCompareBignum(a, b, out int vc)) return vc >= 0 ? T.Instance : Nil.Instance;
         if (a is DoubleFloat da && b is DoubleFloat db)
             return da.Value >= db.Value ? T.Instance : Nil.Instance;
         { var na = AsReal(">=", a); var nb = AsReal(">=", b);
@@ -849,6 +892,7 @@ public static partial class Runtime
     {
         if (a is Fixnum fa && b is Fixnum fb)
             return fa.Value <= fb.Value ? T.Instance : Nil.Instance;
+        if (TryCompareBignum(a, b, out int vc)) return vc <= 0 ? T.Instance : Nil.Instance;
         if (a is DoubleFloat da && b is DoubleFloat db)
             return da.Value <= db.Value ? T.Instance : Nil.Instance;
         { var na = AsReal("<=", a); var nb = AsReal("<=", b);
@@ -859,6 +903,7 @@ public static partial class Runtime
     {
         if (a is Fixnum fa && b is Fixnum fb)
             return fa.Value == fb.Value ? T.Instance : Nil.Instance;
+        if (TryCompareBignum(a, b, out int vc)) return vc == 0 ? T.Instance : Nil.Instance;
         if (a is DoubleFloat da && b is DoubleFloat db)
             return da.Value == db.Value ? T.Instance : Nil.Instance;
         return Arithmetic.IsNumericEqual(AsNumber("=", a), AsNumber("=", b)) ? T.Instance : Nil.Instance;
@@ -883,12 +928,16 @@ public static partial class Runtime
     /// unordered pair, which is what the general path's EitherNaN guard produces.
     /// </summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    /// <summary>Both operands as doubles when each is a float, or one is a float and the other a fixnum of magnitude
+    /// at most 2^53 (which a double holds exactly, so the comparison of the doubles is the comparison of the numbers,
+    /// as CL 12.1.4.1 asks, and a NaN is unordered as before). A single float widens exactly.</summary>
     private static bool BothFloats(LispObject a, LispObject b, out double x, out double y)
     {
         if (a is DoubleFloat da)
         {
             x = da.Value;
             if (b is DoubleFloat db) { y = db.Value; return true; }
+            if (b is Fixnum fb && SmallFixnum(fb.Value)) { y = (double)fb.Value; return true; }
             if (b is SingleFloat sb) { y = sb.Value; return true; }
             y = 0.0; return false;
         }
@@ -897,15 +946,47 @@ public static partial class Runtime
             x = sa.Value;
             if (b is DoubleFloat db2) { y = db2.Value; return true; }
             if (b is SingleFloat sb2) { y = sb2.Value; return true; }
+            if (b is Fixnum fb2 && SmallFixnum(fb2.Value)) { y = (double)fb2.Value; return true; }
             y = 0.0; return false;
+        }
+        if (a is Fixnum fa && SmallFixnum(fa.Value))
+        {
+            x = (double)fa.Value;
+            if (b is DoubleFloat db3) { y = db3.Value; return true; }
+            if (b is SingleFloat sb3) { y = sb3.Value; return true; }
         }
         x = y = 0.0; return false;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool SmallFixnum(long v) => (ulong)(v + (1L << 53)) <= (ulong)(1L << 54);
+
+    /// <summary>The order of two integers when at least one is a bignum (a bignum is always outside
+    /// the fixnum range, so against a fixnum its sign decides); false when either is not an integer.</summary>
+    private static bool TryCompareBignum(LispObject a, LispObject b, out int c)
+    {
+        if (a is Bignum ba)
+        {
+            if (b is Bignum bb) { c = ba.Value.CompareTo(bb.Value); return true; }
+            if (b is Fixnum) { c = ba.Value.Sign; return true; }
+        }
+        else if (a is Fixnum && b is Bignum bb2) { c = -bb2.Value.Sign; return true; }
+        c = 0;
+        return false;
+    }
+
+    /// <summary>The bool of the comparison for a test position. A pair of fixnums is a compare with no call (the JIT
+    /// inlines this entry into the compiled code); everything else is IsTrueGtSlow.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool IsTrueGt(LispObject a, LispObject b)
+        => a is Fixnum fa && b is Fixnum fb ? fa.Value > fb.Value : IsTrueGtSlow(a, b);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool IsTrueGtSlow(LispObject a, LispObject b)
     {
         if (a is Fixnum fa && b is Fixnum fb) return fa.Value > fb.Value;
         if (BothFloats(a, b, out double fx, out double fy)) return fx > fy;
+        if (TryCompareBignum(a, b, out int bc)) return bc > 0;
         { var na = AsReal(">", a); var nb = AsReal(">", b);
           return !Arithmetic.EitherNaN(na, nb) && Arithmetic.Compare(na, nb) > 0; }
     }
@@ -922,34 +1003,66 @@ public static partial class Runtime
     public static bool IsTrueNumEqLO(long a, LispObject b) => b is Fixnum fb ? a == fb.Value : IsTrueNumEq(Fixnum.Make(a), b);
     public static bool IsTrueNumEqOL(LispObject a, long b) => a is Fixnum fa ? fa.Value == b : IsTrueNumEq(a, Fixnum.Make(b));
 
+    /// <summary>The bool of the comparison for a test position. A pair of fixnums is a compare with no call (the JIT
+    /// inlines this entry into the compiled code); everything else is IsTrueLtSlow.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool IsTrueLt(LispObject a, LispObject b)
+        => a is Fixnum fa && b is Fixnum fb ? fa.Value < fb.Value : IsTrueLtSlow(a, b);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool IsTrueLtSlow(LispObject a, LispObject b)
     {
         if (a is Fixnum fa && b is Fixnum fb) return fa.Value < fb.Value;
         if (BothFloats(a, b, out double fx, out double fy)) return fx < fy;
+        if (TryCompareBignum(a, b, out int bc)) return bc < 0;
         { var na = AsReal("<", a); var nb = AsReal("<", b);
           return !Arithmetic.EitherNaN(na, nb) && Arithmetic.Compare(na, nb) < 0; }
     }
 
+    /// <summary>The bool of the comparison for a test position. A pair of fixnums is a compare with no call (the JIT
+    /// inlines this entry into the compiled code); everything else is IsTrueGeSlow.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool IsTrueGe(LispObject a, LispObject b)
+        => a is Fixnum fa && b is Fixnum fb ? fa.Value >= fb.Value : IsTrueGeSlow(a, b);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool IsTrueGeSlow(LispObject a, LispObject b)
     {
         if (a is Fixnum fa && b is Fixnum fb) return fa.Value >= fb.Value;
         if (BothFloats(a, b, out double fx, out double fy)) return fx >= fy;
+        if (TryCompareBignum(a, b, out int bc)) return bc >= 0;
         { var na = AsReal(">=", a); var nb = AsReal(">=", b);
           return !Arithmetic.EitherNaN(na, nb) && Arithmetic.Compare(na, nb) >= 0; }
     }
 
+    /// <summary>The bool of the comparison for a test position. A pair of fixnums is a compare with no call (the JIT
+    /// inlines this entry into the compiled code); everything else is IsTrueLeSlow.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool IsTrueLe(LispObject a, LispObject b)
+        => a is Fixnum fa && b is Fixnum fb ? fa.Value <= fb.Value : IsTrueLeSlow(a, b);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool IsTrueLeSlow(LispObject a, LispObject b)
     {
         if (a is Fixnum fa && b is Fixnum fb) return fa.Value <= fb.Value;
         if (BothFloats(a, b, out double fx, out double fy)) return fx <= fy;
+        if (TryCompareBignum(a, b, out int bc)) return bc <= 0;
         { var na = AsReal("<=", a); var nb = AsReal("<=", b);
           return !Arithmetic.EitherNaN(na, nb) && Arithmetic.Compare(na, nb) <= 0; }
     }
 
+    /// <summary>The bool of the comparison for a test position. A pair of fixnums is a compare with no call (the JIT
+    /// inlines this entry into the compiled code); everything else is IsTrueNumEqSlow.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static bool IsTrueNumEq(LispObject a, LispObject b)
+        => a is Fixnum fa && b is Fixnum fb ? fa.Value == fb.Value : IsTrueNumEqSlow(a, b);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool IsTrueNumEqSlow(LispObject a, LispObject b)
     {
         if (a is Fixnum fa && b is Fixnum fb) return fa.Value == fb.Value;
         if (BothFloats(a, b, out double fx, out double fy)) return fx == fy;
+        if (TryCompareBignum(a, b, out int ec)) return ec == 0;
         return Arithmetic.IsNumericEqual(AsNumber("=", a), AsNumber("=", b));
     }
 
@@ -984,10 +1097,30 @@ public static partial class Runtime
         return Arithmetic.IsNumericEqual(AsNumber("ZEROP", a), Fixnum.Make(0));
     }
 
+    /// <summary>(EVENP A) as a bool for a test position: an integer is even or not, anything else is the TYPE-ERROR
+    /// EVENP signals. The fixnum case is a low-bit test with no call.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool IsTrueEvenp(LispObject a)
+        => a is Fixnum f ? (f.Value & 1L) == 0 : IsEvenNonFixnum(a);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool IsTrueOddp(LispObject a)
+        => a is Fixnum f ? (f.Value & 1L) != 0 : !IsEvenNonFixnum(a);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static bool IsEvenNonFixnum(LispObject a)
+    {
+        a = Primary(a);
+        if (a is Fixnum f) return (f.Value & 1L) == 0;
+        if (a is Bignum b) return b.Value.IsEven;
+        throw new LispErrorException(new LispTypeError("not an integer", a, Startup.Sym("INTEGER")));
+    }
+
     public static bool IsTrueMinusp(LispObject a)
     {
         a = Primary(a);
         if (a is Fixnum fa) return fa.Value < 0;
+        if (a is Bignum bgm) return bgm.Value.Sign < 0;
         if (a is DoubleFloat da) return da.Value < 0.0;
         { var na = AsReal("MINUSP", a);
           return !Arithmetic.EitherNaN(na, na) && Arithmetic.Compare(na, Fixnum.Make(0)) < 0; }
@@ -997,6 +1130,7 @@ public static partial class Runtime
     {
         a = Primary(a);
         if (a is Fixnum fa) return fa.Value > 0;
+        if (a is Bignum bgp) return bgp.Value.Sign > 0;
         if (a is DoubleFloat da) return da.Value > 0.0;
         { var na = AsReal("PLUSP", a);
           return !Arithmetic.EitherNaN(na, na) && Arithmetic.Compare(na, Fixnum.Make(0)) > 0; }
@@ -1006,18 +1140,32 @@ public static partial class Runtime
 
     public static bool IsTrueEq(LispObject a, LispObject b) => IsEqRef(a, b);
 
+    // The commonest answers are inline at the call site: the same object, two fixnums, two characters. Anything
+    // else (a multiple-values carrier to unwrap, floats, bignums ...) is IsTrueEqlSlow.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     public static bool IsTrueEql(LispObject a, LispObject b)
+    {
+        if (ReferenceEquals(a, b)) return true;
+        if (a is Fixnum fa0 && b is Fixnum fb0) return fa0.Value == fb0.Value;
+        if (a is LispChar ca0 && b is LispChar cb0) return ca0.Value == cb0.Value;
+        return IsTrueEqlSlow(a, b);
+    }
+
+    private static bool IsTrueEqlSlow(LispObject a, LispObject b)
     {
         a = Primary(a); b = Primary(b);
         if (ReferenceEquals(a, b)) return true;
-        if (a is Fixnum fa && b is Fixnum fb) return fa.Value == fb.Value;
+        // Fixnums and characters, the commonest operands, are settled here with one type test of A and one
+        // of B: a value of either type is eql only to one of the same type (the tests below were all tried,
+        // in turn, before the character arm was reached).
+        if (a is Fixnum fa) return b is Fixnum fb && fa.Value == fb.Value;
+        if (a is LispChar ca) return b is LispChar cb && ca.Value == cb.Value;
         // eql compares floats by bit representation (CLHS): finer than =, (eql 0.0 -0.0)=NIL,
         // bit-identical NaNs are eql=T. Value compare (==) would give NaN!=NaN, 0.0==-0.0; a mismatch.
         if (a is DoubleFloat da && b is DoubleFloat db)
             return BitConverter.DoubleToInt64Bits(da.Value) == BitConverter.DoubleToInt64Bits(db.Value);
         if (a is SingleFloat sa && b is SingleFloat sb)
             return Compat.SingleToInt32Bits(sa.Value) == Compat.SingleToInt32Bits(sb.Value);
-        if (a is LispChar ca && b is LispChar cb) return ca.Value == cb.Value;
         if (a is LispSimdPack pa && b is LispSimdPack pb) return pa.SameBits(pb);
         if (a is Bignum ba && b is Bignum bb) return ba.Value == bb.Value;
         if (a is Ratio ra && b is Ratio rb) return ra.Numerator == rb.Numerator && ra.Denominator == rb.Denominator;
@@ -1435,6 +1583,20 @@ public static partial class Runtime
                 // Power must fit in int for BigInteger.Pow
                 if (bigPow <= int.MaxValue)
                 {
+                    // A power of two is a shift: BigInteger.Pow squares the base, which for 2 ** 100000000 took
+                    // 83 s where the shift takes 2 ms.
+                    var magnitude = System.Numerics.BigInteger.Abs(bigBase);
+                    if ((magnitude & (magnitude - 1)).IsZero)
+                    {
+                        long k = (long)(magnitude.GetBitLength() - 1);
+                        long bits = k * (long)bigPow;
+                        if (bits > int.MaxValue - 64)
+                            throw new LispErrorException(new LispStorageCondition("EXPT: the result is too large to represent"));
+                        System.Numerics.BigInteger shifted;
+                        try { shifted = System.Numerics.BigInteger.One << (int)bits; }
+                        catch (OverflowException) { throw new LispErrorException(new LispStorageCondition("EXPT: the result is too large to represent")); }
+                        return MakeInteger(bigBase.Sign < 0 && !bigPow.IsEven ? -shifted : shifted);
+                    }
                     var result = System.Numerics.BigInteger.Pow(bigBase, (int)bigPow);
                     return MakeInteger(result);
                 }
@@ -1497,6 +1659,11 @@ public static partial class Runtime
             return Arithmetic.FromSystemComplex(System.Numerics.Complex.Pow(bc, pc), like);
         }
         double result_d = Math.Pow(bd, pd);
+        if (resultIsSingle)
+        {
+            var rationalOperand = AsNumber("EXPT", baseObj) is Bignum or Ratio ? AsNumber("EXPT", baseObj) : AsNumber("EXPT", power);
+            CheckSingleResult(result_d, rationalOperand, "EXPT", Nil.Instance);
+        }
 
         // An overflow, or a zero base with a negative power, gives the IEEE
         // infinity; ExptChecked, which (safety 3) code calls, signals.
@@ -1527,6 +1694,31 @@ public static partial class Runtime
     /// <summary>SIGNUM of an int64, as the raw int64 the compiler's fixnum lane wants.</summary>
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static long SignumFixnumL(long a) => a > 0 ? 1 : (a < 0 ? -1 : 0);
+
+    /// <summary>LOGCOUNT of an int64: the 1 bits of a non-negative one, the 0 bits of a negative one.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static long LogcountFixnumL(long a) => Compat.PopCount((ulong)(a < 0 ? ~a : a));
+
+    /// <summary>INTEGER-LENGTH of an int64.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static long IntegerLengthFixnumL(long a)
+        => 64 - Compat.LeadingZeroCount((ulong)(a < 0 ? ~a : a));
+
+    /// <summary>INTEGER-LENGTH of the unsigned word whose bits are A.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static long IntegerLengthU64L(long a) => 64 - Compat.LeadingZeroCount((ulong)a);
+
+    /// <summary>LOGCOUNT of the unsigned word whose bits are A.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static long LogcountU64L(long a) => Compat.PopCount((ulong)a);
+
+    /// <summary>GCD of two int64s, neither the most negative one (the caller's ranges say so).</summary>
+    public static long GcdFixnumL(long a, long b)
+    {
+        a = a < 0 ? -a : a; b = b < 0 ? -b : b;
+        while (b != 0) { long t = a % b; a = b; b = t; }
+        return a;
+    }
 
     /// <summary>ISQRT of a non-negative int64.</summary>
     public static long IsqrtFixnumL(long n)
@@ -1563,20 +1755,59 @@ public static partial class Runtime
     /// fixnum path, where the destination is an int64: the one quotient that
     /// does not fit (most-negative / -1) throws OverflowException, as the other
     /// checked int64 operations do.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static long FloorFixnumL(long a, long b)
     {
         if (b == 0) throw QuotientByZero(a);
+        // Both below 2^32 and non-negative: FLOOR is the unsigned 32-bit quotient (a 64-bit divide is several times
+        // slower on x64), and with a constant divisor the JIT turns it into a multiplication.
+        if ((ulong)(a | b) <= uint.MaxValue) return (uint)a / (uint)b;
         if (b == -1) return checked(-a);
         long q = Math.DivRem(a, b, out long r);
         if (r != 0 && ((r ^ b) < 0)) q--;
         return q;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static long TruncateFixnumL(long a, long b)
     {
         if (b == 0) throw QuotientByZero(a);
+        if ((ulong)(a | b) <= uint.MaxValue) return (uint)a / (uint)b;
         return b == -1 ? checked(-a) : a / b;
     }
+
+    /// <summary>Raw int64 CEILING quotient, as FloorFixnumL: the one that does not fit (most-negative / -1) throws
+    /// OverflowException.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static long CeilingFixnumL(long a, long b)
+    {
+        if (b == 0) throw QuotientByZero(a);
+        if ((ulong)(a | b) <= uint.MaxValue) { uint ua = (uint)a, ub = (uint)b; uint uq = ua / ub; return (ua != uq * ub) ? (long)uq + 1 : uq; }
+        if (b == -1) return checked(-a);
+        long q = Math.DivRem(a, b, out long r);
+        if (r != 0 && ((r ^ b) >= 0)) q++;
+        return q;
+    }
+
+    /// <summary>Raw int64 ROUND quotient (to even on a tie), as FloorFixnumL.</summary>
+    public static long RoundFixnumL(long a, long b)
+    {
+        if (b == 0) throw QuotientByZero(a);
+        if (b == -1) return checked(-a);
+        long q = Math.DivRem(a, b, out long r);
+        if (r != 0)
+        {
+            ulong ab = b == long.MinValue ? 1UL << 63 : (ulong)Math.Abs(b);
+            ulong twice = (ulong)Math.Abs(r) * 2;
+            if (twice > ab || (twice == ab && (q & 1) != 0)) q += ((r < 0) != (b < 0)) ? -1 : 1;
+        }
+        return q;
+    }
+
+    /// <summary>The primary value of (ROUND A B) for fixnum operands, boxed. Promotes the one overflowing quotient.</summary>
+    public static LispObject RoundFixnumBoxed(long a, long b) =>
+        b == -1 && a == long.MinValue ? Bignum.MakeInteger(-(System.Numerics.BigInteger)a)
+        : Fixnum.Make(RoundFixnumL(a, b));
 
     /// <summary>The primary value of (FLOOR A B) / (TRUNCATE A B) for fixnum
     /// operands, boxed. Promotes the one overflowing quotient to a bignum.</summary>
@@ -1738,8 +1969,35 @@ public static partial class Runtime
     {
         if (a is Fixnum pfa && b is Fixnum pfb) return FloorFixnumBoxed(pfa.Value, pfb.Value);
         if (FloatQuotientByOne(a, b, 0, out var fq)) return fq;
+        if ((a is Ratio || b is Ratio) && SmallRational.TryDivide(a, b, 0, false, out var sqp, out _)) return sqp;
         var (q, r) = FloorParts(a, b);
         return MultipleValues.Values2Primary(q, r);
+    }
+    // The four rounding operations at the tail of a body whose caller passed a value mode (see
+    // MultipleValues.TakeMode): PRIMARY returns the quotient alone, a capture publishes both values.
+    public static LispObject FloorOpMode(LispObject a, LispObject b, int mode)
+    {
+        if (mode == MultipleValues.ModePrimary) return FloorOpPrimary(a, b);
+        var (q, r) = FloorParts(a, b);
+        return MultipleValues.Values2Mode(q, r, mode);
+    }
+    public static LispObject TruncateOpMode(LispObject a, LispObject b, int mode)
+    {
+        if (mode == MultipleValues.ModePrimary) return TruncateOpPrimary(a, b);
+        var (q, r) = TruncateParts(a, b);
+        return MultipleValues.Values2Mode(q, r, mode);
+    }
+    public static LispObject CeilingOpMode(LispObject a, LispObject b, int mode)
+    {
+        if (mode == MultipleValues.ModePrimary) return CeilingOpPrimary(a, b);
+        var (q, r) = CeilingParts(a, b);
+        return MultipleValues.Values2Mode(q, r, mode);
+    }
+    public static LispObject RoundOpMode(LispObject a, LispObject b, int mode)
+    {
+        if (mode == MultipleValues.ModePrimary) return RoundOpPrimary(a, b);
+        var (q, r) = RoundParts(a, b);
+        return MultipleValues.Values2Mode(q, r, mode);
     }
     public static LispObject FloorOpPair(LispObject a, LispObject b)
     {
@@ -1770,6 +2028,7 @@ public static partial class Runtime
     {
         if (a is Fixnum pfa && b is Fixnum pfb) return TruncateFixnumBoxed(pfa.Value, pfb.Value);
         if (FloatQuotientByOne(a, b, 1, out var fq)) return fq;
+        if ((a is Ratio || b is Ratio) && SmallRational.TryDivide(a, b, 1, false, out var sqp, out _)) return sqp;
         var (q, r) = TruncateParts(a, b);
         return MultipleValues.Values2Primary(q, r);
     }
@@ -1788,6 +2047,7 @@ public static partial class Runtime
     {
         if (a is Fixnum pfa && b is Fixnum pfb) return CeilingFixnumBoxed(pfa.Value, pfb.Value);
         if (FloatQuotientByOne(a, b, 2, out var fq)) return fq;
+        if ((a is Ratio || b is Ratio) && SmallRational.TryDivide(a, b, 2, false, out var sqp, out _)) return sqp;
         var (q, r) = CeilingParts(a, b);
         return MultipleValues.Values2Primary(q, r);
     }
@@ -1806,6 +2066,7 @@ public static partial class Runtime
         if (a is Fixnum pfa && b is Fixnum pfb && TryRoundLong(pfa.Value, pfb.Value, out long pq, out _))
             return Fixnum.Make(pq);
         if (FloatQuotientByOne(a, b, 3, out var fq)) return fq;
+        if ((a is Ratio || b is Ratio) && SmallRational.TryDivide(a, b, 3, false, out var sqp, out _)) return sqp;
         var (q, r) = RoundParts(a, b);
         return MultipleValues.Values2Primary(q, r);
     }
@@ -1828,6 +2089,37 @@ public static partial class Runtime
         double.IsInfinity(t) || double.IsNaN(t)
             ? Arithmetic.Truncate(new DoubleFloat(t), Fixnum.Make(1)).quotient
             : Arithmetic.FloatToInteger(t);
+
+    // Two-argument double rounding with the generic entries for non-finite quotients.
+    private static LispObject FloatQuotientD(double a, double b, int mode)
+    {
+        double div = a / b;
+        if (double.IsNaN(div) || double.IsInfinity(div))
+        {
+            var da = new DoubleFloat(a);
+            var db = new DoubleFloat(b);
+            return mode switch
+            {
+                0 => FloorParts(da, db).Q,
+                1 => TruncateParts(da, db).Q,
+                2 => CeilingParts(da, db).Q,
+                _ => RoundParts(da, db).Q,
+            };
+        }
+        double q = mode switch
+        {
+            0 => Math.Floor(div),
+            1 => Math.Truncate(div),
+            2 => Math.Ceiling(div),
+            _ => Math.Round(div, MidpointRounding.ToEven),
+        };
+        return Arithmetic.FloatToInteger(q);
+    }
+
+    public static LispObject FloorQuotientD(double a, double b) => FloatQuotientD(a, b, 0);
+    public static LispObject TruncateQuotientD(double a, double b) => FloatQuotientD(a, b, 1);
+    public static LispObject CeilingQuotientD(double a, double b) => FloatQuotientD(a, b, 2);
+    public static LispObject RoundQuotientD(double a, double b) => FloatQuotientD(a, b, 3);
 
     // FLOAT without and with a prototype, callable without an argument array.
     public static LispObject FloatDefault(LispObject x)
@@ -1879,10 +2171,20 @@ public static partial class Runtime
 
     // COMPLEX of one or two numbers, direct so no argument array is built.
     public static LispObject MakeComplex1(LispObject real) =>
-        Arithmetic.MakeComplexPublic(AsNumber("COMPLEX", real), Fixnum.Make(0));
+        Arithmetic.MakeComplexPublic(RealPartArg(real), Fixnum.Make(0));
 
     public static LispObject MakeComplex2(LispObject real, LispObject imag) =>
-        Arithmetic.MakeComplexPublic(AsNumber("COMPLEX", real), AsNumber("COMPLEX", imag));
+        Arithmetic.MakeComplexPublic(RealPartArg(real), RealPartArg(imag));
+
+    /// <summary>A part of a complex is a real (CLHS COMPLEX): a complex argument would make a complex
+    /// whose part is a complex.</summary>
+    internal static Number RealPartArg(LispObject x)
+    {
+        var n = AsNumber("COMPLEX", x);
+        if (n is LispComplex)
+            throw new LispErrorException(new LispTypeError("COMPLEX: the argument must be a real", x, Startup.Sym("REAL")));
+        return n;
+    }
 
     // Helper: extract integer value as BigInteger (handles Fixnum and Bignum)
     internal static System.Numerics.BigInteger GetBigInt(LispObject a) =>
@@ -1972,10 +2274,22 @@ public static partial class Runtime
         return Fixnum.Make(bits == 32 ? (long)(int)low : low);
     }
 
+    /// <summary>(LOGAND X MASK) for a literal MASK in [0, 2^62): the raw int64 of X's low bits. X is any integer; a
+    /// fixnum is masked as it is, a bignum by its two's complement bits, and anything else is the type error LOGAND
+    /// signals. The store of an encoder's code into an octet vector (see COMPILE-%AREF-SET-FORM) reads it.</summary>
+    public static long LogandMaskL(LispObject x, long mask)
+    {
+        if (x is Fixnum f) return f.Value & mask;
+        if (x is Bignum b) return (long)(b.Value & new System.Numerics.BigInteger(mask));
+        return ((Fixnum)Logand2(x, Fixnum.Make(mask))).Value;
+    }
+
     /// <summary>LDB with a byte specifier known only at run time: a fixnum
     /// field of a fixnum here, anything else by the Lisp definition.</summary>
     public static LispObject Ldb(LispObject spec, LispObject x)
     {
+        if (x is Bignum && spec is Cons bc && bc.Car is Fixnum bs && bs.Value >= 0 && bs.Value <= 62)
+            return LdbField(x, (int)bs.Value, bc.Cdr);
         if (spec is Cons c && c.Car is Fixnum s && c.Cdr is Fixnum p && x is Fixnum f
             && s.Value >= 0 && p.Value >= 0)
         {
@@ -1985,6 +2299,215 @@ public static partial class Runtime
         }
         return ((LispFunction)Startup.Sym("LDB").Function!).Invoke2(spec, x);
     }
+
+    /// <summary>(LDB (BYTE SIZE POS) X) with SIZE and POS known only at run time, and no byte specifier made:
+    /// a SIZE from 0 to 62 reads the field as LdbField does, anything else is the definition.</summary>
+    public static LispObject LdbSized(LispObject size, LispObject pos, LispObject x)
+    {
+        if (size is Fixnum s && s.Value >= 0 && s.Value <= 62)
+            return LdbField(x, (int)s.Value, pos);
+        // BYTE checks its arguments (non-negative integers) as the definition does
+        var spec = ((LispFunction)Startup.Sym("BYTE").Function!).Invoke2(size, pos);
+        return Ldb(spec, x);
+    }
+
+    /// <summary>(LDB (BYTE SIZE POS) X) for SIZE up to 62: the field of a fixnum by a shift and a mask, and of a
+    /// bignum by reading the bytes that hold it (two's complement, the sign extended past its end), where the
+    /// definition shifts the whole integer right and masks it, a bignum of the same size and a second one for
+    /// the mask. Anything else, a POS that is no non-negative fixnum, or a SIZE past 62, takes the definition.</summary>
+    public static LispObject LdbField(LispObject x, int size, LispObject pos)
+    {
+        if (pos is Fixnum pf && pf.Value >= 0 && size >= 0 && size <= 62)
+        {
+            long p = pf.Value;
+            ulong mask = (1UL << size) - 1;
+            if (x is Fixnum f)
+            {
+                long v = p >= 63 ? (f.Value < 0 ? -1 : 0) : f.Value >> (int)p;
+                return Fixnum.Make((long)((ulong)v & mask));
+            }
+            if (x is Bignum bn && p < int.MaxValue / 2)
+                return Fixnum.Make((long)(BigWindow(bn.Value, (int)p) & mask));
+        }
+        return LdbSlow(x, size, pos);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static LispObject LdbSlow(LispObject x, int size, LispObject pos)
+    {
+        // BYTE rejects a position that is no non-negative integer, which a bare (size . pos) would not.
+        // The definition of LDB, not Runtime.Ldb: that one comes back here for such a byte.
+        var spec = ((LispFunction)Startup.Sym("BYTE").Function!).Invoke2(Fixnum.Make(size), pos);
+        return ((LispFunction)Startup.Sym("LDB").Function!).Invoke2(spec, x);
+    }
+
+    /// <summary>The integer square root of N >= 0: the largest R with R*R &lt;= N. The square root with
+    /// remainder is taken on a quarter of the bits, recursively, and finished by one division of half the
+    /// size (Zimmermann's Karatsuba square root), where Newton's method from the bit length starts with one
+    /// correct bit and divides the whole number about log2(bits) times.</summary>
+    public static System.Numerics.BigInteger IsqrtBig(System.Numerics.BigInteger n)
+    {
+        SqrtRem(n, out var s, out _);
+        return s;
+    }
+
+    private static void SqrtRem(System.Numerics.BigInteger n, out System.Numerics.BigInteger s, out System.Numerics.BigInteger rest)
+    {
+        if (n < (System.Numerics.BigInteger)(1L << 62))
+        {
+            long v = (long)n;
+            long x = (long)System.Math.Sqrt((double)v);
+            while (x * x > v) x--;
+            while ((x + 1) * (x + 1) <= v) x++;
+            s = x;
+            rest = v - x * x;
+            return;
+        }
+        long bits = (long)n.GetBitLength();
+        int l = (int)((bits + 3) / 4);
+        // The recursion needs the top quarter to be at least a quarter of its range: shift by two bits when the
+        // number is one or two bits short of 4*l.
+        int t = bits <= 4L * l - 2 ? 1 : 0;
+        var m = n << (2 * t);
+        var mask = (System.Numerics.BigInteger.One << l) - 1;
+        SqrtRem(m >> (2 * l), out var s1, out var r1);
+        var a1 = (m >> l) & mask;
+        var a0 = m & mask;
+        var q = System.Numerics.BigInteger.DivRem((r1 << l) + a1, s1 << 1, out var u);
+        var sm = (s1 << l) + q;
+        var remm = (u << l) + a0 - q * q;
+        if (remm.Sign < 0)
+        {
+            remm += (sm << 1) - 1;
+            sm -= 1;
+        }
+        if (t == 0) { s = sm; rest = remm; return; }
+        s = sm >> t;
+        rest = n - s * s;
+    }
+
+    /// <summary>The 64 bits of B (two's complement, sign extended without end) starting at bit POS.</summary>
+    private static ulong BigWindow(System.Numerics.BigInteger b, int pos)
+    {
+#if NET8_0_OR_GREATER
+        if (s_bigWindowFast) return BigWindowFast(b, pos);
+#endif
+        return BigWindowBytes(b, pos);
+    }
+
+    /// <summary>BigWindow through the byte image of B (a copy of the whole number).</summary>
+    private static ulong BigWindowBytes(System.Numerics.BigInteger b, int pos)
+    {
+        int byteStart = pos >> 3;
+        int shift = pos & 7;
+#if NETSTANDARD2_0
+        var bytes = b.ToByteArray();
+        int n = bytes.Length;
+        byte fill = b.Sign < 0 ? (byte)0xFF : (byte)0;
+        ulong w = 0;
+        for (int i = 0; i < 8; i++)
+        {
+            int at = byteStart + i;
+            w |= (ulong)(at < n ? bytes[at] : fill) << (8 * i);
+        }
+        if (shift != 0)
+        {
+            ulong hi = (ulong)(byteStart + 8 < n ? bytes[byteStart + 8] : fill);
+            w = (w >> shift) | (hi << (64 - shift));
+        }
+        return w;
+#else
+        int n = b.GetByteCount();
+        byte fill = b.Sign < 0 ? (byte)0xFF : (byte)0;
+        byte[]? rented = null;
+        System.Span<byte> buf = n <= 512 ? stackalloc byte[512] : new System.Span<byte>(rented = System.Buffers.ArrayPool<byte>.Shared.Rent(n));
+        try
+        {
+            b.TryWriteBytes(buf, out int written);
+            ulong w = 0;
+            for (int i = 0; i < 8; i++)
+            {
+                int at = byteStart + i;
+                w |= (ulong)(at < written ? buf[at] : fill) << (8 * i);
+            }
+            if (shift != 0)
+            {
+                ulong hi = (ulong)(byteStart + 8 < written ? buf[byteStart + 8] : fill);
+                w = (w >> shift) | (hi << (64 - shift));
+            }
+            return w;
+        }
+        finally { if (rented != null) System.Buffers.ArrayPool<byte>.Shared.Return(rented); }
+#endif
+    }
+
+#if NET8_0_OR_GREATER
+    // BigInteger keeps a number beyond int32 as its sign (+1 / -1) and the little-endian 32-bit limbs of
+    // its magnitude. The field accessors read them in place, so a window of a bignum costs a few loads where
+    // the byte image copies the whole number. The first use checks the layout against the byte image; any
+    // difference (a runtime that keeps its numbers otherwise) turns the fast path off.
+    [System.Runtime.CompilerServices.UnsafeAccessor(System.Runtime.CompilerServices.UnsafeAccessorKind.Field, Name = "_bits")]
+    private static extern ref uint[]? BigBits(ref System.Numerics.BigInteger b);
+
+    [System.Runtime.CompilerServices.UnsafeAccessor(System.Runtime.CompilerServices.UnsafeAccessorKind.Field, Name = "_sign")]
+    private static extern ref int BigSign(ref System.Numerics.BigInteger b);
+
+    // Checked on the first bignum window read, not at class initialisation: the check
+    // builds BigInteger lists and compiles their generic code, which every start-up
+    // would otherwise pay for.
+    private static int s_bigWindowFastState;   // 0 unchecked, 1 usable, 2 not usable
+    private static bool s_bigWindowFast
+    {
+        get
+        {
+            int st = s_bigWindowFastState;
+            if (st == 0) s_bigWindowFastState = st = BigWindowSelfTest() ? 1 : 2;
+            return st == 1;
+        }
+    }
+
+    private static ulong BigWindowFast(System.Numerics.BigInteger b, int pos)
+    {
+        uint[]? m = BigBits(ref b);
+        if (m == null) return BigWindowBytes(b, pos);   // a value of 32 bits or less
+        bool neg = BigSign(ref b) < 0;
+        int i = pos >> 5, sh = pos & 31;
+        int len = m.Length;
+        ulong l0 = i < len ? m[i] : 0, l1 = i + 1 < len ? m[i + 1] : 0, l2 = i + 2 < len ? m[i + 2] : 0;
+        ulong w = (l0 | (l1 << 32)) >> sh;
+        if (sh != 0) w |= l2 << (64 - sh);
+        if (!neg) return w;
+        // Two's complement of a negative number is the complement of its magnitude less one: the borrow
+        // reaches the window only when every bit of the magnitude below POS is zero.
+        bool lowZero = true;
+        for (int k = 0; k < i && k < len; k++)
+            if (m[k] != 0) { lowZero = false; break; }
+        if (lowZero && i < len && sh != 0 && (m[i] & ((1u << sh) - 1)) != 0) lowZero = false;
+        if (lowZero && i >= len) lowZero = false;   // the magnitude has bits, all of them below POS
+        return ~(w - (lowZero ? 1UL : 0UL));
+    }
+
+    private static bool BigWindowSelfTest()
+    {
+        try
+        {
+            var rnd = new System.Random(12345);
+            var vals = new System.Collections.Generic.List<System.Numerics.BigInteger>();
+            var one = System.Numerics.BigInteger.One;
+            foreach (int bits in new[] { 63, 64, 65, 96, 128, 200, 521, 1024 })
+            {
+                var v = (one << bits) + rnd.NextInt64();
+                vals.Add(v); vals.Add(-v); vals.Add(one << bits); vals.Add(-(one << bits));
+                vals.Add((one << bits) - 1); vals.Add(-((one << bits) - 1));
+            }
+            foreach (var v in vals)
+                foreach (int pos in new[] { 0, 1, 7, 8, 31, 32, 33, 63, 64, 65, 100, 127, 128, 200, 521, 700, 1100 })
+                    if (BigWindowFast(v, pos) != BigWindowBytes(v, pos)) return false;
+            return true;
+        }
+        catch (System.Exception) { return false; }
+    }
+#endif
 
     /// <summary>DPB with a byte specifier known only at run time.</summary>
     public static LispObject Dpb(LispObject value, LispObject spec, LispObject x)
@@ -2074,11 +2597,25 @@ public static partial class Runtime
     private static LispObject MakeInteger(System.Numerics.BigInteger n) => Bignum.MakeInteger(n);
 
     // Binary bitwise operations: avoid LispObject[] allocation for common 2-arg case
+    /// <summary>The value of a non-negative integer of at most 64 bits, without a BigInteger operation.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool TryU64(LispObject o, out ulong v)
+    {
+        if (o is Fixnum f) { v = (ulong)f.Value; return f.Value >= 0; }
+        if (o is Bignum b && b.Value.Sign > 0 && b.Value.GetBitLength() <= 64) { v = (ulong)b.Value; return true; }
+        v = 0;
+        return false;
+    }
+
+    private static LispObject MakeU64(ulong v)
+        => v <= long.MaxValue ? Fixnum.Make((long)v) : new Bignum(new System.Numerics.BigInteger(v));
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static LispObject Logior2(LispObject a, LispObject b)
     {
         if (a is Fixnum fa && b is Fixnum fb)
             return Fixnum.Make(fa.Value | fb.Value);
+        if (TryU64(a, out var ua) && TryU64(b, out var ub)) return MakeU64(ua | ub);
         if (IsPlainInteger(a) && IsPlainInteger(b))
             return MakeInteger(GetBigInt(a) | GetBigInt(b));
         return FlagsEnumOps.Or2(a, b);   // a [Flags] enum, or the not-an-integer error
@@ -2086,6 +2623,8 @@ public static partial class Runtime
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static LispObject Logand2(LispObject a, LispObject b)
     {
+        if (a is Bignum wideA && TryU64(b, out var maskB) && b is Bignum) return MakeU64(BigWindow(wideA.Value, 0) & maskB);
+        if (b is Bignum wideB && TryU64(a, out var maskA) && a is Bignum) return MakeU64(BigWindow(wideB.Value, 0) & maskA);
         if (a is Fixnum fa)
         {
             if (b is Fixnum fb) return Fixnum.Make(fa.Value & fb.Value);
@@ -2102,6 +2641,7 @@ public static partial class Runtime
     {
         if (a is Fixnum fa && b is Fixnum fb)
             return Fixnum.Make(fa.Value ^ fb.Value);
+        if (TryU64(a, out var ua) && TryU64(b, out var ub)) return MakeU64(ua ^ ub);
         if (IsPlainInteger(a) && IsPlainInteger(b))
             return MakeInteger(GetBigInt(a) ^ GetBigInt(b));
         return FlagsEnumOps.Xor2(a, b);
@@ -2269,6 +2809,12 @@ public static partial class Runtime
             {
                 return n < 0 ? Fixnum.Make(-1) : Fixnum.Make(0);
             }
+        }
+        if (integer is Bignum && count is Fixnum cu && TryU64(integer, out var ux))
+        {
+            long cc = cu.Value;
+            if (cc <= -64) return Fixnum.Make(0);
+            if (cc < 0) return MakeU64(ux >> (int)(-cc));
         }
         System.Numerics.BigInteger bn = integer is Fixnum fi2 ? fi2.Value :
             integer is Bignum bi ? bi.Value :
@@ -2459,6 +3005,42 @@ public static partial class Runtime
             throw new LispErrorException(new LispTypeError(
                 $"LOGICAL-PATHNAME: logical host not yet defined: {str[..colonPos].ToUpperInvariant()}",
                 thing, Startup.Sym("LOGICAL-PATHNAME")));
+        if (!IsLogicalNamestringSyntax(str[(str.IndexOf(':') + 1)..]))
+            throw new LispErrorException(new LispTypeError(
+                "LOGICAL-PATHNAME: not a valid logical pathname namestring (CLHS 19.3.1)", thing,
+                Startup.Sym("LOGICAL-PATHNAME")));
+    }
+
+    /// <summary>The text after the host of a logical namestring (CLHS 19.3.1): an optional leading ;, then
+    /// directory words each ended by ;, then name[.type[.version]]. A word is letters, digits, - and *
+    /// (nothing else, and not empty); a version is a positive integer, * or NEWEST.</summary>
+    private static bool IsLogicalNamestringSyntax(string rest)
+    {
+        static bool Word(string w)
+        {
+            if (w.Length == 0) return false;
+            foreach (char c in w)
+                if (!((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' || c == '*'))
+                    return false;
+            return true;
+        }
+        if (rest.StartsWith(';')) rest = rest[1..];
+        var parts = rest.Split(';');
+        for (int i = 0; i < parts.Length - 1; i++)
+            if (!Word(parts[i])) return false;
+        var file = parts[^1];
+        if (file.Length == 0) return true;
+        var pieces = file.Split('.');
+        if (pieces.Length > 3) return false;
+        foreach (var p in pieces)
+            if (!Word(p)) return false;
+        if (pieces.Length == 3)
+        {
+            var v = pieces[2];
+            if (v == "*" || v.Equals("NEWEST", StringComparison.OrdinalIgnoreCase)) return true;
+            if (!v.All(ch => ch >= '0' && ch <= '9') || v.TrimStart('0').Length == 0) return false;
+        }
+        return true;
     }
 
     public static LispObject LogicalPathname(LispObject thing)
@@ -2500,8 +3082,14 @@ public static partial class Runtime
             Startup.Sym("LOGICAL-PATHNAME")));
     }
 
-    public static LispObject TranslateLogicalPathname(LispObject pathname)
+    public static LispObject TranslateLogicalPathname(LispObject pathname) => TranslateLogicalPathname(pathname, 0);
+
+    // The result of a rule can itself be a logical pathname (a translation into another logical host);
+    // CLHS 19.4 has TRANSLATE-LOGICAL-PATHNAME go on until the result is physical.
+    private static LispObject TranslateLogicalPathname(LispObject pathname, int depth)
     {
+        if (depth > 64)
+            throw new LispErrorException(new LispError("TRANSLATE-LOGICAL-PATHNAME: the translations of the logical hosts loop") { ConditionTypeName = "FILE-ERROR" });
         if (pathname is LispString s)
         {
             if (IsLogicalPathnameString(s.Value))
@@ -2548,13 +3136,18 @@ public static partial class Runtime
                     fromPn = LispLogicalPathname.FromLogicalString(fVal);
                 }
 
-                // Resolve to-pattern to a physical pathname
+                // Resolve to-pattern to a pathname: a physical one, or a logical one (another host)
                 LispPathname? toPn = toObj as LispPathname;
                 if (toPn == null && toObj is LispString tStr)
-                    toPn = LispPathname.FromString(tStr.Value);
+                    toPn = IsLogicalPathnameString(tStr.Value)
+                        ? LispLogicalPathname.FromLogicalString(tStr.Value)
+                        : LispPathname.FromString(tStr.Value);
 
                 if (fromPn != null && toPn != null && LogicalPathnameMatchesWildcard(lp, fromPn))
-                    return TranslateWithPattern(lp, toPn, LiteralDirectoryPrefixLength(fromPn));
+                {
+                    var res = TranslateWithPattern(lp, toPn, LiteralDirectoryPrefixLength(fromPn));
+                    return res is LispLogicalPathname ? TranslateLogicalPathname(res, depth + 1) : res;
+                }
             }
             cur = c.Cdr;
         }
@@ -2704,6 +3297,8 @@ public static partial class Runtime
                 type = logical.TypeComponent;
         }
 
+        if (toPattern is LispLogicalPathname)
+            return new LispLogicalPathname(toPattern.Host, toPattern.Device, dir, name, type, toPattern.Version);
         return new LispPathname(toPattern.Host, toPattern.Device, dir, name, type, toPattern.Version);
     }
 
@@ -2754,11 +3349,20 @@ public static partial class Runtime
         return Nil.Instance;
     }
 
-    public static LispObject Min(LispObject a, LispObject b) =>
-        Arithmetic.Compare(AsReal("MIN", a), AsReal("MIN", b)) <= 0 ? a : b;
+    /// <summary>MIN and MAX calls answered from two fixnums without the generic comparison (tests read it).</summary>
+    public static long MinMaxFixnumHits;
 
-    public static LispObject Max(LispObject a, LispObject b) =>
-        Arithmetic.Compare(AsReal("MAX", a), AsReal("MAX", b)) >= 0 ? a : b;
+    public static LispObject Min(LispObject a, LispObject b)
+    {
+        if (a is Fixnum fa && b is Fixnum fb) { MinMaxFixnumHits++; return fa.Value <= fb.Value ? a : b; }
+        return Arithmetic.Compare(AsReal("MIN", a), AsReal("MIN", b)) <= 0 ? a : b;
+    }
+
+    public static LispObject Max(LispObject a, LispObject b)
+    {
+        if (a is Fixnum fa && b is Fixnum fb) { MinMaxFixnumHits++; return fa.Value >= fb.Value ? a : b; }
+        return Arithmetic.Compare(AsReal("MAX", a), AsReal("MAX", b)) >= 0 ? a : b;
+    }
 
     // MIN / MAX of two raw doubles, choosing the operand Min / Max choose.
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -2846,7 +3450,7 @@ public static partial class Runtime
         if (n is LispComplex lc)
         {
             complex = true;
-            return System.Numerics.Complex.Log(Arithmetic.ToSystemComplex(lc));
+            return Arithmetic.ComplexLog(Arithmetic.ToSystemComplex(lc));
         }
         double d = Arithmetic.ToDouble(n);
         if (d < 0)
@@ -2922,12 +3526,14 @@ public static partial class Runtime
 
         // NUMERATOR, DENOMINATOR, RATIONAL
         Startup.RegisterUnary("NUMERATOR", obj => obj switch {
+            Ratio { IsSmall: true } sr => Fixnum.Make(sr.NumL),
             Ratio r => (LispObject)Bignum.MakeInteger(r.Numerator),
             Fixnum f => f,
             Bignum b => b,
             _ => throw new LispErrorException(new LispTypeError("NUMERATOR: not rational", obj))
         });
         Startup.RegisterUnary("DENOMINATOR", obj => obj switch {
+            Ratio { IsSmall: true } sr => Fixnum.Make(sr.DenL),
             Ratio r => (LispObject)Bignum.MakeInteger(r.Denominator),
             Fixnum => Fixnum.Make(1),
             Bignum => Fixnum.Make(1),
@@ -2958,10 +3564,13 @@ public static partial class Runtime
             if (d < 0 || negativeRational) {
                 d = -System.Math.Abs(d);
                 var im = System.Math.Sqrt(-d);
+                CheckSingleResult(im, n, "SQRT", obj);
                 if (obj is DoubleFloat) return new DoubleComplex(0.0, im);
                 return Arithmetic.MakeComplexPublic(new SingleFloat(0.0f), new SingleFloat((float)im));
             }
-            return Startup.MakeFloat(System.Math.Sqrt(d), obj);
+            var root = System.Math.Sqrt(d);
+            CheckSingleResult(root, n, "SQRT", obj);
+            return Startup.MakeFloat(root, obj);
         });
 
         // LOG
@@ -2980,7 +3589,7 @@ public static partial class Runtime
                 bool single = !NumberHasDoublePart(n);
                 if (n is LispComplex lc)
                 {
-                    var z = System.Numerics.Complex.Log(Arithmetic.ToSystemComplex(lc));
+                    var z = Arithmetic.ComplexLog(Arithmetic.ToSystemComplex(lc));
                     return FloatComplexResult(z, single, keepComplex: true);
                 }
                 if (IsHugeCapable(n))
@@ -3000,6 +3609,18 @@ public static partial class Runtime
             }
             var baseNumber = Runtime.AsNumber("LOG", args[1]);
             bool useSingle = !(NumberHasDoublePart(n) || NumberHasDoublePart(baseNumber));
+            // SBCL takes a base of exact 2 as log2, not as a quotient of natural logs.
+            if (baseNumber is Fixnum { Value: 2 } && n is SingleFloat or DoubleFloat)
+            {
+                double x = Arithmetic.ToDouble(n);
+                if (x < 0.0)
+                {
+                    var z = new System.Numerics.Complex(Compat.Log2(-x), System.Math.PI / System.Math.Log(2.0));
+                    return FloatComplexResult(z, n is SingleFloat, keepComplex: true);
+                }
+                double q = Compat.Log2(x);
+                return n is SingleFloat ? (LispObject)new SingleFloat((float)q) : new DoubleFloat(q);
+            }
             // CLHS 12.2.3: a base of zero returns zero, even for (log 0 0).
             if (IsZeroNumber(baseNumber))
                 return useSingle ? (LispObject)new SingleFloat(0.0f) : new DoubleFloat(0.0);
@@ -3078,7 +3699,8 @@ public static partial class Runtime
             // |x|>1: the CLHS principal value; the complex formula cancels at large |x|.
             if (System.Math.Abs(x) > 1.0)
             {
-                double a = Compat.Acosh(System.Math.Abs(x));
+                double ax = System.Math.Abs(x);
+                double a = Compat.Asinh(System.Math.Sqrt(ax - 1.0) * System.Math.Sqrt(ax + 1.0));
                 var z = x > 0 ? new System.Numerics.Complex(System.Math.PI / 2, -a)
                               : new System.Numerics.Complex(-System.Math.PI / 2, a);
                 return FloatComplexResult(z, !NumberHasDoublePart(n), keepComplex: true);
@@ -3095,7 +3717,8 @@ public static partial class Runtime
             double x = Arithmetic.ToDoubleArg(n, "ACOS");
             if (System.Math.Abs(x) > 1.0)
             {
-                double a = Compat.Acosh(System.Math.Abs(x));
+                double ax = System.Math.Abs(x);
+                double a = Compat.Asinh(System.Math.Sqrt(ax - 1.0) * System.Math.Sqrt(ax + 1.0));
                 var z = x > 0 ? new System.Numerics.Complex(0.0, a)
                               : new System.Numerics.Complex(System.Math.PI, -a);
                 return FloatComplexResult(z, !NumberHasDoublePart(n), keepComplex: true);
@@ -3111,7 +3734,7 @@ public static partial class Runtime
             if (n is LispComplex lc) {
                 if (args.Length > 1) throw new LispErrorException(new LispProgramError("ATAN: complex argument not allowed with two arguments"));
                 {
-                    var z = System.Numerics.Complex.Atan(Arithmetic.ToSystemComplex(lc));
+                    var z = Arithmetic.AtanComplex(Arithmetic.ToSystemComplex(lc));
                     return FloatComplexResult(z, !NumberHasDoublePart(n), keepComplex: true);
                 }
             }
@@ -3181,7 +3804,9 @@ public static partial class Runtime
             // On (-1, 1) the real part is exactly zero; the general formula leaves rounding
             // noise there.
             if (d > -1.0 && d < 1.0)
-                return FloatComplexResult(new System.Numerics.Complex(0.0, System.Math.Acos(d)),
+                return FloatComplexResult(new System.Numerics.Complex(
+                                              0.0, 2.0 * System.Math.Atan(System.Math.Sqrt(1.0 - d)
+                                                                           / System.Math.Sqrt(1.0 + d))),
                                           !NumberHasDoublePart(n), keepComplex: true);
             if (d < 1.0)
                 return FloatComplexResult(Arithmetic.AcoshComplex(new System.Numerics.Complex(d, 0)),
@@ -3200,12 +3825,22 @@ public static partial class Runtime
             double d = Arithmetic.ToDoubleArg(n, "ATANH");
             if (System.Math.Abs(d) > 1.0)
             {
-                var ac = Arithmetic.AtanhComplex(new System.Numerics.Complex(d, 0));
-                double q = 2.0 / (System.Math.Abs(d) - 1.0), u = 1.0 + q;
-                double log1p = u == 1.0 ? q : System.Math.Log(u) * q / (u - 1.0);
-                double re = System.Math.Sign(d) * 0.5 * log1p;
-                if (!double.IsNaN(re)) ac = new System.Numerics.Complex(re, ac.Imaginary);
-                return FloatComplexResult(ac, !NumberHasDoublePart(n), keepComplex: true);
+                double x = System.Math.Abs(d);
+                double re;
+                double rho = 4.0 / System.Math.Sqrt(double.MaxValue);
+                double theta = System.Math.Sqrt(double.MaxValue) / 4.0;
+                if (x <= theta)
+                {
+                    double t = rho;
+                    re = 0.25 * Compat.Log1p(4.0 * x / ((1.0 - x) * (1.0 - x) + t * t));
+                    if (d < 0.0) re = -re;
+                }
+                else
+                {
+                    re = 1.0 / d;
+                }
+                return FloatComplexResult(new System.Numerics.Complex(re, System.Math.PI / 2),
+                                          !NumberHasDoublePart(n), keepComplex: true);
             }
             return Startup.MakeFloat(Compat.Atanh(d), obj);
         });
@@ -3233,17 +3868,7 @@ public static partial class Runtime
             else throw new LispErrorException(new LispTypeError("ISQRT: argument is not a non-negative integer", obj, Startup.Sym("UNSIGNED-BYTE")));
             if (n < 0) throw new LispErrorException(new LispTypeError("ISQRT: argument must be a non-negative integer", obj, Startup.Sym("UNSIGNED-BYTE")));
             if (n == 0) return Fixnum.Make(0);
-            // Newton's method for integer square root
-            // Initial guess: 2^((bitLength+1)/2) which is >= sqrt(n)
-            int bitLen = (int)n.GetBitLength();
-            System.Numerics.BigInteger x = System.Numerics.BigInteger.One << ((bitLen + 1) / 2);
-            while (true)
-            {
-                System.Numerics.BigInteger x1 = (x + n / x) / 2;
-                if (x1 >= x) break;
-                x = x1;
-            }
-            return (LispObject)Bignum.MakeInteger(x);
+            return (LispObject)Bignum.MakeInteger(Runtime.IsqrtBig(n));
         });
 
         // PHASE
@@ -3436,7 +4061,8 @@ public static partial class Runtime
                     return new LispRandomState(); // fresh random seed
                 if (args[0] is LispRandomState rs)
                     return new LispRandomState(rs); // copy given state
-                throw new LispErrorException(new LispTypeError("MAKE-RANDOM-STATE: invalid argument", args[0]));
+                throw new LispErrorException(new LispTypeError("MAKE-RANDOM-STATE: invalid argument", args[0],
+                    Runtime.List(Startup.Sym("OR"), Startup.Sym("RANDOM-STATE"), Startup.Sym("BOOLEAN"))));
             }, "MAKE-RANDOM-STATE", -1));
         Startup.RegisterUnary("RANDOM-STATE-P", obj => obj is LispRandomState ? (LispObject)T.Instance : Nil.Instance);
 

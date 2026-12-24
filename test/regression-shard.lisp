@@ -11,7 +11,7 @@
 ;;; (file, seconds, group): files of one group stay together (a file that uses a helper
 ;;; another file defines), groups are dealt out largest first to the shard with the least
 ;;; work so far, and a file that is not in the table goes by the hash of its name.
-;;; Every shard computes the same answer. test/regression/shard-times.py makes the table.
+;;; Every shard computes the same answer. test/regression-shard-times.lisp makes the table.
 
 (defvar *regression-shard-pass* nil
   "True while the rewritten run.lisp of a shard run is being loaded.")
@@ -56,7 +56,15 @@
                              rows)))))))
     (nreverse rows)))
 
-(defun shard-assignment (n &optional (path "test/regression/shard-times.tsv"))
+(defun shard-table-path ()
+  "The table the files are dealt out by: the emit-free build has its own, because the tree
+walker makes different files slow (the compiled table left one emit-free shard three times
+the work of another)."
+  (if (find :dotcl-emit *features*)
+      "test/regression/shard-times.tsv"
+      "test/regression/shard-times-emitfree.tsv"))
+
+(defun shard-assignment (n &optional (path (shard-table-path)))
   "Hash table: file name (no directory, no .lisp) -> shard number 1..N for the files of the table."
   (let ((groups (make-hash-table :test 'equal)) (order nil) (result (make-hash-table :test 'equal)))
     (dolist (r (%shard-table-rows path))

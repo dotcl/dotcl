@@ -111,10 +111,6 @@
   "The statically known float format of ARGS for a +FLOAT-ROUND-OPS+ OP: :SINGLE or :DOUBLE."
   (and (consp args) (null (cddr args))
        (or (assoc op +float-round-ops+) (find op +float-round-ops+ :key #'second))
-       ;; Two arguments (a divisor) only for the float-valued F functions: the integer
-       ;; FLOOR / TRUNCATE / CEILING / ROUND of two arguments return an integer, and the
-       ;; callers that lower a one-argument integer rounding do not divide.
-       (or (null (cdr args)) (assoc op +float-round-ops+))
        (not (local-function-entry op))
        (let ((a (first args)) (b (second args)))
          (flet ((operand-p (x) (or (single-float-typed-p x) (double-float-typed-p x)
@@ -185,7 +181,7 @@
              (when (and (= (length rest) 1)
                         (consp (car rest)) (eq (caar rest) 'block)
                         (consp (cdar rest)) (consp (cddar rest)) (null (cdddar rest))
-                        (not (%block-returns-to-p (cadar rest) (cddar rest))))
+                        (not (%may-exit-block-p (cadar rest) (cddar rest))))
                `(let ,(cadr inl) ,@decls ,(caddar rest))))))))
 
 (defun %proven-real-var-p (x)
@@ -227,6 +223,8 @@
     ((and (not (%mentions-assumed-p expr))
           (eq (numeric-array-aref-float-kind expr) :double))
      t)
+    ((and (not (%mentions-assumed-p expr)) (row-major-double-aref-p expr)) t)
+    ((and (not (%mentions-assumed-p expr)) (aref-2d-double-p expr)) t)
     ((and (symbolp expr)
           (boundp '*double-float-locals*)
           (member (var-name expr) *double-float-locals* :test #'string=)
@@ -268,6 +266,9 @@
           ;; Must not be shadowed by a local flet/labels function.
           (not (local-function-entry (car expr))))
      t)
+    ;; A call through a typed entry whose result is a raw double (the entry a DEFUN's own
+    ;; declarations gave it): the signature says so whatever unit the call is compiled in.
+    ((%typed-call-raw-result-p expr :double) t)
     ((and (consp expr) (= (length expr) 3)
           (member (car expr) '(+ - * /))
           (let ((a (double-float-typed-p (cadr expr)))
@@ -275,6 +276,8 @@
             (or (and a b)
                 (and a (%single-fixnum-operand-p (caddr expr)))
                 (and b (%single-fixnum-operand-p (cadr expr)))
+                (and a (%spec-int-operand-p (caddr expr)))
+                (and b (%spec-int-operand-p (cadr expr)))
                 (and a (single-float-typed-p (caddr expr)))
                 (and b (single-float-typed-p (cadr expr)))
                 (and a (%proven-real-var-p (caddr expr)))
@@ -313,6 +316,11 @@
           (let ((f (%global-inline-float-form expr)))
             (and f (let ((*inlining-stack* (cons (car expr) *inlining-stack*)))
                      (double-float-typed-p f))))))
+    ;; A call of a local function that is substituted here, whose one body form is a double.
+    ((and (consp expr) (symbolp (car expr)) (car expr) (local-function-entry (car expr))
+          (not (%lexical-macro-p (car expr)))
+          (%local-inline-call-double-p expr))
+     t)
     (t nil))))
 
 (defun %float-if-p (expr typed-p)
@@ -530,11 +538,16 @@
    unboxed; the slot's declaration promises a float, so a non-float value
    is the declaration's TYPE-ERROR, naming the value (matching the long-locals store contract)."
   (ecase kind
-    (:double (if (double-float-typed-p expr)
-                 (compile-as-double expr)
+    (:double (cond
+                ((double-float-typed-p expr) (compile-as-double expr))
+                ((let ((e (fold-nary-arith expr)))
+                   (and (%double-untyped-operand-parts e)
+                        (multiple-value-bind (kind a b) (%double-untyped-operand-parts e)
+                          (%compile-double-untyped-operand kind a b)))))
+                (t
                  `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil))
                        (compile-expr expr))
-                   (:call "Runtime.UnboxDoubleChecked"))))
+                   (:call "Runtime.UnboxDoubleChecked")))))
     (:single (if (single-float-typed-p expr)
                  (compile-as-single expr)
                  `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil))
@@ -557,6 +570,34 @@
   (and (consp expr) (= (length expr) 2) (member (car expr) '(sqrt log))
        (not (local-function-entry (car expr)))
        (double-float-typed-p (cadr expr))))
+
+(defun %double-pure-read-p (form)
+  "T when FORM is (ACCESSOR VAR) of a structure slot accessor, or (AREF VAR INDEX...) with VAR and every
+   INDEX a variable or an integer: evaluating it twice gives the same value and has no effect."
+  (flet ((atom-ok (x) (or (integerp x) (and (symbolp x) x (not (eq x t)) (not (keywordp x))
+                                            (not (global-special-p x))
+                                            (not (nth-value 1 (lookup-symbol-macro x))) t))))
+    (and (consp form)
+         (symbolp (car form)) (car form)
+         (not (local-function-entry (car form)))
+         (or (and (= (length form) 2) (atom-ok (cadr form))
+                  (boundp '*struct-accessor-types*)
+                  (gethash (car form) *struct-accessor-types*) t)
+             (and (eq (car form) 'aref) (cddr form) (every #'atom-ok (cdr form)))))))
+
+(defun %nonneg-int-operand-p (x)
+  "True when X is an integer-valued form with a proven range that is not negative: converted to a double (as an operand
+   of a double operation is), it is not negative either."
+  (and (not (typep x 'double-float))
+       (fixnum-typed-p x)
+       (let ((r (expr-int-range x))) (and r (>= (car r) 0)))))
+
+(defun %double-nonneg-and-int-p (a b)
+  "True when one of A and B is a double that is not negative and the other an integer that is not negative: their sum or
+   product is a double that is not negative (the integer is converted to a double first)."
+  (flet ((nonneg-double (x) (and (double-float-typed-p x) (%double-nonneg-p x))))
+    (or (and (nonneg-double a) (%nonneg-int-operand-p b))
+        (and (%nonneg-int-operand-p a) (nonneg-double b)))))
 
 (defun %double-nonneg-p (expr)
   "T when EXPR, a double-float form, can never be a negative number: it is >= 0,
@@ -582,12 +623,19 @@
             (not (local-function-entry '*)))
        (or (and (symbolp (cadr expr)) (cadr expr) (eq (cadr expr) (caddr expr))
                 (double-float-typed-p (cadr expr)))
+           ;; The same side-effect-free read twice, a structure slot or an element of a double array
+           ;; by a variable or a constant: its square is not negative.
+           (and (consp (cadr expr)) (equal (cadr expr) (caddr expr))
+                (%double-pure-read-p (cadr expr))
+                (double-float-typed-p (cadr expr)))
            (and (%double-nonneg-p (cadr expr)) (%double-nonneg-p (caddr expr))
-                (double-float-typed-p (cadr expr)) (double-float-typed-p (caddr expr)))))
+                (double-float-typed-p (cadr expr)) (double-float-typed-p (caddr expr)))
+           (%double-nonneg-and-int-p (cadr expr) (caddr expr))))
       ((and (consp expr) (= (length expr) 3) (eq (car expr) '+)
             (not (local-function-entry '+)))
-       (and (%double-nonneg-p (cadr expr)) (%double-nonneg-p (caddr expr))
-            (double-float-typed-p (cadr expr)) (double-float-typed-p (caddr expr))))
+       (or (and (%double-nonneg-p (cadr expr)) (%double-nonneg-p (caddr expr))
+                (double-float-typed-p (cadr expr)) (double-float-typed-p (caddr expr)))
+           (%double-nonneg-and-int-p (cadr expr) (caddr expr))))
       ((and (consp expr) (= (length expr) 2) (eq (car expr) 'abs)
             (not (local-function-entry 'abs)))
        (double-float-typed-p (cadr expr)))
@@ -625,6 +673,32 @@
           '(:call "Math.SqrtDouble")
           '(:call "Runtime.SqrtDoubleChecked"))))
 
+(defun %double-untyped-operand-parts (e)
+  "E = (OP A B) with OP + - or *, A statically a double-float and B of no known numeric
+   type, below (safety 3): (values KIND A B), KIND :ADD :SUB or :MUL. Else NIL."
+  (and (consp e) (member (car e) '(+ - *)) (= (length e) 3)
+       (not (local-function-entry (car e)))
+       (not (macrolet-shadowed-p (car e)))
+       (not (compiling-at-safety-3-p))
+       (let ((a (cadr e)) (b (caddr e)))
+         (and (not (numberp b)) (not (characterp b)) (not (stringp b))
+              (double-float-typed-p a)
+              (not (double-float-typed-p b)) (not (single-float-typed-p b))
+              (not (fixnum-typed-p b)) (not (decimal-typed-p b))
+              (values (ecase (car e) (+ :add) (- :sub) (* :mul)) a b)))))
+
+(defun %compile-double-untyped-operand (kind a b)
+  "A raw double: A (a double-float) KIND B, B evaluated boxed after A. Runtime.AddDoubleObj and
+   its twins add raw when B is a double-float or a small fixnum and otherwise take the generic
+   operation and its checked unbox, so a non-double result or a bad operand is the same error."
+  (let ((la (gen-local "DUA")) (lb (gen-local "DUB")))
+    `((:declare-local ,la "Double") (:declare-local ,lb "LispObject")
+      ,@(compile-as-double a) (:stloc ,la)
+      ,@(let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr b))
+      (:stloc ,lb) (:ldloc ,la) (:ldloc ,lb)
+      (:call ,(ecase kind (:add "Runtime.AddDoubleObj") (:sub "Runtime.SubtractDoubleObj")
+                (:mul "Runtime.MultiplyDoubleObj"))))))
+
 (defun compile-as-double-declared (expr)
   "EXPR, the form of a (THE DOUBLE-FLOAT EXPR), as a raw r8. The declaration
    is carried into the value of a LOCALLY, a LET and both arms of an IF, so a
@@ -637,6 +711,9 @@
   (let ((e (fold-nary-arith (strip-value-wrappers expr nil))))
     (cond ((%locally-wrapper-p e) (compile-as-double-declared e))
           ((double-float-typed-p e) (compile-as-double e))
+          ((%double-untyped-operand-parts e)
+           (multiple-value-bind (kind a b) (%double-untyped-operand-parts e)
+             (%compile-double-untyped-operand kind a b)))
           ((double-sqrt-form-p e)
            `(,@(compile-as-double (cadr e)) ,(double-sqrt-instr (car e))))
           ((and (consp e) (eq (car e) 'if) (= (length e) 4))
@@ -689,6 +766,10 @@
     ;; FLOAT converts it.
     ((and (not (double-float-typed-p expr)) (fixnum-typed-p expr))
      `(,@(compile-expr-to-long expr) (:conv-r8)))
+    ;; An integer-valued sum, difference or product of fixnums, which may not fit one: converted
+    ;; after the exact computation.
+    ((and (not (double-float-typed-p expr)) (%spec-int-operand-p expr))
+     (try-compile-spec-arith-double expr))
     ;; The single-float operand of a mixed double-float operation: widened
     ;; exactly, as the contagion rule does.
     ((and (not (double-float-typed-p expr)) (single-float-typed-p expr))
@@ -750,6 +831,31 @@
     ((eq (numeric-array-aref-float-kind expr) :double)
      (compile-numeric-aref-float (cadr expr) (cddr expr)
                                  (car (numeric-array-aref-entry expr))))
+    ;; aref of a rank-2 double-float array local -> raw r8 read, no box.
+    ((aref-2d-double-p expr)
+     (let ((arr (let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr (cadr expr))))
+           (i (compile-index-to-long (caddr expr)))
+           (j (compile-index-to-long (cadddr expr))))
+       (if (or (%instrs-need-empty-stack-p i) (%instrs-need-empty-stack-p j))
+           (let ((a (gen-local "A2A")) (ti (gen-local "A2I")) (tj (gen-local "A2J")))
+             `((:declare-local ,a "LispObject") (:declare-local ,ti "Int64") (:declare-local ,tj "Int64")
+               ,@arr (:stloc ,a) ,@i (:stloc ,ti) ,@j (:stloc ,tj)
+               (:ldloc ,a) (:ldloc ,ti) (:ldloc ,tj) (:call "Runtime.Aref2DD")))
+           `(,@arr ,@i ,@j (:call "Runtime.Aref2DD")))))
+    ;; row-major-aref on a double-float array of rank 2 or more -> raw r8 read, no box.
+    ((row-major-double-aref-p expr)
+     (let ((arr (let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr (cadr expr))))
+           (idx (compile-index-to-long (caddr expr))))
+       (if (%instrs-need-empty-stack-p idx)
+           ;; The subscript opens a protected region or leaves one (BLOCK / RETURN, UNWIND-PROTECT,
+           ;; RESTART-BIND), which needs an empty stack: the array waits in a local.
+           (let ((a (gen-local "RMA")) (i (gen-local "RMI")))
+             `((:declare-local ,a "LispObject") (:declare-local ,i "Int64")
+               ,@arr (:stloc ,a)
+               ,@idx (:stloc ,i)
+               (:ldloc ,a) (:ldloc ,i)
+               (:call "Runtime.RowMajorArefD")))
+           `(,@arr ,@idx (:call "Runtime.RowMajorArefD")))))
     ;; (the double-float E): lower E the native way where it is provably a
     ;; double, or a SQRT the declaration types, down through LET, LOCALLY and
     ;; IF (COMPILE-AS-DOUBLE-DECLARED). Any other value is still compiled
@@ -849,6 +955,17 @@
              (:ldloc ,lim)
              (:ldloc ,state)
              (:call "Runtime.RandomDoubleRaw2")))))
+    ((and (consp expr) (symbolp (car expr)) (car expr)
+          (local-function-entry (car expr))
+          (not (%lexical-macro-p (car expr)))
+          (%local-inline-call-double-p expr))
+     (let ((inl (maybe-expand-local-inline (car expr) expr)))
+       (if inl
+           (let ((*inlining-stack* (cons (car expr) *inlining-stack*)))
+             (compile-as-double inl))
+           `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil))
+                 (compile-expr expr))
+             (:unbox-double)))))
     (t
      (multiple-value-bind (code raw) (%compile-raw-typed-call expr :double)
        (cond (raw code)
@@ -924,7 +1041,7 @@
   (ignore-errors (progn (typep nil 'decimal) t)))
 
 (defun decimal-literal-p (expr)
-  "T if EXPR is a first-class decimal object (a #m literal). NIL (never a type error)
+  "T if EXPR is a first-class decimal object (a 1.50m0 literal). NIL (never a type error)
    on a host without the DECIMAL type, e.g. the SBCL cross-compile host."
   (and *decimal-type-available* (typep expr 'decimal)))
 
@@ -1024,7 +1141,7 @@
                     (not (member (var-name head)
                                  '("IGNORE" "IGNORABLE" "OPTIMIZE" "SPECIAL"
                                    "DYNAMIC-EXTENT" "INLINE" "NOTINLINE"
-                                   "DECLARATION" "FTYPE" "VALUES"
+                                   "FTYPE" "VALUES"
                                    "%INDUCTION" "%INDUCTION-COMPANION")
                                  :test #'string=)))
                (%warn-if-unknown-type head (null (cdr decl)))))))))))
@@ -1096,7 +1213,7 @@
 
 (defun decimal-typed-p (expr)
   "T if EXPR is statically known to produce a decimal (LispDecimal) value:
-   a #m literal, a decimal-declared local (via *decimal-locals*), (the decimal E),
+   a decimal literal, a decimal-declared local (via *decimal-locals*), (the decimal E),
    or recursive binary +,-,*,/ / unary - whose operands are all decimal-typed."
   (cond
     ((decimal-literal-p expr) t)
@@ -1122,9 +1239,9 @@
     (t nil)))
 
 (defun decimal-strong-typed-p (expr)
-  "Like DECIMAL-TYPED-P, but a bare #m literal does NOT count on its own. A native
+  "Like DECIMAL-TYPED-P, but a bare decimal literal does NOT count on its own. A native
    decimal op fires only when a declared decimal or (the decimal E) is involved, so
-   undeclared literal arithmetic, (+ #m1.5 #m1.5), stays on the standard tower and
+   undeclared literal arithmetic, (+ 1.5m0 1.5m0), stays on the standard tower and
    degrades to a rational (conservative-extension invariant #1: standard ops/literals
    do not spontaneously yield extended-type values). Literals are still valid OPERANDS
    of a strong decimal expression; compile-as-decimal loads them fine."
@@ -1367,12 +1484,14 @@
      (%local-inline-call-single-p expr))
     (t nil))))
 
-(defun %mentions-assumed-p (x)
+(defun %mentions-assumed-p (x &optional except)
   "True when X names a variable of *FLOAT-ASSUMED* outside QUOTE: the typing
-   predicates that read bindings would see the outer one instead."
+   predicates that read bindings would see the outer one instead. The variables in EXCEPT
+   are not counted: *INT-ASSUMED* answers the integer predicates for them."
   (and *float-assumed*
        (labels ((walk (y)
-                  (cond ((symbolp y) (and y (assoc y *float-assumed* :test #'eq)))
+                  (cond ((symbolp y) (and y (assoc y *float-assumed* :test #'eq)
+                                          (not (member y except :test #'eq))))
                         ((not (consp y)) nil)
                         ((eq (car y) 'quote) nil)
                         (t (do ((r y (cdr r)))
@@ -1382,7 +1501,7 @@
 
 (defun %single-fixnum-operand-p (x)
   ;; (THE <integer type> E) is typed by the declaration alone, whatever E reads.
-  (and (or (not (%mentions-assumed-p x))
+  (and (or (not (%mentions-assumed-p x *int-assumed*))
            (and (consp x) (eq (car x) 'the) (consp (cdr x))))
        (fixnum-typed-p x)))
 
@@ -1468,8 +1587,25 @@
                                                              (append new env))))
                                     (funcall typed-p init))))))
               (push (cons v (and typed kind)) new))))
-        (let ((*float-assumed* (append new env)))
+        (let ((*float-assumed* (append new env))
+              (*int-assumed* (if (eq kind :double)
+                                 ;; This LET's own variables replace outer ones of the same name.
+                                 (append (%fixnum-declared-vars vars decls)
+                                         (remove-if (lambda (v) (member v vars :test #'eq)) *int-assumed*))
+                                 *int-assumed*)))
           (funcall typed-p (car (last forms))))))))
+
+(defun %fixnum-declared-vars (vars decls)
+  "The members of VARS that DECLS declare FIXNUM."
+  (let ((found nil))
+    (dolist (d decls (nreverse found))
+      (when (and (consp d) (eq (car d) 'declare))
+        (dolist (spec (cdr d))
+          (when (consp spec)
+            (let ((names (cond ((and (eq (car spec) 'type) (consp (cdr spec)) (eq (cadr spec) 'fixnum)) (cddr spec))
+                               ((eq (car spec) 'fixnum) (cdr spec)))))
+              (dolist (n names)
+                (when (member n vars :test #'eq) (pushnew n found))))))))))
 
 (defun %local-inline-call-single-p (expr)
   "T when EXPR is a call of a local function substituted here whose one body
@@ -1495,6 +1631,31 @@
                           *float-assumed*))
                 (*inlining-stack* (inline-guard-stack name)))
             (single-float-typed-p (car body))))))))
+
+(defun %local-inline-call-double-p (expr)
+  "T when EXPR is a call of a local function substituted here whose one body
+   form is double-float typed, each parameter double when declared so or when
+   its argument is."
+  (let ((plan (nth 5 (local-function-entry (car expr)))))
+    (when (and plan
+               (let ((*local-inline-report* nil)
+                     (*local-inline-probe* t))
+                 (maybe-expand-local-inline (car expr) expr)))
+      (destructuring-bind (name params decls body blockp &rest more) plan
+        (declare (ignore more))
+        (when (and (not (member name *inlining-stack*))
+                   (consp body) (null (cdr body))
+                   (not (and blockp (form-has-return-from-p name (car body))))
+                   (= (length params) (length (cdr expr))))
+          (let ((*float-assumed*
+                  (append (loop for p in params
+                                for a in (cdr expr)
+                                collect (cons p (and (or (%double-declared-p p decls)
+                                                         (double-float-typed-p a))
+                                                     :double)))
+                          *float-assumed*))
+                (*inlining-stack* (inline-guard-stack name)))
+            (double-float-typed-p (car body))))))))
 
 (defun compile-as-single (expr)
   "Compile EXPR leaving a native r4 (float) on the stack.
@@ -1712,7 +1873,7 @@
     (0 (compile-static-program-error "-: too few arguments: 0 (expected at least 1)"))
     (1 (cond
          ;; Native unary negate for a strongly-decimal operand (scale preserved). A bare
-         ;; #m literal is NOT strong, so (- #m1.5) degrades to a rational like other
+         ;; A decimal literal is NOT strong, so (- 1.5m0) degrades to a rational like other
          ;; undeclared literal arithmetic.
          ((decimal-strong-typed-p (first args))
           `(,@(compile-as-decimal (first args)) (:decimal-neg) (:newobj "LispDecimal")))

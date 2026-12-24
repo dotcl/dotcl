@@ -762,6 +762,12 @@
 ;;; Summary
 ;;; ============================================================
 
+;;; DOTCL-MOP re-exports the CL symbols the MOP also names, as SB-MOP does.
+(deftest mop/method-qualifiers-is-the-cl-symbol
+  (list (eq 'cl:method-qualifiers 'dotcl-mop:method-qualifiers)
+        (multiple-value-bind (s st) (find-symbol "METHOD-QUALIFIERS" "DOTCL-MOP") (list (eq s 'cl:method-qualifiers) st)))
+  (t (t :external)))
+
 (do-tests-summary)
 
 ;;; The exit status is the gate. DO-TESTS-SUMMARY only prints, so without this

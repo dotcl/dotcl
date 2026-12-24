@@ -158,6 +158,16 @@
                 (cstate-block-tags))
        t))
 
+(defun %lifted-sibling-entry (cell-sym)
+  "The *LOCAL-FUNCTIONS* entry of the capture-lifted local function whose function cell is the variable CELL-SYM, when
+   a lifted function can call it from its own body, else NIL.    inline-planned, and a cell that still resolves to the slot the entry holds."
+  (let ((n (var-name cell-sym)))
+    (when (and *lift-siblings* (> (length n) 10) (string= n "__LABELFN_" :end1 10))
+      (let ((e (find (subseq n 10) (cstate-local-functions) :key (function first) :test (function equal))))
+        (and e (fourth e) (not (third e)) (null (eighth e))
+             (eq (lookup-local cell-sym) (second e))
+             e)))))
+
 (defun %lift-captures (params body)
   "The lexical locals BODY closes over that can be passed as extra required
    parameters instead, as a list of (SYMBOL . SLOT-KEY), or :NONE when some
@@ -175,7 +185,18 @@
     (dolist (sym (find-free-vars-with-defaults params body) (nreverse caps))
       (let ((entry (local-entry sym)))
         (when entry
-          (when (or (boxed-var-p sym)
+          (let ((sib (%lifted-sibling-entry sym)))
+            (when sib
+              ;; The sibling is called from the body: its function object goes in as a parameter and the
+              ;; variables it needs follow it, each still the very slot the sibling was lifted against.
+              (dolist (c (fourth sib))
+                (unless (eq (lookup-local (car c)) (cdr c))
+                  (return-from %lift-captures :none)))
+              (pushnew (cons (car entry) (cdr entry)) caps :key #'cdr)
+              (dolist (c (fourth sib))
+                (pushnew (cons (car c) (cdr c)) caps :key #'cdr))))
+          (when (and (not (%lifted-sibling-entry sym))
+                     (or (boxed-var-p sym)
                     ;; A synthetic slot -- a block tag, a tagbody id, a labels
                     ;; cell -- is not a value the body reads. COMPILE-LAMBDA
                     ;; rebuilds the block/go tables from the captured ENV, and a
@@ -189,7 +210,7 @@
                     (native-slot-p sym (cstate-native-decimal-locals))
                     (native-slot-p sym (cstate-native-char-locals))
                     (native-slot-p sym (cstate-u64-locals))
-                    (simd-native-local sym))
+                    (simd-native-local sym)))
             (return-from %lift-captures :none))
           (pushnew (cons (car entry) (cdr entry)) caps :key #'cdr))))))
 
@@ -263,6 +284,27 @@
                 (notany (lambda (c) (member (car c) params :test #'eq)) caps)
                 (list params caps))))))
 
+(defun %lift-capture-declarations (caps fn-body)
+  "FN-BODY with a DECLARE of the type of each captured variable that the enclosing scope knows to be
+   a fixnum or a double-float: a lifted function takes its captures as extra parameters, which would
+   otherwise be untyped boxed values (a loop variable started from one allocated a Fixnum a step)."
+  (let ((fix '()) (dbl '()) (arrs '()))
+    (dolist (c caps)
+      (let ((v (car c)))
+        (when (and (symbolp v) v)
+          (cond ((fixnum-exact-p v) (push v fix))
+                ((double-float-typed-p v) (push v dbl))
+                ;; An array whose (SIMPLE-ARRAY ELT DIMS) type the enclosing scope knows is passed as a
+                ;; parameter of that type, so the lifted body reads it on the unboxed element path as the
+                ;; enclosing function does (a SIFT local function of a heapsort, called from loops).
+                ((array-spec-local v) (push (cons (array-spec-local v) v) arrs))))))
+    (if (or fix dbl arrs)
+        (cons `(declare ,@(when fix `((type fixnum ,@(nreverse fix))))
+                        ,@(when dbl `((type double-float ,@(nreverse dbl))))
+                        ,@(loop for (spec . v) in (nreverse arrs) collect `(type ,spec ,v)))
+              fn-body)
+        fn-body)))
+
 (defun %calls-inside-lambda-p (name forms)
   "True when a call to NAME (or a mention of it) occurs inside a LAMBDA form of FORMS."
   (labels ((mentions (x)
@@ -295,7 +337,7 @@
              (< (%form-size fn-body (1+ *local-inline-body-size-limit*))
                 (1+ *local-inline-body-size-limit*)))
     (let ((decls '())
-          (rest fn-body)
+          (rest (if (and (stringp (car fn-body)) (cdr fn-body)) (cdr fn-body) fn-body))
           ;; NAME is excluded along with the parameters. A self-free body can
           ;; still name itself in a RETURN-FROM, which names the implicit
           ;; block -- and the expansion rebuilds that block itself, so the
@@ -373,14 +415,14 @@
    declaration (%SMALL-LOCAL-FN-P).")
 
 (defun %small-local-fn-decl-p (form)
-  "True when FORM is a DECLARE whose specifiers only declare types or IGNORE /
-   IGNORABLE: the substituted LET checks those types as the out-of-line entry does."
+  "True when FORM is a DECLARE whose specifiers only declare types, IGNORE /
+   IGNORABLE or OPTIMIZE: the substituted LET checks those types as the out-of-line entry does."
   (and (consp form) (eq (car form) 'declare)
        (every (lambda (spec)
                 (and (consp spec) (symbolp (car spec)) (car spec)
                      (not (member (car spec)
                                   '(special inline notinline ftype dynamic-extent
-                                    declaration optimize)))))
+                                    declaration)))))
               (cdr form))))
 
 (defun %small-local-fn-p (fdef)
@@ -459,6 +501,87 @@
                               thereis (or (> (incf seen) 20000) (walk (car rest))))))))
       (walk tree))))
 
+(defvar *boxed-capture-inline-body-size* 60
+  "Largest local function body, in conses, substituted because it assigns a variable of
+   the enclosing function (%BOXED-CAPTURE-FN-P).")
+
+(defun %calls-inlinable-local-fn-p (forms)
+  "True when FORMS call, as an operator, a local function in scope that is substituted
+   at its calls: what the substituted body reads becomes this function's own."
+  (labels ((walk (x)
+             (cond ((not (consp x)) nil)
+                   ((eq (car x) (quote quote)) nil)
+                   (t (or (and (symbolp (car x)) (car x)
+                               (let ((e (local-function-entry (car x))))
+                                 (and e (sixth e) t)))
+                          (do ((r x (cdr r)))
+                              ((not (consp r)) nil)
+                            (when (walk (car r)) (return t))))))))
+    (walk forms)))
+
+(defun %boxed-capture-fn-p (fdef)
+  "True when FDEF, an FLET definition, is small enough to substitute and its body
+   reads a variable of the enclosing function that is assigned somewhere. Out of
+   line that variable lives in a box and every counter step allocates; substituted,
+   it stays an ordinary local of the enclosing function."
+  (let ((params (cadr fdef))
+        (fn-body (cddr fdef)))
+    (and (listp params)
+         (every (lambda (p) (and p (symbolp p) (not (member p lambda-list-keywords))))
+                params)
+         (consp fn-body)
+         (every (lambda (f) (or (not (and (consp f) (eq (car f) (quote declare))))
+                                (%small-local-fn-decl-p f)))
+                fn-body)
+         (not (stringp (car fn-body)))
+         (<= (%form-size fn-body (1+ *boxed-capture-inline-body-size*))
+             *boxed-capture-inline-body-size*)
+         (or (some (lambda (sym) (and (local-entry sym) (boxed-var-p sym)))
+                   (find-free-vars-with-defaults params fn-body))
+             (%calls-inlinable-local-fn-p fn-body)))))
+
+(defvar *medium-local-inline-body-size* 200
+  "Largest local function body, in conses, substituted without an INLINE declaration when its
+   calls are few (%MEDIUM-LOCAL-FN-P).")
+
+(defvar *medium-local-inline-total-size* 400
+  "Largest body size times number of call sites substituted without an INLINE declaration
+   (%MEDIUM-LOCAL-FN-P): bounds the code the copies add.")
+
+(defun %local-fn-call-count (name forms)
+  "How many times NAME is the operator of a call in FORMS, quoted data not looked at."
+  (let ((n 0))
+    (labels ((walk (x)
+               (when (and (consp x) (not (eq (car x) 'quote)))
+                 (when (eq (car x) name) (incf n))
+                 (do ((r x (cdr r)))
+                     ((not (consp r)))
+                   (walk (car r))))))
+      (walk forms))
+    n))
+
+(defun %medium-local-fn-p (fdef body)
+  "True when FDEF, an FLET definition, is substituted at its calls although larger than
+   %SMALL-LOCAL-FN-P allows: a required-only lambda list, a body that declares nothing but types,
+   at most 8 calls in BODY, and a body size times the number of calls within
+   *MEDIUM-LOCAL-INLINE-TOTAL-SIZE*. Out of line, the arguments and the result are boxed at every
+   call; substituted, they stay raw locals."
+  (let ((params (cadr fdef))
+        (fn-body (cddr fdef)))
+    (and (listp params)
+         (every (lambda (p) (and p (symbolp p) (not (member p lambda-list-keywords))))
+                params)
+         (consp fn-body)
+         (every (lambda (f) (or (not (and (consp f) (eq (car f) 'declare)))
+                                (%small-local-fn-decl-p f)))
+                fn-body)
+         (not (and (stringp (car fn-body)) (null (cdr fn-body))))
+         (let ((size (%form-size fn-body (1+ *medium-local-inline-body-size*)))
+               (calls (%local-fn-call-count (car fdef) body)))
+           (and (<= size *medium-local-inline-body-size*)
+                (<= 1 calls 8)
+                (<= (* size calls) *medium-local-inline-total-size*))))))
+
 (defun %implicit-inline-names (fn-defs body &optional small)
   "The names of FN-DEFS to substitute at their call sites: those BODY declares
    INLINE, and those %NLX-LOCAL-FN-P picks unless BODY declares them NOTINLINE.
@@ -470,7 +593,8 @@
                  (not (member (car d) names :test #'eq))
                  (not (member (car d) notinline :test #'eq))
                  (not (%notinline-declared-in-p (car d) body))
-                 (or (and small (%small-local-fn-p d))
+                 (or (and small (or (%small-local-fn-p d) (%boxed-capture-fn-p d)
+                                    (%medium-local-fn-p d body)))
                      (and (< (%form-size (cddr d) *nlx-inline-body-size-limit*)
                              *nlx-inline-body-size-limit*)
                           (%nlx-local-fn-p (car d) (cddr d))))
@@ -630,11 +754,20 @@
                               (cdr d)))
                      decls)
               (consp forms) (null (cdr forms))
-              (let ((call (car forms)))
-                (and (consp call) (eq (car call) 'apply) (= (length call) 3)
-                     (symbolp (cadr call)) (cadr call) (null (symbol-package (cadr call)))
-                     (eq (caddr call) r)
-                     (not (eq (cadr call) r))))))))
+              (%flet-forwarder-funs (car forms) r)))))
+
+(defun %flet-forwarder-funs (call r)
+  "The function temporaries of CALL when it is (apply F R) or (funcall F (apply G R)), F and G
+   uninterned symbols other than R, as the list (F) or (F G); else NIL."
+  (flet ((tmp-p (x) (and (symbolp x) x (null (symbol-package x)) (not (eq x r)))))
+    (cond ((and (consp call) (eq (car call) 'apply) (= (length call) 3)
+                (tmp-p (cadr call)) (eq (caddr call) r))
+           (list (cadr call)))
+          ((and (consp call) (eq (car call) 'funcall) (= (length call) 3)
+                (tmp-p (cadr call))
+                (consp (caddr call)) (eq (car (caddr call)) 'apply) (= (length (caddr call)) 3)
+                (tmp-p (cadr (caddr call))) (eq (caddr (caddr call)) r))
+           (list (cadr call) (cadr (caddr call)))))))
 
 (defun %flet-mentions-function-p (name forms)
   "True when NAME occurs as (function NAME) or #'NAME anywhere in FORMS."
@@ -646,13 +779,16 @@
     (some #'walk forms)))
 
 (defun %flet-forwarders-rewrite (fn-defs body)
-  "When every definition of the FLET is an APPLY forwarder (see %FLET-FORWARDER-P) that is only
+  "When every definition of the FLET is an APPLY forwarder, (apply F r) or (funcall F (apply G r))
+   (see %FLET-FORWARDER-P), that is only
    called, never named by #', the FLET as a LET of the function values and a MACROLET whose
    calls are FUNCALLs: a call no longer builds a rest list for APPLY. NIL otherwise."
   (when (and fn-defs (every #'%flet-forwarder-p fn-defs)
              (notany (lambda (d) (%flet-mentions-function-p (car d) body)) fn-defs)
              (not (macrolet-shadowed-p 'apply)))
-    (let* ((vars (mapcar (lambda (d) (declare (ignore d)) (gensym "FWD")) fn-defs))
+    (let* ((funs (mapcar (lambda (d) (%flet-forwarder-funs (car (last d)) (cadr (cadr d)))) fn-defs))
+           ;; one variable per function temporary: (F) or (F G) for each definition
+           (vars (mapcar (lambda (fs) (mapcar (lambda (f) (declare (ignore f)) (gensym "FWD")) fs)) funs))
            (names (mapcar #'car fn-defs))
            (body (mapcar (lambda (form)
                            (if (and (consp form) (eq (car form) 'declare))
@@ -670,10 +806,54 @@
                                form))
                          body))
            (body (remove nil body)))
-      `(let ,(loop for v in vars for d in fn-defs collect (list v (cadr (car (last d)))))
-         (macrolet ,(loop for v in vars for n in names
-                          collect `(,n (&rest args) (list* 'funcall ',v args)))
+      `(let ,(loop for vs in vars for fs in funs append (mapcar #'list vs fs))
+         (macrolet ,(loop for vs in vars for n in names
+                          collect (if (cdr vs)
+                                      ;; (funcall F (apply G r)): the call is (funcall F (funcall G args...))
+                                      `(,n (&rest args)
+                                           (list 'funcall ',(first vs) (list* 'funcall ',(second vs) args)))
+                                      `(,n (&rest args) (list* 'funcall ',(first vs) args))))
            ,@body)))))
+
+(defun %local-ftype (name body)
+  "The (ARG-TYPES . RET-TYPE) an FTYPE declaration among the leading declarations
+   of BODY gives the local function NAME, or NIL."
+  (dolist (form body nil)
+    (unless (and (consp form) (eq (car form) 'declare)) (return nil))
+    (dolist (spec (cdr form))
+      (when (and (consp spec) (eq (car spec) 'ftype)
+                 (consp (cdr spec)) (consp (cddr spec))
+                 (member name (cddr spec) :test #'eq))
+        (let ((type (cadr spec)))
+          (when (and (consp type) (eq (car type) 'function)
+                     (consp (cdr type)) (listp (cadr type)))
+            (return-from %local-ftype
+              (cons (cadr type) (%single-value-type (car (cddr type)))))))))))
+
+(defun %local-typed-specs (name params fn-body body)
+  "The (ARG-SPECS . RET-SPEC) a local function NAME with required PARAMS can
+   take, from an FTYPE declaration among the leading declarations of BODY, or
+   from the parameter declarations and the inferred return type of FN-BODY.
+   Else NIL."
+  (when (and name (symbolp name) params
+             (labels-required-only-params-p params)
+             (<= (length params) 6))
+    (let* ((ftype (%local-ftype name body))
+           (arg-types (if ftype
+                          (car ftype)
+                          (mapcar (lambda (p) (%declared-param-type p fn-body)) params)))
+           (ret-type (if ftype
+                         (cdr ftype)
+                         (infer-body-return-type fn-body (mangle-name name) name))))
+      (when (and (or ftype (every #'identity arg-types))
+                 ret-type
+                 (= (length arg-types) (length params))
+                 (notany (lambda (a) (member a lambda-list-keywords)) arg-types))
+        (let* ((raw-args (mapcar #'%typed-kind-spec arg-types))
+               (raw-ret (%typed-kind-spec ret-type)))
+          (when (or raw-ret (some #'identity raw-args))
+            (cons (mapcar (lambda (s) (or s (list :object))) raw-args)
+                  (or raw-ret (list :object)))))))))
 
 (defun compile-flet (fn-defs body)
   "Compile (flet ((name (params) body...) ...) body...).
@@ -713,7 +893,9 @@
              ;; The captured variables become extra required parameters, keeping
              ;; their own names so the body reads them without being rewritten.
              (params (if plan (append (cadr fdef) (mapcar #'car caps)) (cadr fdef)))
-             (fn-body (cddr fdef))
+             (fn-body (if plan
+                            (%lift-capture-declarations caps (cddr fdef))
+                            (cddr fdef)))
              (name-str (mangle-name name))
              (key (gen-local name-str))
              ;; The 6th element of the entry is the inline plan: present only
@@ -729,12 +911,23 @@
                          (and plan
                               (not (and (nth 7 plan) (%calls-inside-lambda-p name body)))
                               plan)))
-             (pfn (%flet-pfn-info fdef plan inl-plan body)))
+             (pfn (%flet-pfn-info fdef plan inl-plan body))
+             (typed-specs (and (null plan)
+                               (%local-typed-specs name (cadr fdef) (cddr fdef) body)))
+             (typed-key (and typed-specs (gen-local "FTYPED"))))
         ;; Compile the lambda (in current scope, not extended)
         ;; CL spec: flet creates an implicit block named after the function
         ;; ((setf sym) names: block sym).
         (flet ((compile-the-lambda ()
-                 (let ((*lift-block-tags* (if plan (cstate-block-tags) nil)))
+                 (let ((*lift-block-tags* (if plan (cstate-block-tags) nil))
+                       (*lifted-siblings*
+                         (and plan
+                              (loop for c in caps
+                                    for e = (%lifted-sibling-entry (car c))
+                                    when e collect (cons (car c) e))))
+                       (*local-typed-entry-request*
+                         (and typed-specs
+                              (list name-str name typed-key typed-specs :flet))))
                    (compile-lambda params (if pfn
                                               (%pfn-wrap-body name fn-body (car pfn))
                                               (%local-fn-block-body name fn-body))))))
@@ -869,10 +1062,12 @@
   "The nested :body instruction list of a make-function/-direct/closure op, or
    NIL. Restricted to those ops so GETF never touches a non-plist instruction
    like (:ldc-i4 0)."
-  (when (and (consp instr)
-             (member (car instr)
-                     '(:make-function :make-function-direct :make-closure)))
-    (getf (cdr instr) :body)))
+  (when (consp instr)
+    (cond ((eq (car instr) :make-typed-function-direct)
+           (getf (cddr instr) :body))
+          ((member (car instr)
+                   '(:make-function :make-function-direct :make-closure))
+           (getf (cdr instr) :body)))))
 
 (defun %instr-tree-tco-orphan-free-p (instrs)
   "Apply %instr-list-tco-orphan-free-p to INSTRS and recursively to every nested
@@ -892,7 +1087,7 @@
   (and (consp instrs)
        (null (cdr instrs))
        (consp (car instrs))
-       (eq (caar instrs) :make-function-direct)
+       (member (caar instrs) '(:make-function-direct :make-typed-function-direct))
        (not (%instr-tree-contains-symbol-p instrs box-key))
        (%instr-tree-tco-orphan-free-p instrs)))
 
@@ -1400,6 +1595,9 @@
                           `(function
                             (lambda ()
                              (labels ,fn-defs
+                               ,@(loop for f in body
+                                       while (and (consp f) (eq (car f) 'declare))
+                                       collect f)
                                (vector ,@(mapcar (lambda (e) `(function ,(first e)))
                                                  fn-compile-list)))))))
                      (:castclass "LispFunction")
@@ -1416,47 +1614,60 @@
       ;; ((setf sym) names: block sym).
       ;; Pass name-str + set *tco-local-fn-key* so compile-lambda enables self-TCO.
       (dolist (entry fn-compile-list)
-        (let ((name (first entry))
-              (params (second entry))
-              (fn-body (third entry))
-              (key (fourth entry)))
-          (let* ((name-str (mangle-name name))
-                 ;; Rebind *tco-self-symbol* to THIS labels function's symbol:
-                 ;; the self-call identity check must match g, not a stale
-                 ;; enclosing defun (whose symbol would make a tail call to
-                 ;; that outer defun falsely TCO-branch to g's loop).
-                 (compile-thunk
-                   (lambda ()
-                     (let ((*cstate* (cstate-with *cstate*
-                                       +cs-tco-local-fn-key+ key
-                                       +cs-tco-self-symbol+ (if (symbolp name) name nil))))
-                       (compile-lambda params
-                                       (if (fifth entry)
-                                           (%pfn-wrap-body name fn-body (car (fifth entry)))
-                                           (%local-fn-block-body name fn-body))
-                                       name-str))))
-                 ;; Speculative direct+TCO: try compiling this labels fn
-                 ;; through the direct path so a single self-tail-recursion is
-                 ;; TCO'd instead of overflowing. Accept only when the generated
-                 ;; body is provably self-contained; otherwise recompile via the
-                 ;; unchanged closure path. Symbol-named fns only (the box key is
-                 ;; matched by name in compile-lambda / -function-body-direct).
-                 (lambda-instrs
-                   (if (symbolp name)
-                       (let ((spec-instrs
-                               (let ((*cstate* (cstate-with *cstate*
-                                                 +cs-labels-direct-speculation+
-                                                 (cons name-str key))))
-                                 (funcall compile-thunk))))
-                         (if (labels-direct-speculation-acceptable-p spec-instrs key)
-                             spec-instrs
-                             (funcall compile-thunk)))
-                       (funcall compile-thunk))))
-            (setf store-instrs
-                  (append store-instrs
-                          `((:ldloc ,key) (:ldc-i4 0)
-                            ,@lambda-instrs
-                            (:stelem-ref)))))))
+        (let* ((name (first entry))
+               (params (second entry))
+               (fn-body (third entry))
+               (key (fourth entry))
+               (name-str (mangle-name name))
+               (typed-specs (and (symbolp name)
+                                 (%local-typed-specs name params fn-body body)))
+               ;; Rebind *tco-self-symbol* to THIS labels function's symbol:
+               ;; the self-call identity check must match g, not a stale
+               ;; enclosing defun (whose symbol would make a tail call to
+               ;; that outer defun falsely TCO-branch to g's loop).
+               (compile-thunk
+                 (lambda ()
+                   (let ((*cstate* (cstate-with *cstate*
+                                     +cs-tco-local-fn-key+ key
+                                     +cs-tco-self-symbol+ (if (symbolp name) name nil))))
+                     (compile-lambda params
+                                     (if (fifth entry)
+                                         (%pfn-wrap-body name fn-body (car (fifth entry)))
+                                         (%local-fn-block-body name fn-body))
+                                     name-str))))
+               ;; Speculative direct+TCO: try compiling this labels fn
+               ;; through the direct path so a single self-tail-recursion is
+               ;; TCO'd instead of overflowing. Accept only when the generated
+               ;; body is provably self-contained; otherwise recompile via the
+               ;; unchanged closure path. Symbol-named fns only (the box key is
+               ;; matched by name in compile-lambda / -function-body-direct).
+               (typed-instrs
+                 (and typed-specs
+                      (let ((*cstate* (cstate-with *cstate*
+                                        +cs-labels-direct-speculation+
+                                        (cons name-str key)))
+                            (*local-typed-entry-request*
+                              (list name-str name key typed-specs :labels)))
+                        (funcall compile-thunk))))
+               (lambda-instrs
+                 (cond
+                   ((and typed-instrs
+                         (labels-direct-speculation-acceptable-p typed-instrs key))
+                    typed-instrs)
+                   ((not (symbolp name)) (funcall compile-thunk))
+                   (t (let ((spec-instrs
+                              (let ((*cstate* (cstate-with *cstate*
+                                                +cs-labels-direct-speculation+
+                                                (cons name-str key))))
+                                (funcall compile-thunk))))
+                        (if (labels-direct-speculation-acceptable-p spec-instrs key)
+                            spec-instrs
+                            (funcall compile-thunk)))))))
+          (setf store-instrs
+                (append store-instrs
+                        `((:ldloc ,key) (:ldc-i4 0)
+                          ,@lambda-instrs
+                          (:stelem-ref))))))
       ;; Compile body
       `(,@box-instrs
         ,@store-instrs
@@ -1679,3 +1890,16 @@
                 ,@dispatch-instrs
                 ,@all-section-code
                 (:label ,tcoend-label)))))))))
+
+(defun %lifted-sibling-local-functions (sibs local-keys)
+  "The *LOCAL-FUNCTIONS* entries a capture-lifted body gets for the lifted siblings SIBS (see *LIFTED-SIBLINGS*) it
+   calls. The function cell and each variable the sibling takes are parameters of this body, so each entry points
+   at the parameter's own slot; a call then passes those slots on."
+  (loop for (cell . e) in sibs
+        for cell-key = (cdr (assoc cell local-keys))
+        for caps = (loop for c in (fourth e)
+                         for k = (cdr (assoc (car c) local-keys))
+                         collect (and k (cons (car c) k)))
+        when (and cell-key (every #'identity caps))
+          do (incf *lifted-sibling-count*)
+          and collect (list (first e) cell-key nil caps (fifth e) nil (seventh e) nil)))

@@ -2,6 +2,15 @@ namespace DotCL;
 
 public sealed class Symbol : LispObject
 {
+    /// <summary>Set by the tree-walk evaluator once an operator has fallen through its special-form
+    /// dispatch to the default (function call) arm: a symbol that is not one of the dispatch's keys
+    /// never becomes one, so later forms with this operator go straight to that arm.</summary>
+    internal volatile bool MiniPlainOp;
+
+    private static int s_nextHash;
+    /// <summary>A hash for EQ / EQL tables made when the symbol is made: the identity hash of the runtime reads
+    /// the object header on every lookup.</summary>
+    internal readonly int IdHash = unchecked((int)((uint)System.Threading.Interlocked.Increment(ref s_nextHash) * 2654435761u));
     public string Name { get; }
 
     /// <summary>
@@ -40,6 +49,10 @@ public sealed class Symbol : LispObject
     // scenarios (ASP.NET); per-symbol locking / CAS is reserved for Step 2+
     // when contention shows up.
     public volatile LispObject? Value;
+    /// <summary>The type (DECLAIM (TYPE ty VAR)) proclaimed for this special variable, or null. SET, (SETF SYMBOL-VALUE),
+    /// PROGV and the initial value of DEFVAR / DEFPARAMETER check a value against it; LET and SETQ are
+    /// checked where they are compiled.</summary>
+    internal LispObject? DeclaredType;
     private volatile LispObject? _function;
     private volatile LispObject? _setfFunction;
     public LispObject? Function
@@ -101,6 +114,7 @@ public sealed class Symbol : LispObject
         internal FindClassMemo(LispObject cls, int epoch) { Class = cls; AsClass = cls as LispClass; Epoch = epoch; }
     }
     internal volatile FindClassMemo? ClassMemo;
+    internal ReaderCache? SlotCell;
 
     /// <summary>The type tables' answer for this symbol as a type name (see
     /// Runtime.TypeNameInfo): its DEFTYPE expander, if any, under the epoch and
@@ -143,7 +157,30 @@ public sealed class Symbol : LispObject
         get => _structParent;
         set => _structParent = value;
     }
-    public bool IsSpecial { get; set; }
+    // The epoch a symbol became special at is kept in a table of the special symbols, not in the symbol:
+    // a field here would make every symbol larger, and almost none is special.
+    private bool _isSpecial;
+    private static int s_specialEpoch;
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<Symbol, int> s_specialSince = new();
+
+    public bool IsSpecial
+    {
+        get => _isSpecial;
+        set
+        {
+            // The order symbols were proclaimed special in: the tree-walk evaluator binds a name
+            // dynamically only when it was special before the function that binds it was defined.
+            if (value && !_isSpecial) s_specialSince.TryAdd(this, System.Threading.Interlocked.Increment(ref s_specialEpoch));
+            _isSpecial = value;
+        }
+    }
+
+    /// <summary>The value of the special-proclamation counter at the moment this symbol became special
+    /// (0 when it is not special).</summary>
+    internal int SpecialSince => _isSpecial && s_specialSince.TryGetValue(this, out var e) ? e : 0;
+
+    /// <summary>How many symbols have been proclaimed special so far.</summary>
+    internal static int SpecialEpoch => System.Threading.Volatile.Read(ref s_specialEpoch);
 
     // True once this symbol has ever been dynamically bound (LET of a special,
     // PROGV, a restored snapshot) on any thread. A symbol that has not been is
@@ -153,6 +190,11 @@ public sealed class Symbol : LispObject
     // a stale TRUE only costs a scan that finds nothing, while a stale FALSE
     // would read past a live binding, so the flag is deliberately one-way.
     public bool EverDynamicallyBound;
+
+    // A special variable whose value must always be of one type (*PACKAGE*: a package). The assignment
+    // paths of DynamicBindings check it; the variable is also marked EverDynamicallyBound, so a plain
+    // SETQ takes the slow path.
+    public bool ValueMustBePackage;
 
     // Slot of this symbol in each thread's per-symbol binding counts
     // (DynamicBindings), assigned the first time it is bound. 0 = never bound.

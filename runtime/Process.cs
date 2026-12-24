@@ -443,6 +443,11 @@ public sealed class LispProcess : LispObject
         bool inDirect = unixDirect && IsFdTarget(input);
         bool outDirect = unixDirect && IsFdTarget(output);
         bool errDirect = unixDirect && (mergeErr ? outDirect : IsFdTarget(error));
+        // A child that writes to this process's standard output goes after what is already written:
+        // standard output (a file or a pipe) is held until the end of a line.
+#if !NETSTANDARD2_0
+        StdoutLineWriter.FlushPending();
+#endif
         // Unix: duplicate stdout's fd for stderr before exec, so one reader keeps write order.
         bool osMerged = mergeErr && unixDirect && !outInherit && !outDirect;
 

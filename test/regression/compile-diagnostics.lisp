@@ -115,3 +115,16 @@
     (multiple-value-bind (conds failure) (%cdg-conditions "cdg5.lisp" src)
       (list conds failure)))
   (nil nil))
+
+(deftest-emitting-only compile-diagnostics.compiler-macro-ignored-whole-and-environment
+  ;; IGNORE of the &WHOLE and &ENVIRONMENT variables of a compiler macro names variables that are
+  ;; bound, so it is not a declaration of an unknown variable; a truly unknown one still is
+  (flet ((unknown (src)
+           (%cdg-has (%cdg-conditions "cdg9.lisp" src) :style "IGNORE declaration for an unknown variable")))
+    (list (unknown "(defun cdg-f (a) a)
+                    (define-compiler-macro cdg-f (&whole form a) (declare (ignore form)) a)")
+          (unknown "(defun cdg-f (a) a)
+                    (define-compiler-macro cdg-f (a &environment env) (declare (ignore env)) a)")
+          (unknown "(defun cdg-f (a) a)
+                    (define-compiler-macro cdg-f (&whole form a) (declare (ignore form nope)) a)")))
+  (nil nil t))

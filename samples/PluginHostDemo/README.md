@@ -107,7 +107,8 @@ build-library --system word-stats.asd --search-path ../text-util ...`.
 
 ## Run
 
-Needs .NET SDK 10+.
+Needs .NET SDK 10+. In a dotcl checkout, first do the step under
+"Inside a dotcl checkout" below.
 
 ```sh
 cd samples/PluginHostDemo

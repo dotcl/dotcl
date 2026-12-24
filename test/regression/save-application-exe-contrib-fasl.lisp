@@ -31,8 +31,10 @@
     (list (and (probe-file (merge-pathnames "contrib/dotcl-gray/dotcl-gray.fasl" dir)) t)
           (and (search "HAS" (let ((r (dotcl:run-process exe nil))) (concatenate 'string (second r) (third r)))) t))))
 
+;;; An emit-free build cannot save an application, so a staged tree (left by a pack) is
+;;; treated like an unstaged one there: only the project file is checked.
 (deftest save-application-exe-contrib-fasl
-  (if (saecf-staged-p)
+  (if (and (saecf-staged-p) (emitting-mode-p))
       (saecf-build)
       (list (and (search "<ExcludeFromSingleFile>true</ExcludeFromSingleFile>"
                          (saecf-text "runtime/runtime.csproj"))

@@ -312,8 +312,8 @@ public static class DotclBuild
     /// Walk an ASDF system's <c>:depends-on</c> graph (dependency-first) and
     /// emit one fasl path per line in load order, excluding the root system.
     /// Output goes to <paramref name="manifestOut"/> (or stdout when null).
-    /// A dep system whose <c>&lt;name&gt;.fasl</c> is missing or older than its
-    /// .asd, its files or the fasls of its own dependencies is compiled on the
+    /// A dep system whose <c>&lt;name&gt;.fasl</c> is missing, or whose .asd, files or
+    /// dependency fasls are not the ones it was built from, is compiled on the
     /// fly. When <paramref name="rootSourcesOut"/>
     /// is non-null, also writes the root system's component source paths in
     /// declared order (used by MSBuild as Inputs). <paramref name="targetRid"/>,
@@ -425,6 +425,126 @@ public static class DotclBuild
             Runtime.ReadFromString(new LispObject[] { new LispString(form) })));
     }
 
+    // -- State between builds in one process ------------------------------------
+    // An MSBuild worker process runs the tasks of many builds in one Lisp image,
+    // and may outlive the `dotnet build` that started it. ASDF keeps a system it
+    // has read under its name, and LOAD-ASD of another file of that name does
+    // nothing, so a second project (or a copy of the first) built the first one's
+    // sources. A build therefore undoes, before it starts, what builds of another
+    // project added, and always re-reads the .asd it was pointed at. What was
+    // there before the first build (a host's own registrations) is left alone.
+    private const string BuildStateHelper = @"
+(progn
+(defvar *%build-key* nil)
+(defvar *%build-dirs* nil)      ; directories of the project that *%BUILD-KEY* names
+(defvar *%build-systems* nil)   ; names of the systems builds have registered
+(defvar *%build-registry* nil)  ; entries builds have added to *CENTRAL-REGISTRY*
+(defvar *%build-mark* nil)      ; (systems . registry) as this build started
+
+(defun %build-path (p)
+  (and p (substitute #\/ #\\ (namestring (or (probe-file p) p)))))
+
+;; A loaded system from outside the previous project stays: a helper that a
+;; build-init script or :defsystem-depends-on loaded would be loaded a second
+;; time. Every other system a build registered is read again when asked for.
+(defun %build-keeps-p (system)
+  (and (asdf:component-loaded-p system)
+       (let ((source (%build-path (asdf:system-source-file system))))
+         (or (null source)
+             (notany (lambda (dir) (eql 0 (search dir source))) *%build-dirs*)))))
+
+;; True when the previous build in this image was of another project.
+(defun %begin-project-build (key asd dirs)
+  (let ((switched (and *%build-key* (not (equal key *%build-key*)))))
+    (when switched
+      (setf *%build-systems*
+            (remove-if-not (lambda (name)
+                             (let ((system (asdf:registered-system name)))
+                               (when system
+                                 (or (%build-keeps-p system)
+                                     (progn (asdf:clear-system name) nil)))))
+                           *%build-systems*))
+      (setf asdf:*central-registry*
+            (remove-if (lambda (entry) (member entry *%build-registry* :test #'equal))
+                       asdf:*central-registry*)
+            *%build-registry* nil))
+    (let ((root (%build-path asd)))
+      (dolist (name (asdf:registered-systems))
+        (let ((system (asdf:registered-system name)))
+          (when (and system
+                     (equal root (%build-path (asdf:system-source-file system))))
+            (asdf:clear-system name)))))
+    (setf *%build-key* key
+          *%build-dirs* (mapcar #'%build-path dirs)
+          *%build-mark* (cons (asdf:registered-systems)
+                              (copy-list asdf:*central-registry*)))
+    switched))
+
+(defun %end-project-build ()
+  (when *%build-mark*
+    (setf *%build-systems*
+          (union *%build-systems*
+                 (set-difference (asdf:registered-systems) (car *%build-mark*)
+                                 :test #'equal)
+                 :test #'equal)
+          *%build-registry*
+          (union *%build-registry*
+                 (set-difference asdf:*central-registry* (cdr *%build-mark*)
+                                 :test #'equal)
+                 :test #'equal)
+          *%build-mark* nil)))
+)";
+
+    /// <summary>The builds this process has started: project and phase.</summary>
+    private static readonly HashSet<(string Key, string Phase)> _buildsStarted = new();
+
+    /// <summary>Start a project build: see the note on BuildStateHelper. Call
+    /// after ASDF is required and before the search paths are registered, and
+    /// dispose the result when the
+    /// build is over.</summary>
+    private static IDisposable BeginProjectBuild(string phase, string absAsd,
+                                                 string[]? searchPaths, string[]? buildInit)
+    {
+        EvalLisp(BuildStateHelper);
+        var dirs = new List<string>
+        {
+            (System.IO.Path.GetDirectoryName(absAsd) ?? ".") + "/",
+        };
+        foreach (var d in searchPaths ?? Array.Empty<string>())
+        {
+            var t = d.Trim().Trim('"');
+            if (t.Length > 0) dirs.Add(System.IO.Path.GetFullPath(t).TrimEnd('/', '\\') + "/");
+        }
+        var key = string.Join("\n",
+            new[] { absAsd }.Concat(searchPaths ?? Array.Empty<string>())
+                            .Concat(buildInit ?? Array.Empty<string>()));
+        var form = $"(%begin-project-build {LispStringLiteral(key)} {LispStringLiteral(absAsd)} "
+                 + $"(list {string.Join(" ", dirs.Select(LispStringLiteral))}))";
+        var switched = Runtime.Eval(MultipleValues.Primary(
+            Runtime.ReadFromString(new LispObject[] { new LispString(form) })));
+        // Another project may have redefined what a dependency fasl defines, under
+        // the same package names, so none of them counts as loaded any more.
+        if (MultipleValues.Primary(switched) is not Nil)
+            lock (_loadedDepFasls)
+                foreach (var k in _loadedDepFasls.Keys.ToList())
+                    _loadedDepFasls[k] = default;
+        // Constants of the same name as an earlier build's, another project's or
+        // this one's before an edit, take the new value, as in a fresh process.
+        Runtime.ReplaceConstants = _buildsStarted.Any(b => b.Key != key)
+                                   || _buildsStarted.Contains((key, phase));
+        _buildsStarted.Add((key, phase));
+        return new ProjectBuildScope();
+    }
+
+    private sealed class ProjectBuildScope : IDisposable
+    {
+        public void Dispose()
+        {
+            Runtime.ReplaceConstants = false;
+            EvalLisp("(%end-project-build)");
+        }
+    }
+
     private static void ResolveDepsCore(string asdPath, string? manifestOut, string? rootSourcesOut, string? targetRid = null, string[]? buildInit = null, string[]? searchPaths = null)
     {
         var absAsd = System.IO.Path.GetFullPath(asdPath);
@@ -432,7 +552,7 @@ public static class DotclBuild
             throw new System.IO.FileNotFoundException($"resolve-deps: file not found: {absAsd}", absAsd);
 
         // Bring asdf in. (require "asdf") goes through module-provide-contrib
-        // and side-effects *central-registry* with shipped contrib subdirs.
+        // and makes the shipped contrib systems findable by name.
         Runtime.Eval(MultipleValues.Primary(
             Runtime.ReadFromString(new LispObject[] { new LispString("(require \"asdf\")") })));
         // Before any .asd is read: a stock asdf.asd visible to the build would
@@ -449,10 +569,17 @@ public static class DotclBuild
             RedirectAsdfOutput(System.IO.Path.Combine(mDir ?? ".", "asdf-cache"));
         }
 
+        using var build = BeginProjectBuild("resolve", absAsd, searchPaths, buildInit);
+
         // Declarative external system dirs (<DotclAsdSearchPath>), then the
         // build-init scripts (escape hatch, can override / do more).
         RegisterAsdSearchPaths(searchPaths);
         LoadBuildInitScripts(buildInit);
+
+        // Lisp's OPEN merges a relative name with *DEFAULT-PATHNAME-DEFAULTS*, which
+        // does not follow the directory an MSBuild node changes to for each project.
+        if (rootSourcesOut != null)
+            rootSourcesOut = System.IO.Path.GetFullPath(rootSourcesOut);
 
         var asdLisp = absAsd.Replace("\\", "/");
         var manifestForm = manifestOut == null
@@ -610,8 +737,13 @@ public static class DotclBuild
                 continue;
             }
             var depFasls = depNames.Where(faslOf.ContainsKey).Select(d => faslOf[d]);
-            if (FaslIsStale(fasl, inputs.Concat(depFasls)))
+            // Taken before the compile, so an edit made while it runs is seen next time.
+            var state = InputState(inputs.Concat(depFasls));
+            var stateFile = fasl + ".inputs";
+            if (FaslIsStale(fasl, stateFile, state))
             {
+                // A compile that fails must not leave a fasl that looks built.
+                System.IO.File.Delete(stateFile);
                 // What this system is compiled against has to be loaded first:
                 // the fasls of the dependencies before it that were up to date
                 // and so have not been loaded into this image.
@@ -619,6 +751,7 @@ public static class DotclBuild
                 progress.WriteLine($"[resolve-deps] compiling {name}...");
                 progress.Flush();
                 Runtime.BuildDependencyFasl(fasl, ListToStringArray(e[6]));
+                System.IO.File.WriteAllText(stateFile, state);
                 NoteDepFaslLoaded(fasl);
             }
             faslOf[name] = fasl;
@@ -635,6 +768,8 @@ public static class DotclBuild
         else
         {
             WriteIfChanged(manifestOut, lines);
+            if (rootSourcesOut != null)
+                WriteRootState(manifestOut, absAsd, rootSourcesOut, buildInit);
         }
     }
 
@@ -681,22 +816,53 @@ public static class DotclBuild
     internal const string RequireLinePrefix = "require ";
 
     /// <summary>
-    /// True when <paramref name="fasl"/> has to be built: it is missing, or one of
-    /// <paramref name="inputs"/> (the system's .asd and files, and the fasls of
-    /// the systems it depends on) was written after it. Only the presence of the
-    /// fasl used to count, so a dependency whose source changed went on shipping
-    /// the fasl of the first build until someone deleted it by hand. Comparing
-    /// against the dependencies' fasls carries a rebuild down the graph, as ASDF
-    /// does: a dependent may have expanded a macro that has just changed.
+    /// What a fasl was built from: the runtime that compiled it, and each input
+    /// file with its write time and size. Any difference means another build,
+    /// not only a later time: a file replaced by a copy with an older date (a
+    /// restored backup, another release of a library unpacked from its archive)
+    /// is as changed as an edited one.
     /// </summary>
-    private static bool FaslIsStale(string fasl, IEnumerable<string> inputs)
+    private static string InputState(IEnumerable<string> inputs)
     {
-        if (!System.IO.File.Exists(fasl)) return true;
-        var built = System.IO.File.GetLastWriteTimeUtc(fasl);
+        var b = new System.Text.StringBuilder();
+        b.Append("runtime ").Append(typeof(Runtime).Assembly.ManifestModule.ModuleVersionId).Append('\n');
         foreach (var p in inputs)
-            if (System.IO.File.Exists(p) && System.IO.File.GetLastWriteTimeUtc(p) > built)
-                return true;
-        return false;
+        {
+            var f = new System.IO.FileInfo(p);
+            b.Append(p).Append('\t');
+            if (f.Exists) b.Append(f.LastWriteTimeUtc.Ticks).Append('\t').Append(f.Length);
+            b.Append('\n');
+        }
+        return b.ToString();
+    }
+
+    /// <summary>
+    /// True when <paramref name="fasl"/> has to be built: it is missing, or
+    /// <paramref name="stateFile"/> does not record <paramref name="state"/>,
+    /// the <see cref="InputState"/> of the system's .asd, its files and the fasls
+    /// of the systems it depends on. Comparing against the dependencies' fasls
+    /// carries a rebuild down the graph, as ASDF does: a dependent may have
+    /// expanded a macro that has just changed.
+    /// </summary>
+    private static bool FaslIsStale(string fasl, string stateFile, string state)
+        => !System.IO.File.Exists(fasl)
+           || !System.IO.File.Exists(stateFile)
+           || System.IO.File.ReadAllText(stateFile) != state;
+
+    /// <summary>
+    /// Record the <see cref="InputState"/> of the root system's inputs in a file
+    /// beside the manifest. The build lists it as an input of the root compile,
+    /// whose own up-to-date check only sees a file that is newer than the fasl.
+    /// </summary>
+    private static void WriteRootState(string manifestOut, string absAsd, string rootSourcesOut,
+                                       string[]? buildInit)
+    {
+        var dir = System.IO.Path.GetDirectoryName(System.IO.Path.GetFullPath(manifestOut)) ?? ".";
+        var inputs = new[] { absAsd }
+            .Concat(System.IO.File.ReadAllLines(rootSourcesOut))
+            .Concat(buildInit ?? Array.Empty<string>());
+        WriteIfChanged(System.IO.Path.Combine(dir, "dotcl-root-state.txt"),
+                       InputState(inputs).TrimEnd('\n').Split('\n').ToList());
     }
 
     /// <summary>
@@ -770,6 +936,8 @@ public static class DotclBuild
         // Route ASDF's compile cache under obj/ so `dotnet clean` clears it and a
         // stale user-cache fasl can't shadow a regenerated source (dotcl/dotcl#53).
         RedirectAsdfOutput(System.IO.Path.Combine(outDir ?? ".", "asdf-cache"));
+
+        using var build = BeginProjectBuild("compile", absAsd, searchPaths, buildInit);
 
         // Declarative external system dirs (<DotclAsdSearchPath>), then the
         // build-init scripts (escape hatch, can override / do more).
@@ -899,6 +1067,8 @@ public static class DotclBuild
             $@"(dotcl.cil-compiler::compile-file-concatenated-collecting ""{concatLisp}"" ""{outLisp}"")";
         var prevEmit = Runtime.EmitBuildSourceLocations;
         Runtime.EmitBuildSourceLocations = true;
+        // A warning the compiler prints for the concatenated unit names the original source and line, as a compile error does.
+        Runtime.SetBuildWarningRemap(concatLisp, lineMap);
         // Debug build: emit a Portable PDB from the project compile. For a
         // single-source project point the PDB document at the real .lisp (so F5
         // breaks in the user's source, not the generated concat unit); a
@@ -932,6 +1102,7 @@ public static class DotclBuild
             Runtime.BuildEmitPdb = prevEmitPdb;
             Runtime.BuildDebugSourceOverride = prevDebugSrc;
             Runtime.BuildDebugLineMap = prevLineMap;
+            Runtime.SetBuildWarningRemap(null, null);
             DynamicBindings.Set(hookSym, oldHook);
             // The concatenated unit and the preamble are intermediates: the fasl
             // (and its PDB, which names the real sources through lineMap or the
@@ -1286,7 +1457,7 @@ public static class DotclBuild
     /// bytes of each source with no separators, so source file k begins at concat
     /// line (1 + total newlines in files 0..k-1). Returns entries sorted by start
     /// line so a concat line L maps to the last entry with startLine &lt;= L.
-    private static (int startLine, string path)[] BuildConcatLineMap(string[] sourcePaths)
+    internal static (int startLine, string path)[] BuildConcatLineMap(string[] sourcePaths)
     {
         var map = new (int, string)[sourcePaths.Length];
         int start = 1;

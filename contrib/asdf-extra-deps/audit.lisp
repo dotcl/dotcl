@@ -24,7 +24,7 @@
 ;;;   :parallel contrib/asdf-parallel, with JOBS compiles at once.
 ;;;
 ;;; It then compares the fasls of the two builds: byte for byte, or on dotcl,
-;;; whose fasls differ in every build, with bench/parallel-compile/fasl-digest.cs
+;;; whose fasls differ in every build, with fasl-digest.cs (next to this file)
 ;;; (*FASL-DIGEST*). In the :PLAN and :REVERSE orders each compile starts with
 ;;; *GENSYM-COUNTER* at 0, so that what was compiled before does not show in
 ;;; the names of uninterned symbols; against :PARALLEL, dotcl's comparison
@@ -59,7 +59,7 @@
 (defvar *here* (or *compile-file-truename* *load-truename*))
 
 (defvar *fasl-digest*
-  (merge-pathnames "../../bench/parallel-compile/fasl-digest.cs" *here*)
+  (merge-pathnames "fasl-digest.cs" *here*)
   "The fasl-digest.cs program that compares dotcl fasls.")
 
 (defparameter *strong-kinds*

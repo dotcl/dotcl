@@ -53,6 +53,11 @@ internal static class GrayStreamLookup
 
     internal static readonly Cached StreamWriteByte = new("STREAM-WRITE-BYTE");
     internal static readonly Cached StreamReadByte = new("STREAM-READ-BYTE");
+    internal static readonly Cached StreamReadChar = new("STREAM-READ-CHAR");
+    internal static readonly Cached StreamPeekChar = new("STREAM-PEEK-CHAR");
+    internal static readonly Cached StreamUnreadChar = new("STREAM-UNREAD-CHAR");
+    internal static readonly Cached StreamReadSequence = new("STREAM-READ-SEQUENCE");
+    internal static readonly Cached StreamWriteSequence = new("STREAM-WRITE-SEQUENCE");
 }
 
 /// <summary>

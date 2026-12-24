@@ -62,3 +62,27 @@
     (%arf-curry-loop f 10)
     (< (/ (min-allocated-bytes (lambda () (%arf-curry-loop f 100000))) 100000.0) 48))
   t)
+
+;;; Two and three fixed arguments ahead of the &REST variable go to the target the same way, with no array
+;;; for the fixed arguments.
+
+(deftest apply-rest-forward-small.counts-two-three-fixed
+  (flet ((l (&rest xs) (copy-list xs)))
+    (list (funcall (%arf-2 #'l :a :b) 1 2 3 4 5) (funcall (%arf-2 #'+ 1 2) 3)
+          (funcall (%arf-3 #'l :a :b :c)) (funcall (%arf-3 #'l :a :b :c) 1 2)
+          (funcall (%arf-3 #'l :a :b :c) 1 2 3 4 5)
+          (multiple-value-list (funcall (%arf-3 #'values 1 2 3) 4))
+          (let ((g (lambda (&rest m) (setf (car m) 9) (apply #'l 1 2 m)))) (funcall g 5 6))))
+  ((:a :b 1 2 3 4 5) 6 (:a :b :c) (:a :b :c 1 2) (:a :b :c 1 2 3 4 5) (1 2 3 4) (1 2 9 6)))
+
+(deftest-compiled-only apply-rest-forward-small.alloc-two-fixed
+  (let ((f (%arf-2 #'+ 1 2)))
+    (%arf-loop f 10)
+    (< (/ (min-allocated-bytes (lambda () (%arf-loop f 100000))) 100000.0) 48))
+  t)
+
+(deftest-compiled-only apply-rest-forward-small.alloc-three-fixed
+  (let ((f (%arf-3 #'+ 1 2 3)))
+    (%arf-loop f 10)
+    (< (/ (min-allocated-bytes (lambda () (%arf-loop f 100000))) 100000.0) 48))
+  t)

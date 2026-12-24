@@ -45,7 +45,19 @@
     ;; The steps of a MAPHASH opened the same way, made and compiled by the
     ;; compiler's MAPHASH handler only.
     "%HASH-WALK-BEGIN" "%HASH-WALK-NEXT" "%HASH-WALK-KEY" "%HASH-WALK-VALUE"
-    "%HASH-WALK-END")
+    "%HASH-WALK-END"
+    ;; The %AREF-SET handler wraps a BLOCK stored into an integer array in it and compiles
+    ;; it in the same step; no macro expands into it.
+    "%CHECKED-LONG"
+    ;; The same handler wraps a masked store (LOGAND X MASK) into an octet or word array in it and compiles it
+    ;; in the same step; no macro expands into it.
+    "%MASKED-LONG"
+    ;; COMPILE-TAGBODY wraps the body statements of a counting loop in it and compiles them in the same step
+    ;; (the loop variable known to be in a narrower range there); no macro expands into it.
+    "%NARROW-INT-RANGE"
+    ;; A substituted local function whose body returns from a block the call site hides: the call-site compile
+    ;; wraps the substituted form in it and compiles it in the same step; no macro expands into it.
+    "%RESTORE-BLOCKS")
   "Intrinsics that must NOT have a function binding, with the reason each.")
 
 (defun %ifb-handler-table ()

@@ -65,9 +65,8 @@
 ;;; The output buffer is made by the first write: a stream only read from (a
 ;;; request body in a MemoryStream) does not pay for it.
 (defun %bbin-stream-bytes (ms)
-  (let ((b0 (dotnet:static "System.GC" "GetAllocatedBytesForCurrentThread")))
-    (dotnet:to-stream ms :binary t)
-    (- (dotnet:static "System.GC" "GetAllocatedBytesForCurrentThread") b0)))
+  (min-allocated-bytes-logged (lambda () (dotnet:to-stream ms :binary t)
+    )))
 
 (deftest-compiled-only binary-buffered-write.buffer-only-when-written
   (let ((ms (dotnet:new "System.IO.MemoryStream")))

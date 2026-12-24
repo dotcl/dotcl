@@ -320,8 +320,15 @@ public static class ReplLoop
                     // so can overwrite the values it reads.
                     ReplHistory.BeforeEval(form);
                     var result = Runtime.Eval(form);
+                    // Every value the form returned is printed, one per line, and (VALUES) prints
+                    // nothing, as the REPL of every other implementation does; the history keeps
+                    // them all (/), and * the first.
+                    var values = MultipleValues.Of(result);
                     ReplHistory.AfterEval(result);
-                    Out.WriteLine(ReplColor.ForOut("RESULT", Runtime.FormatTop(result, true)));
+                    // Output the form wrote that does not end in a newline is not run into the value.
+                    Runtime.FreshLine0();
+                    foreach (var value in values)
+                        Out.WriteLine(ReplColor.ForOut("RESULT", Runtime.FormatTop(value, true)));
                 }
                 }
                 finally

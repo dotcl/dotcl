@@ -8,9 +8,8 @@
 
 (defun fik-bytes (thunk)
   (funcall thunk)
-  (let ((b0 (dotnet:static "System.GC" "GetAllocatedBytesForCurrentThread")))
-    (dotimes (i 1000) (funcall thunk))
-    (- (dotnet:static "System.GC" "GetAllocatedBytesForCurrentThread") b0)))
+  (min-allocated-bytes-logged (lambda () (dotimes (i 1000) (funcall thunk))
+    )))
 
 (deftest find-if-key-inline.answers
   (let ((gs (list (make-fik-g :ex 3) (make-fik-g :ex 5) (make-fik-g :ex 8))) (k 5))

@@ -214,6 +214,13 @@
    whose body a call can enter directly while the name still holds the function
    the file defined (name -> number of arguments).")
 
+(defvar *same-file-inline-special-snapshots* (make-hash-table :test #'eq :synchronized t)
+  "name -> the symbols of the body of NAME's *SAME-FILE-INLINE-DEFS* entry that were
+   globally special when the DEFUN was compiled. A call later in the file may
+   substitute the body only while no other symbol of it has become special since:
+   the body was compiled with those variables lexical, and a DEFVAR in between must
+   not change what a binding in it means.")
+
 (defvar *same-file-inline-defs* nil
   "While COMPILE-FILE compiles one file: name -> (PARAMS . BODY) for the small
    DEFUNs compiled so far from it that a call later in the file may substitute
@@ -572,6 +579,34 @@
   (loop for acc in accessors
         for idx in indices
         do (setf (gethash acc *typed-vector-struct-accessors*) idx)))
+
+(defvar *typed-vector-struct-setters* (make-hash-table :test #'eq :synchronized t)
+  "Accessor symbol -> slot index, for the untyped, writable slots of a DEFSTRUCT with
+   (:TYPE VECTOR) or (:TYPE (VECTOR ELT)). (SETF (ACC OBJ) V) is compiled as the
+   (SETF (AREF OBJ IDX) V) the setter DEFUN computes, so a value stored into a
+   vector of (UNSIGNED-BYTE 64) is not boxed for a call to (SETF ACC). Dropped when
+   (SETF ACC) is redefined by another DEFUN.")
+
+(defun %register-typed-vector-struct-setters (accessors indices)
+  "Record ACCESSORS, whose (SETF ACC) is a plain AREF store, with the slot INDICES."
+  (loop for acc in accessors
+        for idx in indices
+        do (setf (gethash acc *typed-vector-struct-setters*) idx)))
+
+(defun %typed-vector-struct-write-index (place)
+  "For PLACE a form (ACC X) naming a slot recorded in *TYPED-VECTOR-STRUCT-SETTERS*, the
+   slot index; else NIL. Not when ACC or (SETF ACC) is a local function, or ACC is NOTINLINE."
+  (and (consp place)
+       (symbolp (car place)) (car place)
+       (consp (cdr place)) (null (cddr place))
+       (let ((idx (gethash (car place) *typed-vector-struct-setters*)))
+         (and idx
+              (not (local-function-entry (car place)))
+              (not (local-function-entry (list 'setf (car place))))
+              (not (macrolet-shadowed-p (car place)))
+              (not (member (car place) *notinline-functions*))
+              (not (%global-notinline-p (car place)))
+              idx))))
 
 (defvar *declaimed-ftype-names* (make-hash-table :test #'equal :synchronized t)
   "Names given a global FTYPE proclamation of any shape, (FTYPE FUNCTION NAME) included.
@@ -1033,7 +1068,7 @@
 ;;; of 60,000 IL bytes, 20,000 IL instructions, 2,000 basic blocks, 2,000 locals
 ;;; or 8,000 references to locals and arguments. These are constants of the JIT,
 ;;; the same from .NET 6 to 10, and a release runtime has no setting that moves
-;;; them; bench/jit-minopts counts the methods that cross them. Code that copies
+;;; them; a tool that counts the methods that cross them. Code that copies
 ;;; or expands a body takes its size budget from here.
 (defconstant +jit-optimize-max-il-instructions+ 20000
   "IL instructions past which RyuJIT stops optimizing a method.")
@@ -1911,10 +1946,40 @@
 ;; Phase profiler hook. Resolved at load time in the TARGET (the SBCL
 ;; cross-compile host has no DOTCL package), same shape as
 ;; *known-type-name-p-fn*. NIL =&gt; WITH-PHASE is a plain PROGN.
-(defvar *phase-time-fn*
+;; NIL unless DOTCL_PHASE_PROF=1 (the C# side answers %PASS-PROF-ENABLED-P), so with the profiler
+;; off WITH-PHASE and WITH-PASS cost one test of this variable and allocate no closure.
+(defun %prof-hook (name)
   (ignore-errors
-   (let ((sym (find-symbol "%PHASE-TIME" "DOTCL")))
-     (and sym (fboundp sym) (symbol-function sym)))))
+   (let ((on (find-symbol "%PASS-PROF-ENABLED-P" "DOTCL"))
+         (sym (find-symbol name "DOTCL")))
+     (and on (fboundp on) (funcall on)
+          sym (fboundp sym) (symbol-function sym)))))
+
+(defvar *phase-time-fn* (%prof-hook "%PHASE-TIME"))
+
+;; The exclusive-time stage profiler (PassTimer in the runtime), (dotcl:phase-report) prints it.
+(defvar *pass-time-fn* (%prof-hook "%PASS-TIME"))
+
+(defmacro with-pass (name &body body)
+  "Charge BODY's exclusive time to the compiler stage NAME when DOTCL_PHASE_PROF=1 is on."
+  `(if *pass-time-fn*
+       (funcall *pass-time-fn* ,name (lambda () ,@body))
+       (progn ,@body)))
+
+(defmacro defun/pass (name pass-name lambda-list &body body)
+  "DEFUN NAME as usual, with the time of each call charged to PASS-NAME by the stage profiler when
+   DOTCL_PHASE_PROF=1 is on. Off, a call costs one more call and one test of *PASS-TIME-FN*.
+   LAMBDA-LIST takes required and &optional parameters only."
+  (let* ((inner (intern (concatenate 'string "%" (symbol-name name) "-1") (symbol-package name)))
+         (vars (loop for p in lambda-list
+                     unless (member p '(&optional))
+                       collect (if (consp p) (car p) p))))
+    `(progn
+       (defun ,inner ,lambda-list ,@body)
+       (defun ,name ,lambda-list
+         (if *pass-time-fn*
+             (funcall *pass-time-fn* ,pass-name (lambda () (,inner ,@vars)))
+             (,inner ,@vars))))))
 
 (defmacro with-phase (name &body body)
   "Charge BODY's elapsed time to phase NAME when DOTCL_PHASE_PROF=1 is on."
@@ -1994,12 +2059,47 @@
                    (dolist (i items r) (setf r (cons i r))))
                  x)))))
 
+(defvar *fmc-frames-trusted* nil
+  "True while the mutation walk is at a place where *LEXICAL-DECL-FRAMES* is what code generation
+   will have there: the frames of the scope being analysed and of the binding forms the walk has
+   entered are all present. An &ENVIRONMENT macro's expansion made then, which asked the
+   environment about declarations, is good for the analysis (it is made again at code generation).")
+
+(defvar *walk-frames-record* (make-hash-table :test #'eq :weakness :key :synchronized t)
+  "Debug (DOTCL_CHECK_WALK_FRAMES): the declaration frames an analysis walk expanded a form with.")
+
+(defun %check-walk-frames-p ()
+  #+dotcl (and (dotcl:getenv "DOTCL_CHECK_WALK_FRAMES") t)
+  #-dotcl nil)
+
+(defun %decl-frames-comparable (frames)
+  "FRAMES without the kinds that bind no variable or function and carry no declaration."
+  (remove-if (lambda (f) (member (car f) '(:block :tagbody))) frames))
+
+(defun %decl-frames-equal (a b)
+  (let ((a (%decl-frames-comparable a)) (b (%decl-frames-comparable b)))
+    (and (= (length a) (length b))
+         (every (lambda (x y)
+                  (and (eq (car x) (car y))
+                       (equal (%frame-variables x) (%frame-variables y))
+                       (equal (%frame-functions x) (%frame-functions y))
+                       (equal (%body-declaration-specs (cddr x))
+                              (%body-declaration-specs (cddr y)))))
+                a b))))
+
 (defun cached-macroexpand (form expander)
   "Expand FORM using EXPANDER, memoizing the result per (FORM, *macroexpand-scope*)
    in *macroexpand-cache*.  If the cache is NIL (outside a compile-toplevel) falls
    through to a plain funcall so that eval / macrolet restore paths are unaffected.
    An expansion kept under *EXPANSION-SM-DEPENDENT* is reused only where the
    visible symbol macro names resolve as they did when it was made."
+  (when (and *macroexpand-cache* (not *sm-walker-context*) (%check-walk-frames-p))
+    (let ((rec (gethash form *walk-frames-record*)))
+      (when (and rec (not (%decl-frames-equal rec *lexical-decl-frames*)))
+        (format *error-output* "~&WALK-FRAME-MISMATCH ~s~%  walk: ~s~%  code: ~s~%"
+                (car form)
+                (mapcar (lambda (f) (list (car f) (%frame-variables f))) rec)
+                (mapcar (lambda (f) (list (car f) (%frame-variables f))) *lexical-decl-frames*)))))
   (if *macroexpand-cache*
       (let ((by-scope (let ((table (car *macroexpand-cache*)))
                         (if table (gethash form table '()) '())))
@@ -2039,8 +2139,9 @@
                                   (if earlier
                                       (error earlier)
                                       (with-phase "macroexpand"
-                                        (%unshare-ltv-forms
-                                         (%expand-through-hook expander form)))))
+                                        (with-pass "macroexpand"
+                                          (%unshare-ltv-forms
+                                           (%expand-through-hook expander form))))))
                          done t)
                    (setf uncacheable *expansion-uncacheable*
                          unreusable *expansion-unreusable*
@@ -2323,9 +2424,10 @@
 (defparameter +cs-proven-type-locals+ 33)
 (defparameter +cs-tco-checked+ 34)
 (defparameter +cs-array-spec-locals+ 35)
+(defparameter +cs-catch-tags+ 36)
 (defparameter +cstate-empty+
   (vector '() '() '() '() '() '() '() nil nil nil nil nil nil nil nil nil nil nil
-          '() '() '() '() '() nil '() '() '() nil '() nil '() '() nil '() nil '()))
+          '() '() '() '() '() nil '() '() '() nil '() nil '() '() nil '() nil '() '()))
 
 (defvar *cstate* +cstate-empty+
   "The key-verified table pack; see the section comment above. Participates
@@ -2381,6 +2483,16 @@
 (defvar *throw-return-forward* t
   "NIL inside a CATCH body, whose own call is armed by the CATCH (ThrowReturn.CallN)
    instead of forwarding the enclosing function's claim.")
+
+(defvar *unknown-call-serial* 0
+  "Counts compiled calls, so a CATCH frame can reject a THROW with a call between.")
+
+(defun %note-unknown-call ()
+  (incf *unknown-call-serial*))
+
+(defun cstate-catch-tags ()
+  "Alist of (TAG TAG-KEY RESULT-KEY END-LABEL CALL-SERIAL) for constant CATCH tags."
+  (svref *cstate* +cs-catch-tags+))
 
 (defun cstate-throw-return ()
   "In a function body whose THROWs may return to the CATCH that called it: the
@@ -3041,10 +3153,10 @@
   (coerce (loop for n from 0 to 8 collect (format nil "LispFunction.InvokeNative~D" n)) 'vector))
 
 (defparameter +invoke-mode-names+
-  (coerce (loop for n from 0 to 6 collect (format nil "LispFunction.Invoke~DM" n)) 'vector))
+  (coerce (loop for n from 0 to 8 collect (format nil "LispFunction.Invoke~DM" n)) 'vector))
 
 (defun invoke-mode-name (n)
-  "LispFunction.InvokeNM: InvokeN plus the value mode (N <= 6)."
+  "LispFunction.InvokeNM: InvokeN plus the value mode (N <= 8)."
   (svref +invoke-mode-names+ n))
 
 (defun invoke-name (n)
@@ -3103,6 +3215,33 @@ through to compile-sym-lookup."
                     (when (and s status (fboundp s))
                       (setq *%symbol-special-p-fn* (symbol-function s)))))))
       (when fn (funcall fn sym)))))
+
+(defvar *%symbol-special-since-fn* nil)
+(defvar *%special-epoch-fn* nil)
+
+(defun %runtime-special-since (sym)
+  "How many symbols had been proclaimed special when SYM became special; 0 when it is not (or unknown)."
+  (let ((fn (or *%symbol-special-since-fn*
+                (multiple-value-bind (s status) (find-symbol "%SYMBOL-SPECIAL-SINCE" "DOTCL-INTERNAL")
+                  (when (and s status (fboundp s))
+                    (setq *%symbol-special-since-fn* (symbol-function s)))))))
+    (if fn (funcall fn sym) 0)))
+
+(defun %runtime-special-epoch ()
+  "How many symbols have been proclaimed special so far, or NIL when the runtime cannot say."
+  (let ((fn (or *%special-epoch-fn*
+                (multiple-value-bind (s status) (find-symbol "%SPECIAL-EPOCH" "DOTCL-INTERNAL")
+                  (when (and s status (fboundp s))
+                    (setq *%special-epoch-fn* (symbol-function s)))))))
+    (and fn (funcall fn nil))))
+
+(defun %mini-special-p (var env)
+  "True when the tree-walk evaluator binds VAR dynamically in ENV: it is special now, and, when ENV
+   belongs to a global function definition, it was special before that definition was evaluated (a
+   DEFVAR after the DEFUN does not reach back into it, as with compiled code)."
+  (and (%runtime-special-p var)
+       (let ((cell (assoc '%mini-def-epoch env :test #'eq)))
+         (or (null cell) (<= (%runtime-special-since var) (cdr cell))))))
 
 (defun %standard-special-p (sym)
   "True when SYM is one of the special variables the standard defines in
@@ -3503,7 +3642,7 @@ through to compile-sym-lookup."
                                  (cdr form))))
     ;; The declared types of the parameters are checked on entry, as a call checks them.
     (let ((form `(let ,(mapcar #'list (cadr lam) args)
-                   ,@(insert-simple-decl-checks (cddr lam) (cadr lam))))
+                   ,@(insert-simple-decl-checks (cddr lam) (cadr lam) :tco-label nil)))
           (safety (body-declared-safety (cddr lam))))
       ;; The safety the lambda declares is the policy of its body, which a LET does not carry.
       (if safety `(%with-safety ,safety ,form) form))))
@@ -3781,7 +3920,12 @@ the literal and the next compilation inherits it."
       ((and (listp *sm-walker-bound*) *sm-walker-bound*
             (bnd-member-p sym *sm-walker-bound*))
        (values nil nil))
-      (cell (values (cdr cell) t))
+      (cell
+       ;; An expander that asked (GET-SETF-EXPANSION of a place): what it answers, a failure
+       ;; included, holds only where the name means the same. An analysis walk can ask before
+       ;; a binding that hides the symbol macro is in effect.
+       (setf *expansion-sm-dependent* t)
+       (values (cdr cell) t))
       (t
        ;; Check global symbol macros from DEFINE-SYMBOL-MACRO
        (multiple-value-bind (val found) (gethash sym *global-symbol-macros*)
@@ -3981,6 +4125,11 @@ the literal and the next compilation inherits it."
                     (not (local-function-entry 'code-char))
                     (fixnum-exact-p (second v))))
              (fixnum-exact-p (second args)))
+    ;; STR a local whose char[] buffer was hoisted: a bare element store (COMPILE-CHAR-SET-LONG).
+    (let ((back (and (symbolp (first args)) (string-backing-entry (first args)))))
+      (when back
+        (let ((code (%string-backing-write back (first args) (second args) (third args))))
+          (when code (return-from %compile-set-char-code code)))))
     (let ((ts (gen-local "SCS")) (ti (gen-local "SCI")) (tc (gen-local "SCC")))
       `((:declare-local ,ts "LispObject") (:declare-local ,ti "Int64") (:declare-local ,tc "Int64")
         ,@(let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr (first args)))
@@ -4011,6 +4160,12 @@ the literal and the next compilation inherits it."
                           *mv-expect-args*)))
                 (compile-expr-raw expr))))
     (let ((c2 (if (or *in-mv-context* *in-tail-position* (single-value-form-p expr)
+                      ;; An IF compiled for a single value has compiled each arm for one, so what it
+                      ;; leaves at its end is one value already: a nested one (what CASE and COND expand
+                      ;; into) would otherwise unwrap again at every level.
+                      (and (consp expr)
+                           (or (eq (car expr) (quote if))
+                               (and (eq (car expr) (quote cond)) (not (%op-shadowed-p (quote cond))))))
                       (struct-slot-read-emitted-p expr code)
                       (code-ends-unwrapped-p code))
                   code
@@ -4625,7 +4780,10 @@ DECLAIM handled at compile time and a runtime PROCLAIM both come through here."
                  (values (car spec) (cdr spec)))
            (dolist (v vars)
              (when (and v (symbolp v))
-               (setf (gethash v *proclaimed-variable-types*) type)))))))
+               (setf (gethash v *proclaimed-variable-types*) type)
+               ;; The runtime checks SET, PROGV and DEFVAR of the variable against it.
+               (when (and (not *cross-compiling*) (fboundp (quote %set-symbol-declared-type)))
+                 (funcall (quote %set-symbol-declared-type) v type))))))))
 
 ;;; The DOTCL-CLTL2 environment queries. The runtime's wrappers (Cltl2.cs) call
 ;;; these by name.
@@ -4726,10 +4884,13 @@ DECLAIM handled at compile time and a runtime PROCLAIM both come through here."
       (special (and (member name (cdr spec)) :special))
       (ignore (and (member name (cdr spec)) '(ignore . t)))
       (dynamic-extent (and (member name (cdr spec)) '(dynamic-extent . t)))
-      (type (and (member name (cddr spec)) (cons 'type (cadr spec))))
+      ;; The type with its DEFTYPE names expanded (as SBCL reports it): a macro reading the declared
+      ;; type of an image or vector variable sees (SIMPLE-ARRAY (UNSIGNED-BYTE 8) (* * 3)), not the
+      ;; name 8-BIT-RGB-IMAGE.
+      (type (and (member name (cddr spec)) (cons 'type (%typexpand-for-range (cadr spec)))))
       (t (and (%type-declaration-spec-p spec)
               (member name (cdr spec))
-              (cons 'type (car spec)))))))
+              (cons 'type (%typexpand-for-range (car spec))))))))
 
 (defun %function-decl-entry (spec name)
   (when (consp spec)
@@ -4910,6 +5071,11 @@ DECLAIM handled at compile time and a runtime PROCLAIM both come through here."
    SYMBOL-MACROLET, MACROLET) as they are."
   (if (member (car frame) '(:let :flet)) (reverse names) names))
 
+(defvar *let*-earlier-vars* '()
+  "The variables the LET* being compiled has bound before the init form it is compiling,
+   the latest first, and those of the LET* forms around it. The frame of a LET* is pushed
+   for its body, so a macro expanded in a later init form finds these in no frame.")
+
 (defun %cltl2-map-variables (function env)
   "Call FUNCTION with (NAME KIND DECLARATIONS EXPANSION) for each variable ENV
    binds, innermost binding first (inside a LET / LET* frame the last bound first, as
@@ -4923,6 +5089,16 @@ DECLAIM handled at compile time and a runtime PROCLAIM both come through here."
         (when (and (symbolp name) name (not (member name seen)))
           (push name seen)
           (push name names))))
+    ;; The variables a LET* bound before the init form being compiled are in no frame
+    ;; yet (see *LET*-EARLIER-VARS*); they are the innermost bindings. NAMES is
+    ;; innermost-last here (it is reversed below).
+    (when (%env-lexinfo env)
+      (let ((extra '()))
+        (dolist (name *let*-earlier-vars*)
+          (when (and (symbolp name) name (not (member name seen)))
+            (push name seen)
+            (push name extra)))
+        (setf names (append names extra))))
     (dolist (name (nreverse names))
       (multiple-value-bind (kind local decls)
           (funcall (symbol-function (find-symbol "VARIABLE-INFORMATION" "DOTCL-CLTL2")) name env)
@@ -5082,6 +5258,21 @@ DECLAIM handled at compile time and a runtime PROCLAIM both come through here."
    proclamations, and keeping cross-compile output identical to the runtime
    compiler's is worth more here than the speed."
   (and *global-inline-p-fn* (funcall *global-inline-p-fn* sym)))
+
+(defun %quoted-data-find (pred datum)
+  "True when PRED holds of an atom of DATUM, the data of a QUOTE form. A literal may be circular, so each cons
+   is visited once."
+  (let ((seen (make-hash-table :test 'eq)))
+    (labels ((walk (x)
+               (cond ((consp x)
+                      (unless (gethash x seen)
+                        (setf (gethash x seen) t)
+                        (or (walk (car x)) (walk (cdr x)))))
+                     (t (funcall pred x)))))
+      (and (walk datum) t))))
+
+(defun %quote-form-p (x)
+  (and (consp x) (eq (car x) 'quote) (consp (cdr x))))
 
 (defun %form-size (form &optional (limit 1000000))
   "Cons count of FORM, stopping once LIMIT is exceeded (returns LIMIT then).
@@ -5342,6 +5533,19 @@ DECLAIM handled at compile time and a runtime PROCLAIM both come through here."
         thereis (some (lambda (d) (and (consp d) (eq (car d) 'optimize)))
                       (cdr f))))
 
+(defun %body-special-symbols (body)
+  "The distinct symbols in BODY (quoted data left out) that are globally special now."
+  (let ((found '()))
+    (labels ((walk (x)
+               (cond ((and x (symbolp x) (not (keywordp x)))
+                      (when (and (global-special-p x) (not (member x found :test #'eq)))
+                        (push x found)))
+                     ((atom x) nil)
+                     ((eq (car x) 'quote) nil)
+                     (t (walk (car x)) (walk (cdr x))))))
+      (walk body))
+    found))
+
 (defun %mentions-symbol-p (form sym)
   (labels ((walk (x)
              (cond ((eq x sym) t)
@@ -5392,7 +5596,9 @@ DECLAIM handled at compile time and a runtime PROCLAIM both come through here."
              (not (%form-may-have-ltv-p (cons 'progn body) 0))
              (not (%global-notinline-p name))
              (not (%global-inline-p name)))
-        (setf (gethash name *same-file-inline-defs*) (cons params body))
+        (progn
+          (setf (gethash name *same-file-inline-special-snapshots*) (%body-special-symbols (cons params body)))
+          (setf (gethash name *same-file-inline-defs*) (cons params body)))
         (remhash name *same-file-inline-defs*))))
 
 (defun %instrs-unfit-for-same-file-inline-p (instrs)
@@ -5433,6 +5639,10 @@ DECLAIM handled at compile time and a runtime PROCLAIM both come through here."
                  (< (length *inlining-stack*) 4)
                  (not (%inline-body-capturable-p (cdr def) (car def)))
                  (not (%body-names-local-p (cdr def) (car def)))
+                 ;; A variable the body binds or reads that a DEFVAR made special after the DEFUN
+                 ;; was compiled is lexical in the DEFUN's own code: do not re-read it as special.
+                 (subsetp (%body-special-symbols (cons (car def) (cdr def)))
+                          (gethash op *same-file-inline-special-snapshots*) :test #'eq)
                  ;; The arguments are compiled into both arms.
                  (<= (%form-size args (1+ *same-file-inline-cons-limit*))
                      *same-file-inline-cons-limit*)
@@ -5444,7 +5654,7 @@ DECLAIM handled at compile time and a runtime PROCLAIM both come through here."
           `(let ,(mapcar #'list params args)
              ,@(insert-simple-decl-checks
                 (append (nreverse decls) (list `(block ,op ,@rest)))
-                params)))))))
+                params :tco-label nil)))))))
 
 (defun %same-file-guard-instrs (op)
   "Leave on the stack whether OP still names the function its DEFUN in this file
@@ -5733,6 +5943,46 @@ DECLAIM handled at compile time and a runtime PROCLAIM both come through here."
                                     (cdr entry))
                         collect (car entry))))))
 
+(defun %local-inline-arg (op arg)
+  "ARG, an argument form of a call of the local function OP being substituted, ready to sit in the
+   substituted LET. The call site compiles that LET with OP on *INLINING-STACK* (so that a body
+   that reaches itself is not substituted again), which would also refuse a call of OP that is
+   itself the ARGUMENT, as in (F A (F B C)): an argument is not part of the body. That call is
+   substituted here, where OP is not yet on the stack, so that its value keeps the types the
+   expansion gives it. Any other ARG is returned as it is."
+  (if (and (consp arg) (eq (car arg) op))
+      (or (maybe-expand-local-inline op arg) arg)
+      arg))
+
+(defun %local-inline-restorable-blocks (snapshot)
+  "NIL when every name in SNAPSHOT still means what it did where the local function was written. A list of
+   block-tag entries when the call site only hides some of the definition's blocks behind a block of the
+   same name (a LOOP's NIL block around a call of a function that RETURNs from an outer BLOCK NIL) while the
+   hidden block is still active here: the body can be substituted if it sees those entries again.
+   :REFUSE when any other name differs."
+  (let ((restore '()))
+    (dolist (entry snapshot (nreverse restore))
+      (let ((now (%local-inline-bindings (car entry))) (then (cdr entry)))
+        (unless (every #'eq now then)
+          (unless (and (nth 2 then)
+                       (member (nth 2 then) (cstate-block-tags) :test #'eq)
+                       (every #'eq
+                              (loop for x in now for i from 0 unless (= i 2) collect x)
+                              (loop for x in then for i from 0 unless (= i 2) collect x)))
+            (return :refuse))
+          (push (nth 2 then) restore))))))
+
+(defun %local-inline-restoring (entries forms)
+  "FORMS, the body of a substituted LET, made to see the block-tag entries ENTRIES: the leading
+   declarations, then the rest in one (%RESTORE-BLOCKS (QUOTE ENTRIES) FORM). Only the body: the
+   argument forms in the bindings of the LET belong to the call site, where a RETURN in one of them
+   means the block there."
+  (if (null entries)
+      forms
+      (let ((decls (loop while (and (consp forms) (consp (car forms)) (eq (caar forms) 'declare))
+                         collect (pop forms))))
+        (append decls `((%restore-blocks (quote ,entries) (progn ,@forms)))))))
+
 (defun maybe-expand-local-inline (op expr)
   "If OP names a local function whose FLET/LABELS declared it INLINE, and its
    body still means here what it meant where it was written, return the call
@@ -5751,6 +6001,7 @@ DECLAIM handled at compile time and a runtime PROCLAIM both come through here."
                (not (member op *notinline-functions*)))
       (destructuring-bind (name params decls body blockp snapshot count &optional rest-var) plan
         (let* ((args (cdr expr))
+               (restore (%local-inline-restorable-blocks snapshot))
                (ok (and (if rest-var
                             (>= (length args) (length params))
                             (= (length args) (length params)))
@@ -5760,7 +6011,7 @@ DECLAIM handled at compile time and a runtime PROCLAIM both come through here."
                         (or (not *local-inline-capped*)
                             (< (car count) *local-inline-call-limit*)
                             (not (lookup-local (%labelfn-local-sym (mangle-name name)))))
-                        (%local-inline-env-matches-p snapshot))))
+                        (not (eq restore :refuse)))))
           (when (and ok (not *local-inline-probe*)) (incf (car count)))
           (%local-inline-note op ok snapshot)
           (when ok
@@ -5776,7 +6027,7 @@ DECLAIM handled at compile time and a runtime PROCLAIM both come through here."
                               forms))
                    ;; The substituted LET checks the parameters' declared types, as
                    ;; the out-of-line entry does.
-                   (seq (insert-simple-decl-checks (append decls forms) params)))
+                   (seq (insert-simple-decl-checks (append decls forms) params :tco-label nil)))
               (let* ((extra (and rest-var (nthcdr (length params) args)))
                      (temps (loop for a in extra collect (gensym "RESTARG")))
                      (folded (and rest-var (<= (length extra) 3)
@@ -5786,16 +6037,18 @@ DECLAIM handled at compile time and a runtime PROCLAIM both come through here."
                     `(let (,@(loop for p in params
                                    for a in args
                                    unless (assoc p consts :test #'eq)
-                                     collect (list p a))
-                           ,@(loop for tmp in temps for a in extra collect (list tmp a)))
-                       ,@(car folded))
+                                     collect (list p (%local-inline-arg op a)))
+                           ,@(loop for tmp in temps for a in extra
+                                   collect (list tmp (%local-inline-arg op a))))
+                       ,@(%local-inline-restoring restore (car folded)))
                     `(let (,@(loop for p in params
                                    for a in args
                                    unless (assoc p consts :test #'eq)
-                                     collect (list p a))
+                                     collect (list p (%local-inline-arg op a)))
                            ,@(when rest-var
-                               `((,rest-var (list ,@extra)))))
-                       ,@seq))))))))))
+                               `((,rest-var (list ,@(mapcar (lambda (a) (%local-inline-arg op a))
+                                                            extra))))))
+                       ,@(%local-inline-restoring restore seq)))))))))))
 
 (defun %local-inline-fold-rest (var forms temps)
   "The forms FORMS of a substituted local function with VAR, its &REST variable, as a list of
@@ -5890,7 +6143,10 @@ DECLAIM handled at compile time and a runtime PROCLAIM both come through here."
                          (and (nth 5 (cdr e))
                               (let ((pkg (symbol-package (car e))))
                                 (not (and pkg (string= (package-name pkg) "COMMON-LISP"))))))
-                       snapshot))
+                       snapshot)
+               ;; A symbol macro in the body can assign a parameter unseen, and a number
+               ;; is not a place.
+               (not (%let-subst-hidden-reads-p (cons (quote progn) body))))
       (let ((mutated (find-mutated-and-captured-vars body (mapcar (lambda (c) (var-name (car c)))
                                                                   cands))))
         (remove-if (lambda (c) (member (var-name (car c)) mutated :test #'string=))
@@ -5902,30 +6158,38 @@ DECLAIM handled at compile time and a runtime PROCLAIM both come through here."
     (walk (cdr decl-form))))
 
 
+(defun %frame-notinline-p (name)
+  "Is NAME declared NOTINLINE at the head of the body of an enclosing binding form?
+   A LET body and others record a declaration frame without extending
+   *NOTINLINE-FUNCTIONS*."
+  (loop for frame in *lexical-decl-frames*
+        thereis (member name (extract-notinline (cddr frame)) :test #'equal)))
+
 (defun maybe-expand-compiler-macro (op expr)
   "If OP names a compiler macro and isn't shadowed by a local function, apply it to
    the call form EXPR (CLHS 3.2.2.1). Return the expansion, or NIL when there is no
    compiler macro, it declines (returns the &whole form unchanged), or OP is shadowed.
    Skipped during cross-compile so we never pick up the host (SBCL) compiler macros."
   (when (and (not *cross-compiling*)
-             (symbolp op)
+             (or (symbolp op) (%setf-function-name-p op))
              (not (local-function-entry op))
              ;; CLHS 3.2.2.1.1: a NOTINLINE declaration of OP in scope disables
              ;; its compiler macro for calls in that scope.
-             (not (member op *notinline-functions*)))
+             (not (member op *notinline-functions* :test #'equal)))
     (let ((expander (compiler-macro-function op)))
       ;; The global proclamation is asked about only once a compiler macro is
       ;; known to exist: the lexical list above is checked for every call form,
       ;; but this crosses into the runtime, and a call with no compiler macro
       ;; has nothing to suppress anyway.
-      (when (and (functionp expander) (not (%global-notinline-p op)))
+      (when (and (functionp expander) (not (%global-notinline-p op))
+                 (not (%frame-notinline-p op)))
         ;; DOTNET compiler macros need the typed-locals alist; others get the environment.
         ;; A call whose arguments do not fit the compiler macro's lambda list
         ;; makes the expander signal a PROGRAM-ERROR. As in SBCL, that is
         ;; reported as a warning and the form is compiled as an ordinary call
         ;; (a compiler macro is only ever an optional rewrite, CLHS 3.2.2.1),
         ;; so the function itself gets to report the call, or accept it.
-        (let* ((pkg (symbol-package op))
+        (let* ((pkg (and (symbolp op) (symbol-package op)))
                (dotnet-cm (and pkg
                                (string= (package-name pkg) "DOTNET")
                                (member (symbol-name op) '("INVOKE" "STATIC")
@@ -5943,15 +6207,60 @@ DECLAIM handled at compile time and a runtime PROCLAIM both come through here."
 
 ;; A definer compiled anywhere in a form LOAD or COMPILE-FILE is processing
 ;; is located at that top level form.
+(defun %note-slot-accessor-definitions (expr)
+  "EXPR is (%DEFINE-SLOT-ACCESSOR-METHODS 'class 'slot 'accessors 'readers 'writers), what DEFCLASS expands
+   a slot's accessor methods into: each method is located as the one %DEFMETHOD form it replaced was."
+  (let ((note (find-symbol "%NOTE-DEFINITION" "DOTCL"))
+        (unquote (lambda (x) (if (and (consp x) (eq (car x) 'quote)) (cadr x) x))))
+    (when (and note (fboundp note) (= (length expr) 6))
+      (let ((class (funcall unquote (second expr)))
+            (accessors (funcall unquote (fourth expr)))
+            (readers (funcall unquote (fifth expr)))
+            (writers (funcall unquote (sixth expr))))
+        (dolist (a accessors)
+          (funcall note (list '%defmethod a (list (list 'obj class))))
+          (funcall note (list '%defmethod (list 'setf a) (list (list 'val t) (list 'obj class)))))
+        (dolist (r readers)
+          (funcall note (list '%defmethod r (list (list 'obj class)))))
+        (dolist (w writers)
+          (funcall note (list '%defmethod w (list (list 'val t) (list 'obj class)))))))))
+
 (defun %maybe-note-definition (op expr)
   (let ((n (symbol-name op)))
-    (when (and (> (length n) 5)
-               (char= (char n 0) #\D) (char= (char n 1) #\E) (char= (char n 2) #\F))
+    (when (string= n "%DEFINE-SLOT-ACCESSOR-METHODS")
+      (%note-slot-accessor-definitions expr))
+    (when (or (and (> (length n) 5)
+                    (char= (char n 0) #\D) (char= (char n 1) #\E) (char= (char n 2) #\F))
+               ;; what DEFCLASS and DEFINE-CONDITION expand into (see %DEFMETHOD in cil-macros)
+               (string= n "%DEFMETHOD") (string= n "%DEFCLASS"))
       (let ((note (find-symbol "%NOTE-DEFINITION" "DOTCL")))
         (when (and note (fboundp note))
           (funcall note expr))))))
 
+(defun %form-pass-name (expr)
+  "The stage name COMPILE-FORM charges EXPR to under the stage profiler: its own code
+   generation, by the kind of form."
+  (let ((op (and (consp expr) (car expr))))
+    (cond ((not (symbolp op)) "form:other")
+          ((null op) "form:other")
+          (t (let ((n (symbol-name op)))
+               (cond ((member n '("DEFUN" "DEFMACRO") :test #'string=) "form:defun")
+                     ((member n '("DEFMETHOD" "%DEFMETHOD-RUN" "DEFGENERIC") :test #'string=) "form:defmethod")
+                     ((member n '("LET" "LET*") :test #'string=) "form:let")
+                     ((member n '("LAMBDA" "FUNCTION" "FLET" "LABELS") :test #'string=) "form:lambda")
+                     ((member n '("IF" "COND" "CASE" "WHEN" "UNLESS" "AND" "OR" "PROGN" "BLOCK" "RETURN-FROM"
+                                  "TAGBODY" "GO" "LOOP" "DO" "DOTIMES" "DOLIST" "SETQ" "SETF" "QUOTE") :test #'string=)
+                      "form:control")
+                     ((fboundp op) "form:call")
+                     (t "form:call")))))))
+
 (defun compile-form (expr)
+  "Compile a list form; under DOTCL_PHASE_PROF=1 the stage profiler charges the time to the kind of form."
+  (if *pass-time-fn*
+      (funcall *pass-time-fn* (%form-pass-name expr) (lambda () (%compile-form-1 expr)))
+      (%compile-form-1 expr)))
+
+(defun %compile-form-1 (expr)
   "Compile a list form (op args...).
    Dispatch: quote fast-path -> flet-override check -> hash table (O(1), ~250 ops)
    -> cons-op cases -> string=-based ops -> macro expansion -> named-call."
@@ -6021,7 +6330,7 @@ DECLAIM handled at compile time and a runtime PROCLAIM both come through here."
                                    (format nil "~S: malformed function call (not a proper list): ~S"
                                            op expr))))))))
       (when problem
-        (return-from compile-form
+        (return-from %compile-form-1
           (if (consp problem)
               ;; (:TYPE-ERROR datum expected-type): the form signals that at run time
               (compile-expr `(error 'type-error :datum ',(second problem)
@@ -6068,6 +6377,8 @@ DECLAIM handled at compile time and a runtime PROCLAIM both come through here."
               ;; emits unwrap + per-arg marshal + direct callvirt to the resolved
               ;; overload (no InvokeMember). Dispatched by NAME to avoid cross-package
               ;; symbol identity fragility for this internal lowering target.
+              ((%mem-intrinsic-method op expr)
+               (compile-mem-intrinsic op expr (%mem-intrinsic-method op expr)))
               ((and (symbolp op) (string= (symbol-name op) "%DOTNET-CALL-DIRECT"))
                (let ((type (cadr expr)) (method (caddr expr))
                      (param-types (cadddr expr)) (recv (nth 4 expr)) (args (nthcdr 5 expr)))
@@ -6165,6 +6476,7 @@ DECLAIM handled at compile time and a runtime PROCLAIM both come through here."
               ((eq op '%simd-store) (compile-simd-store-form expr))
               ((eq op '%induction-version) (compile-induction-version expr))
               ((eq op '%induction-signed) (compile-induction-signed expr))
+              ((eq op '%induction-limit-version) (compile-induction-limit-version expr))
               ;; String=-based dispatch for ops that may arrive from different packages.
               ;; These are rare (internal/cross-package ops): not in the eq hash table.
               ((string= (symbol-name op) "TRY-EVAL") (compile-unary-call (cdr expr) "Runtime.TryEval"))
@@ -6181,12 +6493,15 @@ DECLAIM handled at compile time and a runtime PROCLAIM both come through here."
                         (compile-char-set-long (cdr expr)))
                    (compile-ternary-call (cdr expr) "Runtime.SetChar")))
               ((string= (symbol-name op) "%SET-ELT")
-               (compile-ternary-call (cdr expr) "Runtime.SetElt"))
+               (or (and (= (length (cdr expr)) 3) (fixnum-typed-p (third expr))
+                        (compile-elt-set-long (cdr expr)))
+                   (compile-ternary-call (cdr expr) "Runtime.SetElt")))
               ((string= (symbol-name op) "%SET-SUBSEQ")
                (compile-named-call '%set-subseq (cdr expr)))
               ((string= (symbol-name op) "%PUTF")
                (compile-ternary-call (cdr expr) "Runtime.Putf"))
-              ((and (string= (symbol-name op) "CHAR=") (= (length (cdr expr)) 2))
+              ((and (string= (symbol-name op) "CHAR=") (= (length (cdr expr)) 2)
+                    (eq (symbol-package op) (find-package "COMMON-LISP")))
                (compile-binary-call (cdr expr) "Runtime.CharEqual"))
               ((string= (symbol-name op) "%MAKE-PACKAGE") (compile-unary-call (cdr expr) "Runtime.MakePackage"))
               ((string= (symbol-name op) "%PACKAGE-USE") (compile-binary-call (cdr expr) "Runtime.PackageUse"))
@@ -6201,12 +6516,21 @@ DECLAIM handled at compile time and a runtime PROCLAIM both come through here."
                (compile-unary-call (cdr expr) "Runtime.PackageExternalSymbolsList"))
               ((string= (symbol-name op) "%PACKAGE-ALL-SYMBOLS")
                (compile-unary-call (cdr expr) "Runtime.PackageAllSymbolsList"))
-              ((string= (symbol-name op) "INTERN")
+              ;; Only CL:INTERN: a package that defines its own INTERN (cl-avro exports one)
+              ;; is an ordinary function call.
+              ((and (string= (symbol-name op) "INTERN")
+                    (eq (symbol-package op) (find-package "COMMON-LISP")))
                (case (length (cdr expr))
-                 (1 `(,@(compile-value-arg (cadr expr))
-                      (:call "Runtime.Intern1")))
-                 (2 `(,@(compile-value-args (cdr expr))
-                      (:call "Runtime.Intern2")))
+                 (1 (if (and *in-tail-position* (%mv-mode-local))
+                        `(,@(compile-value-arg (cadr expr)) ,@(%mv-mode-push)
+                          (:call "Runtime.Intern1Mode"))
+                        `(,@(compile-value-arg (cadr expr))
+                          (:call "Runtime.Intern1"))))
+                 (2 (if (and *in-tail-position* (%mv-mode-local))
+                        `(,@(compile-value-args (cdr expr)) ,@(%mv-mode-push)
+                          (:call "Runtime.Intern2Mode"))
+                        `(,@(compile-value-args (cdr expr))
+                          (:call "Runtime.Intern2"))))
                  (t `(,@(compile-args-array (cdr expr))
                       (:call "Runtime.InternMv")))))
               ;; defmacro: string= match to catch cross-package variants (e.g. SB-XC:DEFMACRO),

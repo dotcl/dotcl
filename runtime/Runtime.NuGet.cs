@@ -27,12 +27,15 @@ internal static class DotNetNuGet
 
     private static async Task<LispObject> RequireAsync(string packageId, string? version)
     {
+        CheckPackagePart("package id", packageId);
+        if (version != null) CheckPackagePart("version", version);
         string idLower = packageId.ToLowerInvariant();
         string globalDir = GetGlobalPackagesFolder();
         string packageDir = Path.Combine(globalDir, idLower);
 
         string resolvedVersion = version
             ?? await ResolveLatestVersionAsync(idLower, packageDir);
+        CheckPackagePart("version", resolvedVersion);
         string versionLower = resolvedVersion.ToLowerInvariant();
         string versionDir = Path.Combine(packageDir, versionLower);
 
@@ -105,20 +108,52 @@ internal static class DotNetNuGet
                 $"DOTNET:REQUIRE: failed to download {idLower}/{version}: {ex.Message}"));
         }
 
+        ExtractNupkg(nupkg, targetDir);
+    }
+
+    /// <summary>Reject an id or version that could leave the package folder (or the URL path) when it is
+    /// used as a path segment: empty, a separator, "..", a rooted path or a NUL.</summary>
+    public static void CheckPackagePart(string what, string value)
+    {
+        if (string.IsNullOrEmpty(value) || value.Contains('/') || value.Contains('\\')
+            || value.Contains("..") || value.Contains('\0') || value.Contains(':')
+            || value.Trim() != value)
+            throw new LispErrorException(new LispProgramError(
+                $"DOTNET:REQUIRE: invalid {what}: {value}"));
+    }
+
+    /// <summary>Extract the lib/ and runtimes/ entries of a nupkg under targetDir. An entry whose
+    /// resolved path is not below targetDir (".." segments, an absolute path, backslashes) is an error;
+    /// targetDir is removed and nothing is left behind.</summary>
+    public static void ExtractNupkg(byte[] nupkg, string targetDir)
+    {
         Directory.CreateDirectory(targetDir);
-
-        using var zip = new ZipArchive(new MemoryStream(nupkg), ZipArchiveMode.Read);
-        foreach (var entry in zip.Entries)
+        var root = Path.GetFullPath(targetDir);
+        if (!root.EndsWith(Path.DirectorySeparatorChar)) root += Path.DirectorySeparatorChar;
+        try
         {
-            // Extract lib/ and runtimes/ subtrees only
-            if (!entry.FullName.StartsWith("lib/", System.StringComparison.Ordinal) && !entry.FullName.StartsWith("runtimes/", System.StringComparison.Ordinal))
-                continue;
-            if (entry.Name == "") continue; // directory entry
+            using var zip = new ZipArchive(new MemoryStream(nupkg), ZipArchiveMode.Read);
+            foreach (var entry in zip.Entries)
+            {
+                // Extract lib/ and runtimes/ subtrees only
+                if (!entry.FullName.StartsWith("lib/", StringComparison.Ordinal) && !entry.FullName.StartsWith("runtimes/", StringComparison.Ordinal))
+                    continue;
+                if (entry.Name == "") continue; // directory entry
 
-            var dest = Path.Combine(targetDir,
-                entry.FullName.Replace('/', Path.DirectorySeparatorChar));
-            Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
-            entry.ExtractToFile(dest, overwrite: true);
+                var dest = Path.GetFullPath(Path.Combine(targetDir,
+                    entry.FullName.Replace('/', Path.DirectorySeparatorChar)));
+                if (!dest.StartsWith(root, StringComparison.Ordinal)
+                    || entry.FullName.Contains('\\') || entry.FullName.Contains('\0'))
+                    throw new LispErrorException(new LispProgramError(
+                        $"DOTNET:REQUIRE: package entry escapes the package folder: {entry.FullName}"));
+                Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
+                entry.ExtractToFile(dest, overwrite: true);
+            }
+        }
+        catch
+        {
+            try { Directory.Delete(targetDir, true); } catch { }
+            throw;
         }
     }
 

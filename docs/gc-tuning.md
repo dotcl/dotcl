@@ -3,16 +3,16 @@
 If a long-running computation that allocates a lot (batch jobs, benchmarks,
 Coalton-style code) is slower than you expect, the .NET garbage collector
 settings can help. The command-line `dotcl`, and executables made with
-`save-application :executable t`, raise the generation 0 budget to 64 MB
-(`System.GC.Gen0MaxBudget` in the runtime configuration) and otherwise keep the
-.NET defaults, because the defaults give short pauses, which is what a REPL or
-a server wants. A .NET application that embeds dotcl uses its own runtime
-configuration and does not get the 64 MB; add the same property to it (see
-"First choice"). The settings below trade pause time for throughput, and apply
+`save-application :executable t`, set `System.GC.Gen0MaxBudget` to 64 MB in the
+runtime configuration, which is an upper limit on the generation 0 budget and
+not a way to raise it (see "First choice"), and otherwise keep the .NET
+defaults, because the defaults give short pauses, which is what a REPL wants.
+A .NET application that embeds dotcl uses its own runtime configuration and
+does not get that limit. The settings below trade pause time for throughput, and apply
 to the whole process.
 
-Measured with the ReadyToRun distribution on Linux x86-64 (sv7), Windows x64
-(lv9) and macOS arm64, 2026-10-26 and 2026-10-27. The tables show sv7 unless
+Measured with the ReadyToRun distribution on Linux x86-64, Windows x64
+and macOS arm64, 2026-10-26 and 2026-10-27. The tables show Linux x86-64 unless
 stated; the section "On other machines" lists what differs elsewhere. Treat the
 ratios as indicative; they come from three to five alternating rounds per row,
 and individual cl-bench rows vary by about 10%.
@@ -32,23 +32,23 @@ resident memory. To go back to the .NET default, remove the property
 
     DOTNET_GCgen0size=0x4000000
 
-This sets the generation 0 budget to 64 MB. It must be an environment variable;
-`System.GC.Gen0Size` in `runtimeconfig.json` has no effect. The runtime
-configuration property that works is `System.GC.Gen0MaxBudget`, given as a
-decimal number of bytes under `configProperties`:
+This sets the generation 0 budget to 64 MB. It must be an environment variable:
+the smallest generation 0 budget cannot be set from `runtimeconfig.json`.
+`System.GC.Gen0Size` and `GCgen0size` in `configProperties` had no effect when
+tried (the collection count did not change), while the environment variable
+did.
 
-    "System.GC.Gen0MaxBudget": 67108864
-
-dotcl sets this itself, so the tables below (measured before it did) show what
-the default gives you now. In a C# host, the same line in the host project:
-
-    <ItemGroup>
-      <RuntimeHostConfigurationOption Include="System.GC.Gen0MaxBudget" Value="67108864" />
-    </ItemGroup>
-
-`DOTNET_GCgen0size` no longer raises the budget above that cap; to go higher,
-set the property to a larger number in the `runtimeconfig.json` of a published
-directory (268435456 gives 1 collection for 3M conses).
+`System.GC.Gen0MaxBudget`, given as a decimal number of bytes under
+`configProperties`, is only an upper limit: the collector takes the smaller of
+its own limit and this value, so it can lower the budget but cannot raise it.
+On an arm64 Mac, a loop that allocates 3 GB of small arrays made 517 gen0
+collections with the 64 MB limit that dotcl sets, 536 without it and 489 with a
+256 MB limit, and 50 with `DOTNET_GCgen0size=0x4000000`. dotcl sets the limit
+in its command-line tool and in executables made with `save-application`, but
+the measurements in this document of "Default" against `GCgen0size` show what
+the environment variable does; the limit alone did not change the budget on that
+machine. Other machines have other default budgets, and the tables below
+were measured before dotcl set the limit.
 
 On a machine or in a container with a memory limit the runtime lowers the
 budget by itself (a 256 MB container gets about 18 collections for 3M conses
@@ -79,12 +79,45 @@ The gain on the allocation-heavy kernels is about the same (Coalton list-ops
 2.9x (steady) slower, and the maximum delay of the 10 ms task rises from 98 ms to
 518 ms. Prefer the gen0 setting unless you have measured otherwise.
 
+## Long-running servers
+
+A server that handles many requests at once allocates a lot and runs many
+threads, and with the defaults the collector spends a large share of the time
+paused. Measured with a Hunchentoot "hello" handler (about 34 KB allocated per
+request), HTTP keep-alive, ApacheBench, 12 s per run, on an arm64 Mac; the
+pause is the total time the runtime reports for garbage collection, as a share
+of the 12 s:
+
+| Setting | 16 connections | pause | 64 connections | pause | p99 at 64 |
+|---|---:|---:|---:|---:|---:|
+| default | 31.5k req/s | 18% | 23.2k req/s | 33% | 28 ms |
+| `DOTNET_GCgen0size=0x4000000` | 39.7k req/s | 3% | 38.1k req/s | 5% | 10 ms |
+| `DOTNET_GCgen0size=0x10000000` | 39.6k req/s | 3% | 37.9k req/s | 5% | 9 ms |
+| `DOTNET_gcServer=1` | 38.5k req/s | 4% | 37.4k req/s | 7% | 9 ms |
+| `DOTNET_gcConcurrent=0` | 30.2k req/s | 19% | 25.3k req/s | 34% | 28 ms |
+
+With the defaults there is a collection about every 6 ms (about 2000 in 12 s),
+and each one takes about 1 ms with 16 connections and 2.6 ms with 64, so the
+throughput falls as connections are added. Lock contention was not the cause:
+the runtime counted a few thousand contended locks in 15 s for about 400,000
+requests. A generation 0 budget of 64 MB or more cuts the collections to about
+240 in 12 s.
+
+For a long-running server, set `DOTNET_GCgen0size=0x4000000` (or a larger value)
+in the environment, or `DOTNET_gcServer=1`. The first keeps the
+workstation collector and costs memory (the generation 0 budget) and a longer
+worst-case pause for a large live heap (see the table under "First choice"). Server GC starts more slowly, uses more
+memory, and creates a heap and collector thread per processor; it can also be set with `"System.GC.Server": true`
+under `configProperties` in the `runtimeconfig.json` of a published directory.
+Turning off background GC does not help a server. These are measurements on one
+machine; measure your own load before changing a production setting.
+
 ## Per executable
 
 - A published directory: edit `runtime.runtimeconfig.json` and add the property
   under `configProperties`. This works for `System.GC.Concurrent`.
 - `save-application :executable t` produces a single-file executable with the
-  runtimeconfig embedded (including the 64 MB generation 0 budget), so it
+  runtimeconfig embedded (including the 64 MB generation 0 limit), so it
   cannot be changed afterwards. Use the environment variables instead.
 - `DOTNET_GCgen0size` is always an environment variable, for every kind of
   executable.
@@ -134,12 +167,12 @@ Not measured: gen0 sizes other than 32 and 64 MB.
 
 ## On other machines
 
-The same three settings were measured on Windows x64 (lv9, Core i5-10310U) and
+The same three settings were measured on Windows x64 (Core i5-10310U) and
 macOS arm64 (a Mac mini that was also running other work, so only the ratios
 are usable). Ratio to the default, median over the rounds, with the range over
 the rounds in brackets; below 1 is faster.
 
-| Measure | sv7 gen0 | Windows gen0 | arm64 gen0 | sv7 conc0 | Windows conc0 | arm64 conc0 |
+| Measure | Linux gen0 | Windows gen0 | arm64 gen0 | Linux conc0 | Windows conc0 | arm64 conc0 |
 |---|---:|---:|---:|---:|---:|---:|
 | Coalton list-ops | 0.82 | 0.77 | 0.76 | 0.84 | 0.74 | 0.78 |
 | Coalton ord-sort | 0.86 | 0.82 | 0.72 | 0.85 | 0.82 | 0.71 |
@@ -163,7 +196,7 @@ the rounds in brackets; below 1 is faster.
   (up to 1.3 times) but faster on arm64 (0.6 times). The largest single
   allocation step gets longer with `gcConcurrent=0` on Linux and arm64 and
   shorter on Windows. These two rows come from one synthetic program
-  (`bench/jit-tiering/gcpause.lisp`), so read them as direction only.
+  (an internal script), so read them as direction only.
 - arm64 noise: on the shared Mac a few rows have a range that crosses 1
   (tree-insert-fold with `gcConcurrent=0`, hash-strings steady, the suite
   total cold); do not read those ratios.

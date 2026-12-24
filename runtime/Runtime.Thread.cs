@@ -21,6 +21,16 @@ public class LispThread : LispObject
     /// is poking it. See Runtime.EnterInterruptibleWait.</summary>
     internal int WaitState;
 
+    /// <summary>Set before a Thread.Interrupt is sent to this thread by INTERRUPT-THREAD, DESTROY-THREAD or
+    /// the thread itself: a wait that ends then may leave the .NET interrupt pending, and
+    /// LeaveInterruptibleWait has to absorb it. Zero means none was sent, and the absorbing wait is skipped.</summary>
+    internal int PokeSent;
+
+    /// <summary>Set (then the queue is emptied) when the thread body ends, so that a request queued after that point is
+    /// taken back by whoever queued it: each queued item raised Runtime.SafepointInterruptsPending, and one nobody
+    /// will ever drain would keep every poll in the process on its slow path.</summary>
+    internal int Exited;
+
     internal bool MadeByLisp;
 
     public LispThread(Thread thread, string name)
@@ -235,6 +245,21 @@ public partial class Runtime
             RestartClusterStack.PushCluster(new[] {
                 new LispRestart("ABORT", _ => Nil.Instance,
                     description: "Abort this thread.", tag: abortTag) });
+            // An error nothing handles ends this thread, not the process: the hook a script run installs for the
+            // whole process (print and exit 1) is for the main thread. The thread-local binding is seen by ERROR,
+            // by a THROW with no CATCH (a CONTROL-ERROR) and by the functions INTERRUPT-THREAD runs here, as
+            // the errors the runtime itself signals already behave (see the catch below).
+            var invokeHookSym = Startup.SymInPkg("*INVOKE-DEBUGGER-HOOK*", "DOTCL");
+            var userHookSym = Startup.Sym("*DEBUGGER-HOOK*");
+            DynamicBindings.Push(invokeHookSym, ConditionSystem.ReportingDebuggerHook(new LispFunction(hookArgs =>
+            {
+                if (DynamicBindings.TryGet(userHookSym, out var userHook) && userHook is not Nil)
+                    return Nil.Instance;
+                var w = Console.Error;
+                w.WriteLine($"Thread \"{name}\" error: {ConditionText.ScriptLine(hookArgs[0])}");
+                w.Flush();
+                throw new RestartInvocationException(abortTag, Array.Empty<LispObject>());
+            }, "*THREAD-DEBUGGER-HOOK*", 2)));
             Package.EnterInheritedUnit();
             try
             {
@@ -268,10 +293,13 @@ public partial class Runtime
             }
             finally
             {
+                DynamicBindings.Pop(invokeHookSym);
                 Package.LeaveThreadUnit();
                 RestartClusterStack.PopCluster();
                 if (lispThread != null)
                 {
+                    Volatile.Write(ref lispThread.Exited, 1);
+                    ReleasePendingInterrupts(lispThread);
                     lispThread.ReturnValue = result ?? Nil.Instance;
                     _threadRegistry.TryRemove(lispThread.Thread.ManagedThreadId, out _);
                 }
@@ -367,12 +395,14 @@ public partial class Runtime
         // Tier 2: computing threads see the enqueue at their next safepoint
         // (loop back-edge poll / periodic call check).
         Interlocked.Increment(ref SafepointInterruptsPending);
+        if (Volatile.Read(ref lt.Exited) != 0) ReleasePendingInterrupts(lt);
         ConditionSystem.RaisePollGate();
         // Poke only a thread in a Lisp blocking wait: a pending Thread.Interrupt
         // fires in the next wait of any kind, including a lock inside the
         // runtime, and there it ends the thread instead of running FN.
         if (Interlocked.CompareExchange(ref lt.WaitState, 2, 1) == 1)
         {
+            Volatile.Write(ref lt.PokeSent, 1);
             try { lt.Thread.Interrupt(); }
             finally { Volatile.Write(ref lt.WaitState, 1); }
         }
@@ -391,9 +421,17 @@ public partial class Runtime
         var self = SelfLispThread();
         if (self == null || InterruptsDeferred()) return null;
         Interlocked.Exchange(ref self.WaitState, 1);
-        if (!self.PendingInterrupts.IsEmpty) Thread.CurrentThread.Interrupt();
+        if (!self.PendingInterrupts.IsEmpty)
+        {
+            Volatile.Write(ref self.PokeSent, 1);
+            Thread.CurrentThread.Interrupt();
+        }
         return self;
     }
+
+    /// <summary>How many times the calling thread left an interruptible wait with a poke to absorb
+    /// (a Thread.Sleep(0)). A test reads it to see that a wait nobody poked does not yield.</summary>
+    [ThreadStatic] public static long WaitAbsorbYields;
 
     /// <summary>Ends the window and absorbs a poke that arrived after the
     /// wait returned; what it queued stays queued for the next safepoint.</summary>
@@ -402,6 +440,10 @@ public partial class Runtime
         if (self == null) return;
         while (Interlocked.CompareExchange(ref self.WaitState, 0, 1) != 1)
             Thread.SpinWait(20);
+        // The wait is left without a Thread.Sleep(0) (a scheduler yield per wake-up) unless a poke was
+        // sent: only then can an interrupt be pending to absorb.
+        if (Interlocked.Exchange(ref self.PokeSent, 0) == 0) return;
+        WaitAbsorbYields++;
         try { Thread.Sleep(0); }
         catch (ThreadInterruptedException) { }
     }
@@ -426,7 +468,10 @@ public partial class Runtime
         {
             Interlocked.Decrement(ref SafepointInterruptsPending);
             if (ReferenceEquals(fn, s_destroyRequest))
+            {
+                AbsorbDestroyPoke(self);
                 throw new ThreadInterruptedException("destroy-thread");
+            }
             if (fn is LispFunction lfn) lfn.Invoke();
             else if (fn is Symbol sym && sym.Function is LispFunction sfn) sfn.Invoke();
         }
@@ -492,15 +537,29 @@ public partial class Runtime
         if (args.Length < 1 || args[0] is not LispThread lt)
             throw new LispErrorException(new LispProgramError("DESTROY-THREAD: requires a thread"));
         if (!lt.Thread.IsAlive) return T.Instance;
+        // The poke goes out before the request is queued: a thread that takes the request at a safepoint then
+        // finds the poke already pending and absorbs it (see RunPendingInterruptsAtSafepoint), so it cannot fire
+        // later in a blocking wait of the thread's own cleanups (a contended lock) and cut them short.
+        if (lt.MadeByLisp)
+        {
+            Volatile.Write(ref lt.PokeSent, 1);
+            lt.Thread.Interrupt();
+        }
         lt.PendingInterrupts.Enqueue(s_destroyRequest);
         Interlocked.Increment(ref SafepointInterruptsPending);
+        if (Volatile.Read(ref lt.Exited) != 0) { ReleasePendingInterrupts(lt); return T.Instance; }
         ConditionSystem.RaisePollGate();
         if (lt.MadeByLisp)
-            lt.Thread.Interrupt();
+        {
+            // The thread unwinds on its own (its cleanups close what it holds: a listening socket, a lock); wait a
+            // moment for that, as a caller that destroys a server thread and starts the next one at once expects.
+            if (!ReferenceEquals(lt.Thread, System.Threading.Thread.CurrentThread)) lt.Thread.Join(250);
+        }
         else if (Interlocked.CompareExchange(ref lt.WaitState, 2, 1) == 1)
         {
             // A host thread outlives the destroy and goes back to host code,
             // where a leftover Thread.Interrupt would fire in its next wait.
+            Volatile.Write(ref lt.PokeSent, 1);
             try { lt.Thread.Interrupt(); }
             finally { Volatile.Write(ref lt.WaitState, 1); }
         }
@@ -526,6 +585,23 @@ public partial class Runtime
         var self = SelfLispThread();
         if (self == null || self.MadeByLisp || self.PendingInterrupts.IsEmpty) return;
         DropDestroyRequests(self);
+    }
+
+    /// <summary>Take back what was queued for a thread that has ended: nothing will drain it, and each item counted
+    /// in SafepointInterruptsPending, which keeps PollGate up (and every loop poll on its slow path) while it is not 0.</summary>
+    private static void ReleasePendingInterrupts(LispThread lt)
+    {
+        while (lt.PendingInterrupts.TryDequeue(out _)) Interlocked.Decrement(ref SafepointInterruptsPending);
+    }
+
+    /// <summary>The thread has taken a destroy request at a safepoint and is about to unwind. DESTROY-THREAD poked it
+    /// (Thread.Interrupt) before queueing the request, and a computing thread never reached a wait that would take
+    /// the poke: absorb it here, so it does not fire in the first blocking wait of the thread's cleanups.</summary>
+    private static void AbsorbDestroyPoke(LispThread self)
+    {
+        if (Interlocked.Exchange(ref self.PokeSent, 0) == 0) return;
+        try { Thread.Sleep(0); }
+        catch (ThreadInterruptedException) { }
     }
 
     private static void DropDestroyRequests(LispThread self)
@@ -665,6 +741,51 @@ public partial class Runtime
             if (!IsTrueEql(cur, old)) return cur;
             if (ReferenceEquals(System.Threading.Interlocked.CompareExchange(ref c._car, @new, cur), cur))
                 return cur;
+        }
+    }
+
+    // (%CAS-STRUCT-SLOT struct index old new), (%ATOMIC-DELTA-STRUCT-SLOT struct index delta subtract-p) and the SVREF pair:
+    // DOTCL:COMPARE-AND-SWAP / ATOMIC-INCF / ATOMIC-DECF of a structure accessor or an SVREF, lock-free like the cons fields.
+    private static LispStruct CasStruct(LispObject o, string who)
+        => o as LispStruct ?? throw new LispErrorException(new LispTypeError(who + ": not a structure", o, Startup.Sym("STRUCTURE-OBJECT")));
+
+    public static LispObject CasStructSlot(LispObject a0, LispObject a1, LispObject a2, LispObject a3)
+        => CasStruct(a0, "COMPARE-AND-SWAP").CasSlot((int)((Fixnum)a1).Value, a2, a3);
+
+    public static LispObject AtomicDeltaStructSlot(LispObject a0, LispObject a1, LispObject a2, LispObject a3)
+        => CasStruct(a0, "ATOMIC-INCF").AtomicDeltaSlot((int)((Fixnum)a1).Value, a2, a3 is not Nil);
+
+    private static LispObject[] SimpleVectorElements(LispObject v, LispObject index, string who, out int i)
+    {
+        if (v is LispVector lv && lv._numData == null && lv._displacedTo == null && lv._bitData == null && lv._dimensions == null
+            && index is Fixnum f && (ulong)f.Value < (ulong)lv._elements.Length)
+        {
+            i = (int)f.Value;
+            return lv._elements;
+        }
+        throw new LispErrorException(new LispTypeError(who + ": not a simple-vector and an index in range", v, Startup.Sym("SIMPLE-VECTOR")));
+    }
+
+    public static LispObject CasSvref(LispObject a0, LispObject a1, LispObject a2, LispObject a3)
+    {
+        var items = SimpleVectorElements(a0, a1, "COMPARE-AND-SWAP", out int i);
+        while (true)
+        {
+            var raw = System.Threading.Volatile.Read(ref items[i]);
+            var cur = raw ?? Nil.Instance;
+            if (!IsTrueEql(cur, a2)) return cur;
+            if (ReferenceEquals(System.Threading.Interlocked.CompareExchange(ref items[i], a3, raw), raw)) return cur;
+        }
+    }
+
+    public static LispObject AtomicDeltaSvref(LispObject a0, LispObject a1, LispObject a2, LispObject a3)
+    {
+        var items = SimpleVectorElements(a0, a1, "ATOMIC-INCF", out int i);
+        while (true)
+        {
+            var raw = System.Threading.Volatile.Read(ref items[i]);
+            var r = a3 is Nil ? Add(raw ?? Nil.Instance, a2) : Subtract(raw ?? Nil.Instance, a2);
+            if (ReferenceEquals(System.Threading.Interlocked.CompareExchange(ref items[i], r, raw), raw)) return r;
         }
     }
 
@@ -874,6 +995,19 @@ public partial class Runtime
 
     // --- Semaphores ---
 
+    /// <summary>A semaphore token count argument: an integer from MIN up to 2^64-1 as SBCL accepts
+    /// (an unsigned-byte 64); anything else is a type error. A value that does not fit the
+    /// semaphore's int is saturated to int.MaxValue.</summary>
+    private static int SemaphoreTokens(LispObject v, long min, string who, string typeName)
+    {
+        if (v is Fixnum f && f.Value >= min)
+            return f.Value > int.MaxValue ? int.MaxValue : (int)f.Value;
+        if (v is Bignum b && b.Value.Sign > 0 && b.Value <= ulong.MaxValue)
+            return int.MaxValue;
+        throw new LispErrorException(new LispTypeError(
+            $"{who}: count must be an integer of {(min == 0 ? "0" : "1")} to 2^64-1", v, Startup.Sym(typeName)));
+    }
+
     /// <summary>(bt:make-semaphore &key name count) -> semaphore</summary>
     public static LispObject MakeSemaphore(LispObject[] args)
     {
@@ -889,9 +1023,9 @@ public partial class Runtime
                     name = StringValueOrNull(args[i + 1]) ?? args[i + 1].ToString()!;
                     nameSeen = true;
                 }
-                else if (!countSeen && s.Name == "COUNT" && args[i + 1] is Fixnum f)
+                else if (!countSeen && s.Name == "COUNT")
                 {
-                    count = (int)f.Value;
+                    count = SemaphoreTokens(args[i + 1], 0, "MAKE-SEMAPHORE", "UNSIGNED-BYTE");
                     countSeen = true;
                 }
             }
@@ -906,9 +1040,20 @@ public partial class Runtime
     {
         if (args.Length < 1 || args[0] is not LispSemaphore sem)
             throw new LispErrorException(new LispProgramError("SIGNAL-SEMAPHORE: requires a semaphore"));
-        int n = args.Length > 1 && args[1] is Fixnum f ? (int)f.Value : 1;
-        if (n < 1) return T.Instance;
-        sem.Sem.Release(n);
+        int n = 1;
+        if (args.Length > 1)
+        {
+            // A positive integer, as SBCL: -1, 0 and 1.5 are type errors.
+            n = SemaphoreTokens(args[1], 1, "SIGNAL-SEMAPHORE", "POSITIVE-INTEGER");
+        }
+        // A count that would pass int.MaxValue stays at int.MaxValue (a saturated count is "unbounded" in practice).
+        int room = int.MaxValue - sem.Sem.CurrentCount;
+        if (n > room) n = room;
+        if (n > 0)
+        {
+            try { sem.Sem.Release(n); }
+            catch (SemaphoreFullException) { }
+        }
         return T.Instance;
     }
 
@@ -1008,6 +1153,15 @@ public partial class Runtime
         Emitter.CilAssembler.RegisterFunction("%RELEASE-LOCK", pctRelease);
         Emitter.CilAssembler.RegisterFunction("%CAS-SYMBOL-VALUE",
             new LispFunction(Runtime.CasSymbolValue, "%CAS-SYMBOL-VALUE", 4));
+        foreach (var (name4, fn4) in new (string, Func<LispObject, LispObject, LispObject, LispObject, LispObject>)[] {
+                     ("%CAS-STRUCT-SLOT", Runtime.CasStructSlot), ("%ATOMIC-DELTA-STRUCT-SLOT", Runtime.AtomicDeltaStructSlot),
+                     ("%CAS-SVREF", Runtime.CasSvref), ("%ATOMIC-DELTA-SVREF", Runtime.AtomicDeltaSvref) })
+        {
+            var f4 = fn4;
+            var lf4 = new LispFunction(args => f4(args[0], args[1], args[2], args[3]), name4, 4);
+            lf4.SetDirectDelegate(f4);
+            Emitter.CilAssembler.RegisterFunction(name4, lf4);
+        }
         Emitter.CilAssembler.RegisterFunction("%ATOMIC-DELTA-SYMBOL-VALUE",
             new LispFunction(Runtime.AtomicDeltaSymbolValue, "%ATOMIC-DELTA-SYMBOL-VALUE", 4));
         foreach (var (name, fn) in new (string, Func<LispObject, LispObject, LispObject, LispObject>)[] {

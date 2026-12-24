@@ -67,6 +67,14 @@ public partial class LispFunction
             if (s_top == null) return UnderKeeperTypedW1<A0, R>(fn, a0, code);
             var r = d(fn, a0); System.GC.KeepAlive(fn); return r;
         }
+        return InvokeTypedFramedW1<A0, R>(fn, d, n, a0, code);
+    }
+
+    // The framed arm is a method of its own: its frame and argument record would otherwise be
+    // zeroed in the prologue of every call, including the ones that take no frame.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static unsafe R InvokeTypedFramedW1<A0, R>(LispFunction fn, System.Func<LispFunction, A0, R> d, string n, A0 a0, int code)
+    {
         TypedFrameArgsW ta = default; ta.Code = code;
         PutW(ref ta.R0, ref ta.X0, a0);
         var fr = new Frame(n, 1, &ta); Link(&fr); fr._unit = fn.RetainUnit;
@@ -76,7 +84,7 @@ public partial class LispFunction
     [MethodImpl(MethodImplOptions.NoInlining)]
     static unsafe R UnderKeeperTypedW1<A0, R>(LispFunction fn, A0 a0, int code)
     {
-        var kf = new Frame(UnitKeeperName); Link(&kf); kf.Depth = 0;
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
         try { return InvokeTypedW1<A0, R>(fn, a0, code); } finally { s_top = kf.Prev; }
     }
 
@@ -125,6 +133,14 @@ public partial class LispFunction
             if (s_top == null) return UnderKeeperTypedW2<A0, A1, R>(fn, a0, a1, code);
             var r = d(fn, a0, a1); System.GC.KeepAlive(fn); return r;
         }
+        return InvokeTypedFramedW2<A0, A1, R>(fn, d, n, a0, a1, code);
+    }
+
+    // The framed arm is a method of its own: its frame and argument record would otherwise be
+    // zeroed in the prologue of every call, including the ones that take no frame.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static unsafe R InvokeTypedFramedW2<A0, A1, R>(LispFunction fn, System.Func<LispFunction, A0, A1, R> d, string n, A0 a0, A1 a1, int code)
+    {
         TypedFrameArgsW ta = default; ta.Code = code;
         PutW(ref ta.R0, ref ta.X0, a0); PutW(ref ta.R1, ref ta.X1, a1);
         var fr = new Frame(n, 2, &ta); Link(&fr); fr._unit = fn.RetainUnit;
@@ -134,7 +150,7 @@ public partial class LispFunction
     [MethodImpl(MethodImplOptions.NoInlining)]
     static unsafe R UnderKeeperTypedW2<A0, A1, R>(LispFunction fn, A0 a0, A1 a1, int code)
     {
-        var kf = new Frame(UnitKeeperName); Link(&kf); kf.Depth = 0;
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
         try { return InvokeTypedW2<A0, A1, R>(fn, a0, a1, code); } finally { s_top = kf.Prev; }
     }
 
@@ -183,6 +199,14 @@ public partial class LispFunction
             if (s_top == null) return UnderKeeperTypedW3<A0, A1, A2, R>(fn, a0, a1, a2, code);
             var r = d(fn, a0, a1, a2); System.GC.KeepAlive(fn); return r;
         }
+        return InvokeTypedFramedW3<A0, A1, A2, R>(fn, d, n, a0, a1, a2, code);
+    }
+
+    // The framed arm is a method of its own: its frame and argument record would otherwise be
+    // zeroed in the prologue of every call, including the ones that take no frame.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static unsafe R InvokeTypedFramedW3<A0, A1, A2, R>(LispFunction fn, System.Func<LispFunction, A0, A1, A2, R> d, string n, A0 a0, A1 a1, A2 a2, int code)
+    {
         TypedFrameArgsW ta = default; ta.Code = code;
         PutW(ref ta.R0, ref ta.X0, a0); PutW(ref ta.R1, ref ta.X1, a1); PutW(ref ta.R2, ref ta.X2, a2);
         var fr = new Frame(n, 3, &ta); Link(&fr); fr._unit = fn.RetainUnit;
@@ -192,7 +216,7 @@ public partial class LispFunction
     [MethodImpl(MethodImplOptions.NoInlining)]
     static unsafe R UnderKeeperTypedW3<A0, A1, A2, R>(LispFunction fn, A0 a0, A1 a1, A2 a2, int code)
     {
-        var kf = new Frame(UnitKeeperName); Link(&kf); kf.Depth = 0;
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
         try { return InvokeTypedW3<A0, A1, A2, R>(fn, a0, a1, a2, code); } finally { s_top = kf.Prev; }
     }
 
@@ -241,6 +265,14 @@ public partial class LispFunction
             if (s_top == null) return UnderKeeperTypedW4<A0, A1, A2, A3, R>(fn, a0, a1, a2, a3, code);
             var r = d(fn, a0, a1, a2, a3); System.GC.KeepAlive(fn); return r;
         }
+        return InvokeTypedFramedW4<A0, A1, A2, A3, R>(fn, d, n, a0, a1, a2, a3, code);
+    }
+
+    // The framed arm is a method of its own: its frame and argument record would otherwise be
+    // zeroed in the prologue of every call, including the ones that take no frame.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static unsafe R InvokeTypedFramedW4<A0, A1, A2, A3, R>(LispFunction fn, System.Func<LispFunction, A0, A1, A2, A3, R> d, string n, A0 a0, A1 a1, A2 a2, A3 a3, int code)
+    {
         TypedFrameArgsW ta = default; ta.Code = code;
         PutW(ref ta.R0, ref ta.X0, a0); PutW(ref ta.R1, ref ta.X1, a1); PutW(ref ta.R2, ref ta.X2, a2); PutW(ref ta.R3, ref ta.X3, a3);
         var fr = new Frame(n, 4, &ta); Link(&fr); fr._unit = fn.RetainUnit;
@@ -250,7 +282,7 @@ public partial class LispFunction
     [MethodImpl(MethodImplOptions.NoInlining)]
     static unsafe R UnderKeeperTypedW4<A0, A1, A2, A3, R>(LispFunction fn, A0 a0, A1 a1, A2 a2, A3 a3, int code)
     {
-        var kf = new Frame(UnitKeeperName); Link(&kf); kf.Depth = 0;
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
         try { return InvokeTypedW4<A0, A1, A2, A3, R>(fn, a0, a1, a2, a3, code); } finally { s_top = kf.Prev; }
     }
 
@@ -299,6 +331,14 @@ public partial class LispFunction
             if (s_top == null) return UnderKeeperTypedW5<A0, A1, A2, A3, A4, R>(fn, a0, a1, a2, a3, a4, code);
             var r = d(fn, a0, a1, a2, a3, a4); System.GC.KeepAlive(fn); return r;
         }
+        return InvokeTypedFramedW5<A0, A1, A2, A3, A4, R>(fn, d, n, a0, a1, a2, a3, a4, code);
+    }
+
+    // The framed arm is a method of its own: its frame and argument record would otherwise be
+    // zeroed in the prologue of every call, including the ones that take no frame.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static unsafe R InvokeTypedFramedW5<A0, A1, A2, A3, A4, R>(LispFunction fn, System.Func<LispFunction, A0, A1, A2, A3, A4, R> d, string n, A0 a0, A1 a1, A2 a2, A3 a3, A4 a4, int code)
+    {
         TypedFrameArgsW ta = default; ta.Code = code;
         PutW(ref ta.R0, ref ta.X0, a0); PutW(ref ta.R1, ref ta.X1, a1); PutW(ref ta.R2, ref ta.X2, a2); PutW(ref ta.R3, ref ta.X3, a3); PutW(ref ta.R4, ref ta.X4, a4);
         var fr = new Frame(n, 5, &ta); Link(&fr); fr._unit = fn.RetainUnit;
@@ -308,7 +348,7 @@ public partial class LispFunction
     [MethodImpl(MethodImplOptions.NoInlining)]
     static unsafe R UnderKeeperTypedW5<A0, A1, A2, A3, A4, R>(LispFunction fn, A0 a0, A1 a1, A2 a2, A3 a3, A4 a4, int code)
     {
-        var kf = new Frame(UnitKeeperName); Link(&kf); kf.Depth = 0;
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
         try { return InvokeTypedW5<A0, A1, A2, A3, A4, R>(fn, a0, a1, a2, a3, a4, code); } finally { s_top = kf.Prev; }
     }
 
@@ -357,6 +397,14 @@ public partial class LispFunction
             if (s_top == null) return UnderKeeperTypedW6<A0, A1, A2, A3, A4, A5, R>(fn, a0, a1, a2, a3, a4, a5, code);
             var r = d(fn, a0, a1, a2, a3, a4, a5); System.GC.KeepAlive(fn); return r;
         }
+        return InvokeTypedFramedW6<A0, A1, A2, A3, A4, A5, R>(fn, d, n, a0, a1, a2, a3, a4, a5, code);
+    }
+
+    // The framed arm is a method of its own: its frame and argument record would otherwise be
+    // zeroed in the prologue of every call, including the ones that take no frame.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static unsafe R InvokeTypedFramedW6<A0, A1, A2, A3, A4, A5, R>(LispFunction fn, System.Func<LispFunction, A0, A1, A2, A3, A4, A5, R> d, string n, A0 a0, A1 a1, A2 a2, A3 a3, A4 a4, A5 a5, int code)
+    {
         TypedFrameArgsW ta = default; ta.Code = code;
         PutW(ref ta.R0, ref ta.X0, a0); PutW(ref ta.R1, ref ta.X1, a1); PutW(ref ta.R2, ref ta.X2, a2); PutW(ref ta.R3, ref ta.X3, a3); PutW(ref ta.R4, ref ta.X4, a4); PutW(ref ta.R5, ref ta.X5, a5);
         var fr = new Frame(n, 6, &ta); Link(&fr); fr._unit = fn.RetainUnit;
@@ -366,7 +414,7 @@ public partial class LispFunction
     [MethodImpl(MethodImplOptions.NoInlining)]
     static unsafe R UnderKeeperTypedW6<A0, A1, A2, A3, A4, A5, R>(LispFunction fn, A0 a0, A1 a1, A2 a2, A3 a3, A4 a4, A5 a5, int code)
     {
-        var kf = new Frame(UnitKeeperName); Link(&kf); kf.Depth = 0;
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
         try { return InvokeTypedW6<A0, A1, A2, A3, A4, A5, R>(fn, a0, a1, a2, a3, a4, a5, code); } finally { s_top = kf.Prev; }
     }
 

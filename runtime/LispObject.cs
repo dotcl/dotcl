@@ -104,3 +104,13 @@ public sealed class T : LispObject
     private T() { }
     public override string ToString() => "T";
 }
+
+/// <summary>The value STANDARD-INSTANCE-ACCESS answers for a slot that is unbound
+/// (AMOP's unbound marker), and the value that makes a slot unbound when written
+/// there. One object; DOTCL-MOP:UNBOUND-SLOT-MARKER returns it.</summary>
+public sealed class UnboundSlotMarker : LispObject
+{
+    public static readonly UnboundSlotMarker Instance = new();
+    private UnboundSlotMarker() { }
+    public override string ToString() => "#<unbound slot>";
+}

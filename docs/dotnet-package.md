@@ -87,7 +87,7 @@ known from `dotnet:new`, `dotnet:box`, or an earlier typed call in a chain:
 ```lisp
 (dotnet:invoke (the (dotnet "System.Text.StringBuilder") sb) "Append"
                (the (dotnet "System.String") "hi"))           ; sb.Append("hi")
-(dotnet:invoke (the (dotnet "System.Text.StringBuilder") sb) "Length") ; => 2
+(dotnet:invoke (the (dotnet "System.Text.StringBuilder") sb) "Length") ; => 4: the "hi" appended above and this one
 ```
 
 `dotnet:static` with a literal type and member name does the same when every
@@ -490,7 +490,7 @@ it looks like, with what to write. Each one was run.
 | `new byte[64]` | `(dotnet:new-array "System.Byte" 64)` is an array of one element, the number 64 (`new-array` takes the elements). A later `Stream.Read(buf, 0, 64)` fails with "Offset and length were out of bounds". | `(dotnet:make-array "System.Byte" 64)`, or a Lisp vector `(make-array 64 :element-type '(unsigned-byte 8))`, which passes as `byte[]` |
 | `dict.TryGetValue(k, out v)` | `(dotnet:invoke dict "TryGetValue" k)` ("Method ... not found": the out parameter is missing). | `(multiple-value-list (dotnet:call-out dict "TryGetValue" k))` gives `(T v)`; `call-out` also takes an object, not only a type name |
 | `list[0]`, `dict["a"]` | `dotnet:ref` is not defined until the module that provides it is loaded (`Symbol "REF" is not external`). | `(require "dotnet-class")` once, then `(dotnet:ref list 0)` |
-| `foreach (var m in matches)` | `dolist` does not accept a .NET collection or array ("not of type LIST"), and neither do `find`, `position`, `remove-if`, `subseq`, `reduce` and the other sequence functions ("not a sequence"). `length`, `elt`, `coerce` to `list` / `vector`, `map`, `some` and `loop ... across` read a .NET array or collection as a sequence, and `aref` indexes an array. | `(dolist (m (coerce matches 'list)) ...)`; the same coercion lets the other sequence functions take the elements. Or index it with `aref` / `(dotnet:ref coll i)`, or walk `GetEnumerator` with `MoveNext` / `Current` |
+| `foreach (var m in matches)` | `dolist` does not accept a .NET collection or array ("not of type LIST"), and neither do `find`, `position`, `remove-if`, `subseq`, `reduce` and the other sequence functions ("not a sequence"). `length`, `elt`, `coerce` to `list` / `vector`, `map` and `some` read a .NET array or collection as a sequence, `aref` and `loop ... across` take an array (a collection is turned into a vector first, `(loop for x across (coerce coll (quote vector)) ...)`). | `(dolist (m (coerce matches 'list)) ...)`; the same coercion lets the other sequence functions take the elements. Or index it with `aref` / `(dotnet:ref coll i)`, or walk `GetEnumerator` with `MoveNext` / `Current` |
 | `JsonSerializer.Serialize(new[] {1, 2, 3})` | A Lisp list is not a .NET collection: `JsonConvert.SerializeObject` of one writes its cons cells (`{"Car":1,"Cdr":...}`), and `JsonSerializer.Serialize` finds no overload. | build a .NET array or list, and name the type for a generic method: `(dotnet:static-generic "System.Text.Json.JsonSerializer" "Serialize" '("System.Int32[]") (dotnet:new-array "System.Int32" 1 2 3))` |
 | `a == b` on two enum values | `(eql (dotnet:static "System.DayOfWeek" "Monday") (dotnet:static "System.DayOfWeek" "Monday"))` is NIL: each call boxes a new object. | `(dotnet:invoke a "Equals" b)` |
 | `Span<T>` returned by a method (`AsSpan`) | "Method ... not found": a `Span<T>` cannot be held in a Lisp variable. | pass the array to the method that wants the span instead (see "Spans and memory") |

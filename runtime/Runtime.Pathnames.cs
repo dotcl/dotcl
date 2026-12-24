@@ -79,11 +79,23 @@ public static partial class Runtime
             string key = args[j] switch { Symbol s => s.Name, _ => args[j].ToString() };
             switch (key)
             {
-                case "HOST": case "DEVICE": case "NAME": case "TYPE": case "DIRECTORY":
+                case "HOST": case "DEVICE": case "NAME": case "TYPE":
                     CheckComponent(key.ToLowerInvariant(), args[j + 1]);
+                    if (key != "HOST") CheckNameLikeComponent(key.ToLowerInvariant(), args[j + 1]);
+                    break;
+                case "DIRECTORY":
+                    CheckComponent("directory", args[j + 1]);
+                    CheckDirectoryComponent(args[j + 1]);
                     break;
                 case "VERSION":
                     CheckComponent("version", args[j + 1], integerOk: true);
+                    CheckVersionComponent(args[j + 1]);
+                    break;
+                case "CASE":
+                    if (!(args[j + 1] is Symbol cv && (cv.Name == "LOCAL" || cv.Name == "COMMON")))
+                        throw new LispErrorException(new LispTypeError(
+                            "MAKE-PATHNAME: :CASE must be :LOCAL or :COMMON", args[j + 1],
+                            List(Startup.Sym("MEMBER"), Startup.Keyword("LOCAL"), Startup.Keyword("COMMON"))));
                     break;
             }
             switch (key)
@@ -123,6 +135,8 @@ public static partial class Runtime
                     if (dval is LispPathname dp) defaults = dp;
                     else if (dval is LispString dstr) defaults = FromNamestring(dstr.Value);
                     else if (dval is LispVector dvec && dvec.IsCharVector && dvec.Rank == 1) defaults = FromNamestring(dvec.ToCharString());
+                    else if (dval is not Nil && dval is not LispStream)
+                        throw new LispErrorException(new LispTypeError("MAKE-PATHNAME: :DEFAULTS is not a pathname designator", dval, Startup.Sym("PATHNAME")));
                     break;
             }
         }
@@ -160,6 +174,57 @@ public static partial class Runtime
                 UppercaseLogicalComponent(type), UppercaseLogicalComponent(version));
 
         return new LispPathname(host, device, directory, name, type, version);
+    }
+
+    private static LispErrorException BadPathnameComponent(string what, LispObject val, LispObject expected)
+        => new LispErrorException(new LispTypeError($"MAKE-PATHNAME: invalid {what}: {val}", val, expected));
+
+    private static bool IsStringLike(LispObject o) => o is LispString || (o is LispVector v && v.IsCharVector && v.Rank == 1);
+
+    /// <summary>The device, name and type of a pathname: NIL, a string, :WILD or :UNSPECIFIC.</summary>
+    private static void CheckNameLikeComponent(string what, LispObject val)
+    {
+        if (val is Nil || IsStringLike(val)) return;
+        if (val is Symbol s && s.Name is "WILD" or "UNSPECIFIC") return;
+        throw BadPathnameComponent(what, val,
+            List(Startup.Sym("OR"), Startup.Sym("STRING"), List(Startup.Sym("MEMBER"), Startup.Keyword("WILD"), Startup.Keyword("UNSPECIFIC"))));
+    }
+
+    /// <summary>The version: NIL, an integer, :WILD, :UNSPECIFIC or :NEWEST.</summary>
+    private static void CheckVersionComponent(LispObject val)
+    {
+        if (val is Nil || val is Fixnum || val is Bignum) return;
+        if (val is Symbol s && s.Name is "WILD" or "UNSPECIFIC" or "NEWEST" or "OLDEST") return;
+        throw BadPathnameComponent("version", val,
+            List(Startup.Sym("OR"), Startup.Sym("INTEGER"), List(Startup.Sym("MEMBER"), Startup.Keyword("WILD"), Startup.Keyword("UNSPECIFIC"), Startup.Keyword("NEWEST"))));
+    }
+
+    /// <summary>The directory: NIL, :WILD, a string, or a list that starts with :ABSOLUTE or :RELATIVE and
+    /// goes on with strings, :WILD, :WILD-INFERIORS, :UP and :BACK (CLHS 19.2.1.2.3).</summary>
+    private static void CheckDirectoryComponent(LispObject val)
+    {
+        if (val is Nil || IsStringLike(val)) return;
+        if (val is Symbol ws && ws.Name == "WILD") return;
+        var directoryType = List(Startup.Sym("OR"), Startup.Sym("STRING"), Startup.Sym("LIST"), List(Startup.Sym("MEMBER"), Startup.Keyword("WILD")));
+        if (val is not Cons lst) throw BadPathnameComponent("directory", val, directoryType);
+        if (!(lst.Car is Symbol first && first.Name is "ABSOLUTE" or "RELATIVE"))
+            throw BadPathnameComponent("directory", lst.Car, List(Startup.Sym("MEMBER"), Startup.Keyword("ABSOLUTE"), Startup.Keyword("RELATIVE")));
+        LispObject cur = lst.Cdr;
+        bool atStart = true;
+        for (; cur is Cons c; cur = c.Cdr)
+        {
+            var e = c.Car;
+            bool start = atStart;
+            atStart = false;
+            if (IsStringLike(e)) continue;
+            // :HOME right after :ABSOLUTE is the home directory (the SBCL extension that pathname-utils,
+            // uiop and other libraries write): CLHS leaves other directory elements to the implementation.
+            if (start && first.Name == "ABSOLUTE" && e is Symbol hs && hs.Name == "HOME") continue;
+            if (e is Symbol es && es.Name is "WILD" or "WILD-INFERIORS" or "UP" or "BACK") continue;
+            throw BadPathnameComponent("directory element", e,
+                List(Startup.Sym("OR"), Startup.Sym("STRING"), List(Startup.Sym("MEMBER"), Startup.Keyword("WILD"), Startup.Keyword("WILD-INFERIORS"), Startup.Keyword("UP"), Startup.Keyword("BACK"))));
+        }
+        if (cur is not Nil) throw BadPathnameComponent("directory", val, Startup.Sym("LIST"));
     }
 
     private static bool IsMakePathnameKeyword(string name)
@@ -302,6 +367,9 @@ public static partial class Runtime
                 }
                 if (ti >= text.Length) return false;
                 if (c != '?' && string.Compare(pat, pi, text, ti, 1, PathCase) != 0) return false;
+                // The character a ? matched is a piece too (translate-pathname puts it where the
+                // to-pattern has a ? or a *).
+                if (c == '?') found.Add(text.Substring(ti, 1));
                 pi++; ti++;
             }
             return ti >= text.Length;
@@ -474,7 +542,7 @@ public static partial class Runtime
         if (to == null) return src; // nil in dest -> use source
         if (to is Symbol ts && ts.Name == "WILD") return src; // :wild in dest -> use source
         if (to is LispString tstr && tstr.Value == "*") return src; // "*" in dest -> use source
-        if (to is LispString pat && pat.Value.IndexOf('*') >= 0 && src is LispString srcStr)
+        if (to is LispString pat && (pat.Value.IndexOf('*') >= 0 || pat.Value.IndexOf('?') >= 0) && src is LispString srcStr)
         {
             // Each * of the to-piece takes what the next wild part of the from-piece matched.
             var pieces = new List<string>();
@@ -493,7 +561,7 @@ public static partial class Runtime
         int next = 0;
         foreach (char c in pattern)
         {
-            if (c == '*' && next < pieces.Count) sb.Append(pieces[next++]);
+            if ((c == '*' || c == '?') && next < pieces.Count) sb.Append(pieces[next++]);
             else sb.Append(c);
         }
         return sb.ToString();
@@ -548,10 +616,10 @@ public static partial class Runtime
             {
                 result.Add(wildPieces[nextWild++]);
             }
-            else if (tList[ti] is LispString tstr && tstr.Value.IndexOf('*') >= 0)
+            else if (tList[ti] is LispString tstr && (tstr.Value.IndexOf('*') >= 0 || tstr.Value.IndexOf('?') >= 0))
             {
                 var pieces = new List<string>();
-                while (nextWild < wildPieces.Count && pieces.Count < tstr.Value.Count(ch => ch == '*'))
+                while (nextWild < wildPieces.Count && pieces.Count < tstr.Value.Count(ch => ch == '*' || ch == '?'))
                     pieces.Add(wildPieces[nextWild++] is LispString w ? w.Value : "");
                 result.Add(new LispString(FillStars(tstr.Value, pieces)));
             }
@@ -1015,6 +1083,8 @@ public static partial class Runtime
                 {
                     if (args[i] is Symbol kw)
                     {
+                        if (!startSeen && kw.Name == "START" && args[i + 1] is not Fixnum)
+                            throw new LispErrorException(new LispTypeError("PARSE-NAMESTRING: :start is not an integer", args[i + 1], Startup.Sym("UNSIGNED-BYTE")));
                         if (!startSeen && kw.Name == "START" && args[i + 1] is Fixnum sf)
                         { start = Runtime.ClampIndex(sf.Value); startSeen = true; }
                         else if (!endSeen && kw.Name == "END" && args[i + 1] is Fixnum ef)
@@ -1038,6 +1108,8 @@ public static partial class Runtime
                 else throw new LispErrorException(new LispTypeError("PARSE-NAMESTRING: not a string or pathname", thing));
 
                 int strEnd = end ?? str.Length;
+                // :START / :END outside the string were left to the .NET Substring below.
+                CheckBoundingIndices(start, strEnd, str.Length, "PARSE-NAMESTRING");
 
                 string? logicalHost = null;
                 bool explicitLogicalHost = false;

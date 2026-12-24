@@ -15,8 +15,8 @@
 ;; Functions a build may leave out: emit-only, Windows-only, or not on
 ;; netstandard2.0.
 (defparameter *ext-ll-build-dependent*
-  '("FFI" "%FFI-CALL" "MAKE-FFI-CALLBACK" "SIL-TO-FASL" "LIBRARY-RUNTIME-SURFACE"
-    "UI-INVOKE" "UI-POST" "REQUIRE"))
+  (quote ("FFI" "%FFI-CALL" "MAKE-FFI-CALLBACK" "SIL-TO-FASL" "LIBRARY-RUNTIME-SURFACE"
+    "UI-INVOKE" "UI-POST" "REQUIRE" "%FFI-STRING-ARG-STATS")))
 
 (defun ext-ll-table () (funcall dotcl-internal::*ext-builtin-lambda-lists*))
 

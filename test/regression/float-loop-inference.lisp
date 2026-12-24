@@ -134,7 +134,7 @@
 (deftest float-loop-inference.undeclared-real-count
   (list (= (%fli-size-mandel 30) (%fli-mandel-ref 30))
         (%fli-size-sum 4) (%fli-size-sum 5/2) (%fli-size-sum 2.5d0) (%fli-size-sum 3.5f0)
-        (%fli-size-sum #m4) (%fli-size-sum 0) (%fli-size-sum -2)
+        (%fli-size-sum 4.m0) (%fli-size-sum 0) (%fli-size-sum -2)
         (= (%fli-size-sum 4) (%fli-size-ref 4)) (%fli-size-assigned 4)
         (%fli-size-closure 5) (%fli-special-size))
   (t 1d0 1.2000000000000002d0 1.2000000000000002d0 1.1428571428571428d0 1d0 0d0 0d0 t (1d0 100) 1.9d0 1d0))

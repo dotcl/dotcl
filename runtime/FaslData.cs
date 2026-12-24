@@ -155,9 +155,16 @@ public static class FaslData
     /// numbers, characters and strings with no shared or circular part.</summary>
     public static LispObject CoalesceLiteral(LispObject lit, ref LispHashTable? table)
     {
-        table ??= new LispHashTable("EQUAL");
-        return CoalesceNode(lit, table);
+        // Literals of one file run for the first time on whatever threads reach them first, and the
+        // table is the file's one: one lock for the tree walk and the table, held only on that first run.
+        lock (s_coalesceLock)
+        {
+            table ??= new LispHashTable("EQUAL");
+            return CoalesceNode(lit, table);
+        }
     }
+
+    private static readonly object s_coalesceLock = new();
 
     private static LispObject CoalesceNode(LispObject node, LispHashTable table)
     {
@@ -735,7 +742,7 @@ internal sealed class FaslDataWriter
             }
             case LispPathname pn:
                 _body.Add(FaslData.TPathname);
-                Str(pn.ToNamestring());
+                Str(pn.ToReadBackNamestring());
                 return Write(pn.Version ?? Nil.Instance, seen, depth + 1);
             case LispStruct ls:
             {

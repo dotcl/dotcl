@@ -16,9 +16,21 @@ public static partial class Runtime
            : throw new LispErrorException(new LispTypeError(
                $"{who}: not a character", arg, Startup.Sym("CHARACTER")));
 
-    private static LispReadtable ReadtableArg(LispObject arg)
-        => arg is Nil ? Startup.StandardReadtable
-         : arg as LispReadtable ?? (LispReadtable)DynamicBindings.Get(Startup.Sym("*READTABLE*"));
+    /// <summary>A readtable argument that is only read: NIL means the standard readtable; anything else
+    /// that is not a readtable is a type error.</summary>
+    private static LispReadtable ReadtableArg(string who, LispObject arg)
+    {
+        if (arg is Nil) return Startup.StandardReadtable;
+        if (arg is LispReadtable r) return r;
+        throw new LispErrorException(new LispTypeError($"{who}: not a readtable", arg, Startup.Sym("READTABLE")));
+    }
+
+    /// <summary>A readtable argument that is modified: it has to be a readtable.</summary>
+    private static LispReadtable ReadtableToModify(string who, LispObject arg)
+    {
+        if (arg is LispReadtable r) return r;
+        throw new LispErrorException(new LispTypeError($"{who}: not a readtable", arg, Startup.Sym("READTABLE")));
+    }
 
     // --- Setf support ---
 
@@ -162,6 +174,29 @@ public static partial class Runtime
         return current;
     }
 
+    /// <summary>(LAST list n) for a list and a non-negative fixnum count: the same two-pointer walk as the
+    /// CIL-STDLIB definition, without its argument processing. Anything else is that definition's.</summary>
+    public static LispObject LastN(LispObject list, LispObject n)
+    {
+        if (n is Fixnum f && f.Value >= 0 && (list is Cons || list is Nil))
+        {
+            LispObject lead = list;
+            for (long i = f.Value; i > 0; i--)
+            {
+                if (lead is not Cons lc) return list;
+                lead = lc.Cdr;
+            }
+            LispObject lag = list;
+            while (lead is Cons c2)
+            {
+                lead = c2.Cdr;
+                lag = ((Cons)lag).Cdr;
+            }
+            return lag;
+        }
+        return CoerceToFunction(Startup.Sym("LAST")).Invoke2(list, n);
+    }
+
     /// <summary>Binary nconc helper: copies a then appends b (non-destructive).
     /// Used only by CLOS method combination. User-visible nconc is in cil-stdlib.lisp
     /// and is properly destructive per CL spec.</summary>
@@ -237,54 +272,121 @@ public static partial class Runtime
         return head;
     }
 
+    /// <summary>COPY-TREE: every cons of TREE copied, atoms shared. The CDR chain is walked by a loop and only a CAR
+    /// that is a cons recurses, so a long list nests no frame per element.</summary>
+    public static LispObject CopyTree(LispObject tree)
+        => tree is Cons first ? CopyTreeCons(first, 0) : tree;
+
+    private static Cons CopyTreeCons(Cons first, int depth)
+    {
+        if (depth > 64) System.Runtime.CompilerServices.RuntimeHelpers.EnsureSufficientExecutionStack();
+        var head = new Cons(first.Car is Cons fa ? CopyTreeCons(fa, depth + 1) : first.Car, Nil.Instance);
+        var tail = head;
+        var current = first.Cdr;
+        while (current is Cons c)
+        {
+            var cell = new Cons(c.Car is Cons ca ? CopyTreeCons(ca, depth + 1) : c.Car, Nil.Instance);
+            tail.Cdr = cell;
+            tail = cell;
+            current = c.Cdr;
+        }
+        tail.Cdr = current; // a dotted tail is an atom, shared
+        return head;
+    }
+
+    /// <summary>COPY-ALIST: a new list whose pairs are new conses with the same car and cdr; an element that is not a
+    /// cons (NIL, say) is shared. A list that is not a proper list is a type error.</summary>
+    public static LispObject CopyAlist(LispObject alist)
+    {
+        if (alist is Nil) return Nil.Instance;
+        if (alist is not Cons first)
+            throw new LispErrorException(new LispTypeError("COPY-ALIST: not a list", alist, Startup.Sym("LIST")));
+        var head = new Cons(first.Car is Cons p0 ? new Cons(p0.Car, p0.Cdr) : first.Car, Nil.Instance);
+        var tail = head;
+        var current = first.Cdr;
+        while (current is Cons c)
+        {
+            var cell = new Cons(c.Car is Cons p ? new Cons(p.Car, p.Cdr) : c.Car, Nil.Instance);
+            tail.Cdr = cell;
+            tail = cell;
+            current = c.Cdr;
+        }
+        if (current is not Nil)
+            throw new LispErrorException(new LispTypeError("COPY-ALIST: not a proper list", current, Startup.Sym("LIST")));
+        return head;
+    }
+
     /// <summary>True when EQL with ITEM (already a primary value) is identity:
     /// ITEM is neither a number nor a character. MEMBER's compiler-side
     /// callers look symbols up in constant lists, and going through the full
     /// EQL for every element was a few percent of a COMPILE-FILE.</summary>
     internal static bool EqlIsIdentity(LispObject item) =>
-        item is not (Number or LispChar);
+        IsSymbolObj(item) || item is not (Number or LispChar);
+
+    // Exact-type tests of the sealed object classes. In ReadyToRun code `x is Cons` is a call through an import cell
+    // (a helper), where `x.GetType() == typeof(Cons)` is a load and a compare of the method table; a loop of a runtime
+    // function that runs as ReadyToRun code (before the tiering promotes it, or when it never does) pays the call at
+    // every test. The JIT folds both to the same compare, so promoted code is unchanged.
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal static bool IsConsObj(LispObject o) => o != null && o.GetType() == typeof(Cons);
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal static bool ExactNil(LispObject o) => o != null && o.GetType() == typeof(Nil);
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal static bool IsFixObj(LispObject o) => o != null && o.GetType() == typeof(Fixnum);
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal static bool IsCharObj(LispObject o) => o != null && o.GetType() == typeof(LispChar);
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal static bool IsSymbolObj(LispObject o) => o != null && o.GetType() == typeof(Symbol);
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal static bool IsMvReturnObj(LispObject o) => o != null && o.GetType() == typeof(MvReturn);
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal static Cons AsCons(LispObject o) => System.Runtime.CompilerServices.Unsafe.As<Cons>(o);
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal static Fixnum AsFix(LispObject o) => System.Runtime.CompilerServices.Unsafe.As<Fixnum>(o);
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    internal static LispChar AsChar(LispObject o) => System.Runtime.CompilerServices.Unsafe.As<LispChar>(o);
 
     public static LispObject Member(LispObject item, LispObject list)
     {
-        if (list is not Nil && list is not Cons)
+        if (!ExactNil(list) && !IsConsObj(list))
             throw new LispErrorException(new LispTypeError("MEMBER: not a list", list, Startup.Sym("LIST")));
         var current = list;
         if (EqlIsIdentity(item = Primary(item)))
         {
-            while (current is Cons c)
+            while (IsConsObj(current) && AsCons(current) is var c)
             {
-                if (ReferenceEquals(item, c.Car) || c.Car is MvReturn && ReferenceEquals(item, Primary(c.Car)))
+                if (ReferenceEquals(item, c.Car) || IsMvReturnObj(c.Car) && ReferenceEquals(item, Primary(c.Car)))
                     return current;
                 current = c.Cdr;
             }
         }
-        else if (item is LispChar itemChar)
+        else if (IsCharObj(item) && AsChar(item) is var itemChar)
         {
             // A character is EQL to a character of the same code: a value compare of the
             // element, with no pass through the general EQL.
             char code = itemChar.Value;
-            while (current is Cons c)
+            while (IsConsObj(current) && AsCons(current) is var c)
             {
                 var e = c.Car;
-                if (ReferenceEquals(e, item) || (e is LispChar ec ? ec.Value == code : e is MvReturn && IsTrueEql(item, e)))
+                if (ReferenceEquals(e, item) || (IsCharObj(e) ? AsChar(e).Value == code : IsMvReturnObj(e) && IsTrueEql(item, e)))
                     return current;
                 current = c.Cdr;
             }
         }
-        else if (item is Fixnum itemFix)
+        else if (IsFixObj(item) && AsFix(item) is var itemFix)
         {
             long v = itemFix.Value;
-            while (current is Cons c)
+            while (IsConsObj(current) && AsCons(current) is var c)
             {
                 var e = c.Car;
-                if (e is Fixnum ef ? ef.Value == v : (ReferenceEquals(e, item) || e is MvReturn && IsTrueEql(item, e)))
+                if (IsFixObj(e) ? AsFix(e).Value == v : (ReferenceEquals(e, item) || IsMvReturnObj(e) && IsTrueEql(item, e)))
                     return current;
                 current = c.Cdr;
             }
         }
         else
         {
-            while (current is Cons c)
+            while (IsConsObj(current) && AsCons(current) is var c)
             {
                 if (IsTrueEql(item, c.Car)) return current;
                 current = c.Cdr;
@@ -302,28 +404,28 @@ public static partial class Runtime
 
     public static LispObject Assoc(LispObject key, LispObject alist)
     {
-        if (alist is not Nil && alist is not Cons)
+        if (!ExactNil(alist) && !IsConsObj(alist))
             throw new LispErrorException(new LispTypeError("ASSOC: not a list", alist, Startup.Sym("LIST")));
         // A symbol is EQL to exactly itself, so the test is an identity
         // check. The tree-walk evaluator's environment is an alist keyed by
         // symbols, and it looks names up in it several times per form.
         key = Primary(key);
-        bool symKey = key is Symbol;
+        bool symKey = IsSymbolObj(key);
         // A character or a fixnum key is EQL to the same value only: the car compares by value,
         // no pass through the general EQL.
-        int kind = key is LispChar ? 1 : key is Fixnum ? 2 : 0;
-        long kval = key is LispChar kc ? kc.Value : key is Fixnum kfx ? kfx.Value : 0;
+        int kind = IsCharObj(key) ? 1 : IsFixObj(key) ? 2 : 0;
+        long kval = kind == 1 ? AsChar(key).Value : kind == 2 ? AsFix(key).Value : 0;
         var current = alist;
-        while (current is Cons c)
+        while (IsConsObj(current) && AsCons(current) is var c)
         {
             var entry = c.Car;
-            if (entry is not Nil && entry is not Cons)
+            if (!ExactNil(entry) && !IsConsObj(entry))
                 throw new LispErrorException(new LispTypeError("ASSOC: alist entry is not a cons", entry, Startup.Sym("LIST")));
-            if (entry is Cons pair)
+            if (IsConsObj(entry) && AsCons(entry) is var pair)
             {
                 var pk = pair.Car;
-                bool hit = kind == 1 ? (pk is LispChar pc ? pc.Value == kval : pk is MvReturn && IsTrueEql(key, pk))
-                         : kind == 2 ? (pk is Fixnum pf ? pf.Value == kval : pk is MvReturn && IsTrueEql(key, pk))
+                bool hit = kind == 1 ? (IsCharObj(pk) ? AsChar(pk).Value == kval : IsMvReturnObj(pk) && IsTrueEql(key, pk))
+                         : kind == 2 ? (IsFixObj(pk) ? AsFix(pk).Value == kval : IsMvReturnObj(pk) && IsTrueEql(key, pk))
                          : symKey ? ReferenceEquals(key, Primary(pk)) : IsTrueEql(key, pk);
                 if (hit) return pair;
             }
@@ -357,6 +459,28 @@ public static partial class Runtime
         }
         var kw = new ListKwArgs { Test = Startup.Sym(ci ? "CHAR-EQUAL" : "CHAR=").Function as LispFunction };
         return MemberCore(item, list, kw);
+    }
+
+    [ThreadStatic] public static long MemberEqualAtomHits;
+
+    private static readonly ListKwArgs s_equalListKw = new ListKwArgs { IsEqualTest = true };
+
+    /// <summary>(member item list :test #'equal) as a direct call. EQUAL of a character, a number or a
+    /// symbol is EQL, so such an item is searched like the default test; any other item takes the
+    /// general search with EQUAL.</summary>
+    public static LispObject MemberEqual(LispObject item, LispObject list)
+    {
+        var p = Primary(item);
+        if (p is LispChar || p is Fixnum || p is Symbol || p is Nil || p is T)
+        {
+            MemberEqualAtomHits++;
+            var r = Member(p, list);
+            MultipleValues.Alone(r);
+            return r;
+        }
+        var g = MemberCore(item, list, s_equalListKw);
+        MultipleValues.Alone(g);
+        return g;
     }
 
     /// <summary>
@@ -438,13 +562,13 @@ public static partial class Runtime
         while (cur is Cons c1)
         {
             if (c1.Cdr is not Cons c2)
-                throw new LispErrorException(new LispTypeError($"GETF: not a proper plist {FormatObject(plist, true)}, bad tail", c1.Cdr, Startup.Sym("LIST")));
+                throw new LispErrorException(new LispTypeError($"GETF: not a proper plist {FormatObject(plist, true)}, bad tail", c1.Cdr, Startup.Sym("CONS")));
             if (IsTrueEq(c1.Car, indicator))
                 return c2.Car;
             cur = c2.Cdr;
         }
         if (cur is not Nil)
-            throw new LispErrorException(new LispTypeError($"GETF: not a proper plist {FormatObject(plist, true)}, bad tail", cur, Startup.Sym("LIST")));
+            throw new LispErrorException(new LispTypeError($"GETF: not a proper plist {FormatObject(plist, true)}, bad tail", cur, Startup.Sym("CONS")));
         return defaultVal;
     }
 
@@ -743,7 +867,7 @@ public static partial class Runtime
         return fn.Invoke(all);
     }
 
-    private static int ListLengthForValuesList(LispObject list)
+    internal static int ListLengthForValuesList(LispObject list)
     {
         int n = 0;
         var cur = list;
@@ -848,6 +972,61 @@ public static partial class Runtime
         return ApplyArgs(func, new[] { a0 }, rest, start);
     }
 
+
+    /// <summary>ApplyArgs with two or three fixed arguments passed directly (no array for them).</summary>
+    public static LispObject ApplyArgs2(LispObject func, LispObject a0, LispObject a1, LispObject[] rest, int start)
+    {
+        int nr = rest.Length > start ? rest.Length - start : 0;
+        if (nr <= 2)
+        {
+            var fn = CoerceToFunctionFor(func, "APPLY");
+            switch (nr)
+            {
+                case 0: return fn.Invoke2(a0, a1);
+                case 1: return fn.Invoke3(a0, a1, rest[start]);
+                default: return fn.Invoke4(a0, a1, rest[start], rest[start + 1]);
+            }
+        }
+        return ApplyArgs(func, new[] { a0, a1 }, rest, start);
+    }
+
+    public static LispObject ApplyArgs2M(LispObject func, LispObject a0, LispObject a1, LispObject[] rest, int start, int mode)
+    {
+        int nr = rest.Length > start ? rest.Length - start : 0;
+        if (nr <= 2)
+        {
+            var fn = CoerceToFunctionFor(func, "APPLY");
+            switch (nr)
+            {
+                case 0: return fn.Invoke2M(a0, a1, mode);
+                case 1: return fn.Invoke3M(a0, a1, rest[start], mode);
+                default: return fn.Invoke4M(a0, a1, rest[start], rest[start + 1], mode);
+            }
+        }
+        return ApplyArgs(func, new[] { a0, a1 }, rest, start);
+    }
+
+    public static LispObject ApplyArgs3(LispObject func, LispObject a0, LispObject a1, LispObject a2, LispObject[] rest, int start)
+    {
+        int nr = rest.Length > start ? rest.Length - start : 0;
+        if (nr <= 1)
+        {
+            var fn = CoerceToFunctionFor(func, "APPLY");
+            return nr == 0 ? fn.Invoke3(a0, a1, a2) : fn.Invoke4(a0, a1, a2, rest[start]);
+        }
+        return ApplyArgs(func, new[] { a0, a1, a2 }, rest, start);
+    }
+
+    public static LispObject ApplyArgs3M(LispObject func, LispObject a0, LispObject a1, LispObject a2, LispObject[] rest, int start, int mode)
+    {
+        int nr = rest.Length > start ? rest.Length - start : 0;
+        if (nr <= 1)
+        {
+            var fn = CoerceToFunctionFor(func, "APPLY");
+            return nr == 0 ? fn.Invoke3M(a0, a1, a2, mode) : fn.Invoke4M(a0, a1, a2, rest[start], mode);
+        }
+        return ApplyArgs(func, new[] { a0, a1, a2 }, rest, start);
+    }
     /// <summary>ApplyArgs for a call site that takes the callee's value mode.</summary>
     public static LispObject ApplyArgsM(LispObject func, LispObject[]? fixedArgs, LispObject[] rest, int start, int mode)
     {
@@ -1006,8 +1185,12 @@ public static partial class Runtime
 
     private static void FillFromList(LispObject[] args, int start, LispObject list, int n)
     {
+        // Through a span: storing into an array parameter of a non-sealed element type makes the JIT check the
+        // array's runtime type against every stored object (a Cons or a Fixnum is not exactly LispObject), a slow
+        // helper call per element. A span checks the array type once.
+        var span = args.AsSpan(start, n);
         var cur = list;
-        for (int i = 0; i < n; i++) { var c = (Cons)cur; args[start + i] = c.Car; cur = c.Cdr; }
+        for (int i = 0; i < span.Length; i++) { var c = (Cons)cur; span[i] = c.Car; cur = c.Cdr; }
     }
 
     // CL special operators: fdefinition on these should not throw; they are fbound
@@ -1051,7 +1234,8 @@ public static partial class Runtime
         // Any other cons is not a valid function name: signal type-error (CLHS).
         if (name is Cons)
             throw new LispErrorException(new LispTypeError(
-                "FDEFINITION: not a valid function name (expected symbol or (setf symbol))", name));
+                "FDEFINITION: not a valid function name (expected symbol or (setf symbol))", name,
+                List(Startup.Sym("OR"), Startup.Sym("SYMBOL"), List(Startup.Sym("CONS"), List(Startup.Sym("EQL"), Startup.Sym("SETF")), List(Startup.Sym("CONS"), Startup.Sym("SYMBOL"), Startup.Sym("NULL"))))));
         var sym = GetSymbol(name, "FDEFINITION");
         if (sym.Function is LispFunction fn) return fn;
         // Check macro table before erroring
@@ -1127,6 +1311,8 @@ public static partial class Runtime
         if (SetfNameTarget(name) is Symbol ftarget)
         {
             ftarget.SetfFunction = null;
+            // A later DEFGENERIC of the name makes a new generic function, not the old one with its methods.
+            RemoveGfRegistryEntry(ftarget, isSetf: true);
             ForgetFunctionSources(ftarget, setf: true);
             return name;
         }
@@ -1134,6 +1320,7 @@ public static partial class Runtime
             throw new LispErrorException(new LispTypeError("FMAKUNBOUND: not a valid function name", name));
         var sym = GetSymbol(name, "FMAKUNBOUND");
         sym.Function = null;
+        RemoveGfRegistryEntry(sym);
         UnregisterMacroFunction(sym);
         // Also remove from compiler's *macros* hash table (keyed by symbol identity)
         RemoveCompilerMacro(sym);
@@ -1164,6 +1351,11 @@ public static partial class Runtime
         => new LispErrorException(new LispProgramError(
             $"{context}: {sym.Name} is a constant and cannot be assigned"));
 
+    /// <summary>Set during a project build in a process that has built before: the
+    /// constants in the image may be another project's, so DEFCONSTANT takes the
+    /// new value without signalling.</summary>
+    internal static bool ReplaceConstants;
+
     /// <summary>
     /// DEFCONSTANT: set the value and mark the symbol constant, refusing a
     /// re-definition to a value that is not EQL to the old one (CLHS 11.1.2.1.2 --
@@ -1191,7 +1383,8 @@ public static partial class Runtime
         // are similar, keep the first object and say nothing. Evaluating the
         // same DEFCONSTANT twice outside COMPILE-FILE still signals as before.
         bool compileTime = CompileFileInProgress;
-        if (sym.IsConstant && DynamicBindings.TryGet(sym, out var old) && !IsTruthy(Eql(old, value)))
+        if (!ReplaceConstants
+            && sym.IsConstant && DynamicBindings.TryGet(sym, out var old) && !IsTruthy(Eql(old, value)))
         {
             if ((compileTime || s_compileTimeConstants.TryGetValue(sym, out _))
                 && SimilarConstantValues(old, value, 0))
@@ -1328,7 +1521,32 @@ public static partial class Runtime
     // 128), ...) makes an ordinary general array, which SIMPLE-VECTOR-P accepts.
     // Expands user-defined types (deftype) before parsing.
     internal static string ParseElementTypeName(LispObject typeSpec)
-        => UpgradeElementTypeName(ParseRequestedElementTypeName(typeSpec));
+    {
+        // A compound specifier that reaches the SUBTYPEP chain of ParseRequestedElementTypeName costs
+        // tens of microseconds, and TYPEP of (VECTOR et) asks it on every call. The answer is kept per
+        // specifier object and DEFTYPE epoch, in a small direct-mapped table. A list can be written into, so an
+        // answer is used only while its conses hold what they held.
+        if (typeSpec is not Cons) return UpgradeElementTypeName(ParseRequestedElementTypeName(typeSpec));
+        int epoch = System.Threading.Volatile.Read(ref TypeExpanderEpoch);
+        int slot = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(typeSpec) & (ElementTypeMemoSize - 1);
+        var e = System.Threading.Volatile.Read(ref s_elementTypeMemo[slot]);
+        if (e != null && ReferenceEquals(e.Spec, typeSpec) && e.Epoch == epoch && e.Snapshot.StillHolds()) return e.Name;
+        var snapshot = ConsTreeSnapshot.Take((Cons)typeSpec);
+        string name = UpgradeElementTypeName(ParseRequestedElementTypeName(typeSpec));
+        if (snapshot != null)
+            System.Threading.Volatile.Write(ref s_elementTypeMemo[slot], new ElementTypeMemoEntry(typeSpec, snapshot, epoch, name));
+        return name;
+    }
+
+    private sealed class ElementTypeMemoEntry
+    {
+        internal readonly LispObject Spec; internal readonly ConsTreeSnapshot Snapshot;
+        internal readonly int Epoch; internal readonly string Name;
+        internal ElementTypeMemoEntry(LispObject spec, ConsTreeSnapshot snapshot, int epoch, string name)
+        { Spec = spec; Snapshot = snapshot; Epoch = epoch; Name = name; }
+    }
+    private const int ElementTypeMemoSize = 64;
+    private static readonly ElementTypeMemoEntry?[] s_elementTypeMemo = new ElementTypeMemoEntry?[ElementTypeMemoSize];
 
     /// <summary>The integer element types with storage, narrowest first, as specifiers and names.</summary>
     private static readonly (Func<LispObject> Spec, string Name)[] IntegerElementCandidates =
@@ -1410,6 +1628,9 @@ public static partial class Runtime
     /// 'integer) is a general array, but its elements start as 0, not NIL.</summary>
     internal static string ParseRequestedElementTypeName(LispObject typeSpec)
     {
+        // A class object names its class: (make-array n :element-type (find-class (quote integer))).
+        bool fromClassObject = typeSpec is LispClass;
+        if (typeSpec is LispClass specClass) typeSpec = specClass.Name;
         if (typeSpec is Nil) return "NIL";
         if (typeSpec is T) return "T";
         if (typeSpec is Symbol ets)
@@ -1447,7 +1668,9 @@ public static partial class Runtime
             // 15.1.2.1). Keeping the name instead made ARRAY-ELEMENT-TYPE report
             // it and SIMPLE-VECTOR-P reject the array. A symbol that names no
             // type at all (a misspelling) is an error, not a general array.
-            if (IsUnknownTypeSymbol(ets)) throw UnknownTypeSpecifier(typeSpec);
+            // (A class object is a type specifier whatever its name: one made with MAKE-INSTANCE
+            // is not registered under it.)
+            if (!fromClassObject && IsUnknownTypeSymbol(ets)) throw UnknownTypeSpecifier(typeSpec);
             // A named subtype of CHARACTER without storage of its own (EXTENDED-CHAR) upgrades to CHARACTER.
             if (ets.HomePackage == Startup.CL
                 && Runtime.SubtypepClean(typeSpec, Startup.Sym("CHARACTER")) is not Nil
@@ -1585,6 +1808,13 @@ public static partial class Runtime
     // predicate argument): what is not a function designator is a TYPE-ERROR that
     // names CALLER.
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    /// <summary>Marks the closure FN, just made from a lambda of the form RestForward describes, with the kind and slots CODE packs.</summary>
+    public static LispObject InstallRestForwarder(LispObject fn, int code)
+    {
+        if (fn is LispFunction f && f.Environment != null) { f._fwdKind = (byte)(code >>> 24); f._fwdA = (byte)((code >> 16) & 255); f._fwdB = (byte)((code >> 8) & 255); }
+        return fn;
+    }
+
     public static LispFunction CoerceToFunctionFor(LispObject designator, string caller)
         => designator as LispFunction ?? CoerceToFunctionSlow(designator, caller);
 
@@ -1809,6 +2039,28 @@ public static partial class Runtime
     public static LispObject Values2Pair(LispObject a, LispObject b) =>
         MultipleValues.Values2Pair(a, b);
 
+    /// <summary>A fresh one-element cell holding V (see BoxStore).</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    public static LispObject[] NewBox(LispObject v)
+    {
+        var a = new LispObject[1];
+        BoxStore(a, v);
+        return a;
+    }
+
+    /// <summary>Store V into the one-element cell A of a captured, assigned variable. A plain STELEM.REF checks that
+    /// V fits the element type of A, and V is nearly always a subclass of LispObject, so the check takes the slow
+    /// path; a cell this compiler made only ever holds LispObjects, so the check is skipped.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    public static void BoxStore(LispObject[] a, LispObject v)
+    {
+#if NETSTANDARD2_0
+        a[0] = v;
+#else
+        System.Runtime.InteropServices.MemoryMarshal.GetArrayDataReference(a) = v;
+#endif
+    }
+
     /// <summary>
     /// Unwrap MvReturn to its primary value. Inserted by compiler at non-MV positions.
     /// </summary>
@@ -1827,7 +2079,7 @@ public static partial class Runtime
     {
         var primary = mv.PrimaryValue;
         // Also update thread-static to single value for backward compat
-        MultipleValues.Primary(primary);
+        MultipleValues.PrimaryAlone(primary);
         return primary;
     }
 
@@ -2018,9 +2270,7 @@ public static partial class Runtime
     {
         var mapped = MapWellKnownClrException(ex);
         if (mapped != null) return mapped;
-        var message = Startup.DebugStacktrace && !string.IsNullOrEmpty(ex.StackTrace)
-            ? ex.Message + "\n[.NET " + ex.GetType().Name + "]\n" + ex.StackTrace
-            : ex.Message;
+        var message = ClrExceptionText(ex);
         return new LispProgramError(message) { ClrExceptionType = ex.GetType(), ClrException = ex };
     }
 
@@ -2136,10 +2386,7 @@ public static partial class Runtime
         // Wrap unknown .NET exceptions and signal through handler-bind. The .NET
         // type + StackTrace is appended only under dotcl:*debug-stacktrace*, so
         // ordinary error reports stay clean and don't leak the .NET internal stack.
-        var condition = new LispProgramError(
-            Startup.DebugStacktrace && !string.IsNullOrEmpty(ex.StackTrace)
-                ? ex.Message + "\n[.NET " + ex.GetType().Name + "]\n" + ex.StackTrace
-                : ex.Message)
+        var condition = new LispProgramError(ClrExceptionText(ex))
         { ClrExceptionType = ex.GetType(), ClrException = ex };
         throw new LispErrorException(condition);
     }
@@ -2331,11 +2578,31 @@ public static partial class Runtime
     {
         var mapped = MapWellKnownClrException(ex);
         if (mapped != null) return mapped;
-        return new LispProgramError(
-            Startup.DebugStacktrace && !string.IsNullOrEmpty(ex.StackTrace)
-                ? ex.Message + "\n[.NET " + ex.GetType().Name + "]\n" + ex.StackTrace
-                : ex.Message)
+        return new LispProgramError(ClrExceptionText(ex))
         { ClrExceptionType = ex.GetType(), ClrException = ex };
+    }
+
+    /// <summary>The text of the PROGRAM-ERROR a raw .NET exception becomes: its message, with the
+    /// type and the whole stack under dotcl:*debug-stacktrace*. An InvalidOperationException that says a
+    /// collection was changed by two threads at once ("concurrent update" / "exclusive access", from
+    /// Dictionary, HashSet and List) also gets the first frames of its stack, because that failure
+    /// shows up once in a long run and the Lisp condition otherwise names no table.</summary>
+    internal static string ClrExceptionText(Exception ex)
+    {
+        var stack = ex.StackTrace;
+        if (string.IsNullOrEmpty(stack)) return ex.Message;
+        if (Startup.DebugStacktrace)
+            return ex.Message + "\n[.NET " + ex.GetType().Name + "]\n" + stack;
+        if (ex is InvalidOperationException
+            && (ex.Message.IndexOf("concurrent update", StringComparison.OrdinalIgnoreCase) >= 0
+                || ex.Message.IndexOf("exclusive access", StringComparison.OrdinalIgnoreCase) >= 0))
+        {
+            var lines = stack.Split('\n');
+            var take = Math.Min(lines.Length, 12);
+            return ex.Message + "\n[.NET " + ex.GetType().Name + ", first " + take + " frames]\n"
+                + string.Join("\n", lines, 0, take).TrimEnd('\r', '\n');
+        }
+        return ex.Message;
     }
 
     /// <summary>
@@ -2409,7 +2676,7 @@ public static partial class Runtime
         for (var c = alist; c is Cons cc; c = cc.Cdr)
         {
             if (cc.Car is Cons pair)
-                bindings.Add(new HandlerBinding(pair.Car, CoerceToFunction(pair.Cdr)));
+                bindings.Add(new HandlerBinding(pair.Car, CoerceToFunction(pair.Cdr)) { ForHandlerCase = true });
         }
         var cluster = bindings.ToArray();
         int clause = -1;
@@ -2712,6 +2979,13 @@ public static partial class Runtime
 
         // %PROGV-BIND, %PROGV-UNBIND
         Startup.RegisterBinary("%PROGV-BIND", DynamicBindings.ProgvBind);
+        Startup.RegisterBinary("%SET-SYMBOL-VALUE-UNCHECKED", (sym, val) => Runtime.SetSymbolValueUnchecked(sym, val));
+        // (%SET-SYMBOL-DECLARED-TYPE sym type): the proclaimed type of a special variable (T clears it).
+        Startup.RegisterBinary("%SET-SYMBOL-DECLARED-TYPE", (sym, ty) =>
+        {
+            if (sym is Symbol s) s.DeclaredType = ty is T ? null : ty;
+            return ty;
+        });
         Startup.RegisterUnary("%PROGV-UNBIND", DynamicBindings.ProgvUnbind);
 
         // %MAKE-UNREGISTERED-SYMBOL name package: a fresh symbol whose home
@@ -2781,6 +3055,10 @@ public static partial class Runtime
             var sym = Runtime.GetSymbol(obj, "%SYMBOL-SPECIAL-P");
             return sym.IsSpecial ? T.Instance : Nil.Instance;
         });
+        // %SYMBOL-SPECIAL-SINCE: the number of symbols proclaimed special when SYM became special (0: not special)
+        Startup.RegisterUnary("%SYMBOL-SPECIAL-SINCE", obj => Fixnum.Make(Runtime.GetSymbol(obj, "%SYMBOL-SPECIAL-SINCE").SpecialSince));
+        // %SPECIAL-EPOCH: how many symbols have been proclaimed special so far (one ignored argument)
+        Startup.RegisterUnary("%SPECIAL-EPOCH", _ => Fixnum.Make(Symbol.SpecialEpoch));
         // %GET-VARIABLE-DOCUMENTATION
         Startup.RegisterUnary("%GET-VARIABLE-DOCUMENTATION", Runtime.GetVariableDocumentation);
         // %SET-VARIABLE-DOCUMENTATION symbol doc: NIL removes it
@@ -2859,10 +3137,7 @@ public static partial class Runtime
         // %ATTACH-ARITH-FAST-PATHS: the same treatment for the n-ary arithmetic
         // wrappers (+ - * /). Handing #'+ to REDUCE cost 104 B per call -- the
         // args array plus the &rest list the wrapper's own lambda list builds --
-        // for an addition. Only the 2-argument shape is attached: it reduces
-        // exactly to these C# helpers (the wrapper body compiles the same
-        // two-argument op), while the 1-argument cases are not (+ 0 x) / (- 0 x)
-        // in general and the wrapper handles them.
+        // for an addition; two through eight arguments reduce to the same fold.
         Emitter.CilAssembler.RegisterFunction("%ATTACH-ARITH-FAST-PATHS",
             new LispFunction(_ => {
                 static void Attach(string name, Func<LispObject, LispObject, LispObject> op)
@@ -2872,12 +3147,25 @@ public static partial class Runtime
                         && f is not GenericFunction)
                     {
                         f.SetDirectDelegate(op);
-                        // 3 and 4 arguments: the left fold the wrapper makes, without its args
-                        // array and &rest list ((funcall #'+ 1 2 3) cost 96 B).
+                        // Three through eight: the left fold, without the args array and &rest list.
                         f.SetDirectDelegate((Func<LispObject, LispObject, LispObject, LispObject>)
                             ((a, b, c) => op(op(a, b), c)));
                         f.SetDirectDelegate((Func<LispObject, LispObject, LispObject, LispObject, LispObject>)
                             ((a, b, c, d) => op(op(op(a, b), c), d)));
+                        f.SetDirectDelegate((Func<LispObject, LispObject, LispObject, LispObject,
+                                                 LispObject, LispObject>)
+                            ((a, b, c, d, e) => op(op(op(op(a, b), c), d), e)));
+                        f.SetDirectDelegate((Func<LispObject, LispObject, LispObject, LispObject,
+                                                 LispObject, LispObject, LispObject>)
+                            ((a, b, c, d, e, g) => op(op(op(op(op(a, b), c), d), e), g)));
+                        f.SetDirectDelegate((Func<LispObject, LispObject, LispObject, LispObject,
+                                                 LispObject, LispObject, LispObject, LispObject>)
+                            ((a, b, c, d, e, g, h) => op(op(op(op(op(op(a, b), c), d), e), g), h)));
+                        f.SetDirectDelegate((Func<LispObject, LispObject, LispObject, LispObject,
+                                                 LispObject, LispObject, LispObject, LispObject,
+                                                 LispObject>)
+                            ((a, b, c, d, e, g, h, i) =>
+                                op(op(op(op(op(op(op(a, b), c), d), e), g), h), i)));
                     }
                 }
                 Attach("+", Runtime.Add);
@@ -3037,22 +3325,12 @@ public static partial class Runtime
             new LispFunction(args => {
                 if (args.Length > 2)
                     throw new LispErrorException(new LispProgramError($"COPY-READTABLE: too many arguments: {args.Length} (expected at most 2)"));
-                LispReadtable from;
-                if (args.Length == 0 || args[0] is not Nil)
+                LispReadtable from = args.Length == 0
+                    ? (LispReadtable)DynamicBindings.Get(Startup.Sym("*READTABLE*"))
+                    : ReadtableArg("COPY-READTABLE", args[0]);
+                if (args.Length >= 2 && args[1] is not Nil)
                 {
-                    if (args.Length > 0 && args[0] is LispReadtable rt)
-                        from = rt;
-                    else if (args.Length == 0)
-                        from = (LispReadtable)DynamicBindings.Get(Startup.Sym("*READTABLE*"));
-                    else
-                        from = Startup.StandardReadtable;
-                }
-                else
-                {
-                    from = Startup.StandardReadtable;
-                }
-                if (args.Length >= 2 && args[1] is LispReadtable toRt)
-                {
+                    var toRt = ReadtableToModify("COPY-READTABLE", args[1]);
                     toRt.CopyFrom(from);
                     return toRt;
                 }
@@ -3093,9 +3371,9 @@ public static partial class Runtime
             // no datum. (setf (readtable-case ...) 'x) style slips land here.
             char toChar = RequireChar("SET-SYNTAX-FROM-CHAR", args[0]);
             char fromChar = RequireChar("SET-SYNTAX-FROM-CHAR", args[1]);
-            var toRt = args.Length >= 3 && args[2] is LispReadtable rt1 ? rt1
+            var toRt = args.Length >= 3 ? ReadtableToModify("SET-SYNTAX-FROM-CHAR", args[2])
                 : (LispReadtable)DynamicBindings.Get(Startup.Sym("*READTABLE*"));
-            var fromRt = args.Length >= 4 && args[3] is LispReadtable rt2 ? rt2
+            var fromRt = args.Length >= 4 ? ReadtableArg("SET-SYNTAX-FROM-CHAR", args[3])
                 : Startup.StandardReadtable;
             toRt.CopySyntax(toChar, fromChar, fromRt);
             return T.Instance;
@@ -3103,8 +3381,8 @@ public static partial class Runtime
         Emitter.CilAssembler.RegisterFunction("GET-MACRO-CHARACTER", new LispFunction(args => {
             if (args.Length == 0) throw new LispErrorException(new LispProgramError("GET-MACRO-CHARACTER: too few arguments: 0 (expected at least 1)"));
             if (args.Length > 2) throw new LispErrorException(new LispProgramError($"GET-MACRO-CHARACTER: too many arguments: {args.Length} (expected at most 2)"));
-            char ch = ((LispChar)args[0]).Value;
-            var rt = args.Length >= 2 ? ReadtableArg(args[1])
+            char ch = RequireChar("GET-MACRO-CHARACTER", args[0]);
+            var rt = args.Length >= 2 ? ReadtableArg("GET-MACRO-CHARACTER", args[1])
                 : (LispReadtable)DynamicBindings.Get(Startup.Sym("*READTABLE*"));
             var fn = rt.GetMacroFunction(ch);
             bool nonTerm = rt.IsNonTerminating(ch);
@@ -3179,7 +3457,7 @@ public static partial class Runtime
             // character that is not a macro character): the character becomes a constituent.
             if (lispFn is Nil)
             {
-                var rtNil = args.Length >= 4 && args[3] is LispReadtable rtn ? rtn
+                var rtNil = args.Length >= 4 ? ReadtableToModify("SET-MACRO-CHARACTER", args[3])
                     : (LispReadtable)DynamicBindings.Get(Startup.Sym("*READTABLE*"));
                 rtNil.ClearMacroCharacter(ch);
                 return T.Instance;
@@ -3187,7 +3465,7 @@ public static partial class Runtime
             if (!IsFunctionDesignatorForReader(lispFn))
                 throw new LispErrorException(new LispTypeError("SET-MACRO-CHARACTER: not a function designator", lispFn, Startup.Sym("FUNCTION")));
             bool nonTerm = args.Length >= 3 && Runtime.IsTruthy(args[2]);
-            var rt = args.Length >= 4 && args[3] is LispReadtable rt1 ? rt1
+            var rt = args.Length >= 4 ? ReadtableToModify("SET-MACRO-CHARACTER", args[3])
                 : (LispReadtable)DynamicBindings.Get(Startup.Sym("*READTABLE*"));
             rt.SetMacroCharacter(ch, (reader, c) => {
                 LispObject stream = reader.LispStreamRef ?? new LispInputStream(reader.Input);
@@ -3208,7 +3486,7 @@ public static partial class Runtime
             if (args.Length > 3) throw new LispErrorException(new LispProgramError($"MAKE-DISPATCH-MACRO-CHARACTER: too many arguments: {args.Length} (expected at most 3)"));
             char ch = ((LispChar)args[0]).Value;
             bool nonTerm = args.Length >= 2 && Runtime.IsTruthy(args[1]);
-            var rt = args.Length >= 3 && args[2] is LispReadtable rt1 ? rt1
+            var rt = args.Length >= 3 ? ReadtableToModify("MAKE-DISPATCH-MACRO-CHARACTER", args[2])
                 : (LispReadtable)DynamicBindings.Get(Startup.Sym("*READTABLE*"));
             rt.MakeDispatchMacroCharacter(ch, nonTerm);
             return T.Instance;
@@ -3226,9 +3504,18 @@ public static partial class Runtime
                 throw new LispErrorException(new LispError(
                     $"SET-DISPATCH-MACRO-CHARACTER: {subChar} is a digit, which cannot be a dispatch sub-character"));
             var lispFn = args[2];
+            // NIL is accepted as SBCL does, as for SET-MACRO-CHARACTER: the sub-character has no
+            // function afterwards.
+            if (lispFn is Nil)
+            {
+                var rtNil = args.Length >= 4 ? ReadtableToModify("SET-DISPATCH-MACRO-CHARACTER", args[3])
+                    : (LispReadtable)DynamicBindings.Get(Startup.Sym("*READTABLE*"));
+                rtNil.ClearDispatchMacroCharacter(dispChar, subChar);
+                return T.Instance;
+            }
             if (!IsFunctionDesignatorForReader(lispFn))
                 throw new LispErrorException(new LispTypeError("SET-DISPATCH-MACRO-CHARACTER: not a function designator", lispFn, Startup.Sym("FUNCTION")));
-            var rt = args.Length >= 4 && args[3] is LispReadtable rt1 ? rt1
+            var rt = args.Length >= 4 ? ReadtableToModify("SET-DISPATCH-MACRO-CHARACTER", args[3])
                 : (LispReadtable)DynamicBindings.Get(Startup.Sym("*READTABLE*"));
             rt.SetDispatchMacroCharacter(dispChar, subChar, (reader, c, n) => {
                 LispObject stream = reader.LispStreamRef ?? new LispInputStream(reader.Input);
@@ -3237,9 +3524,10 @@ public static partial class Runtime
                 // character) that reader reuses THIS reader and its look-ahead push-back
                 // re-reads on the enclosing read rather than being lost in a throwaway one.
                 if (stream is LispStream lsRef) lsRef.CachedReader = reader;
+                var exactArg = n == int.MaxValue ? reader.DispatchArgExact : null;
                 var result = Runtime.Funcall(lispFn, new LispObject[] {
                     stream, LispChar.Make(c),
-                    n >= 0 ? (LispObject)Fixnum.Make(n) : Nil.Instance
+                    exactArg ?? (n >= 0 ? (LispObject)Fixnum.Make(n) : Nil.Instance)
                 });
                 reader.AbsorbStreamUnread(stream);
                 // Unwrap MvReturn: per CLHS, only the primary value of a reader macro matters.
@@ -3251,9 +3539,9 @@ public static partial class Runtime
         }).WithArgCount(3, 4));
         Emitter.CilAssembler.RegisterFunction("GET-DISPATCH-MACRO-CHARACTER", new LispFunction(args => {
             if (args.Length < 2) throw new System.Exception("GET-DISPATCH-MACRO-CHARACTER: requires 2 arguments");
-            char dispChar = ((LispChar)args[0]).Value;
-            char subChar = ((LispChar)args[1]).Value;
-            var rt = args.Length >= 3 ? ReadtableArg(args[2])
+            char dispChar = RequireChar("GET-DISPATCH-MACRO-CHARACTER", args[0]);
+            char subChar = RequireChar("GET-DISPATCH-MACRO-CHARACTER", args[1]);
+            var rt = args.Length >= 3 ? ReadtableArg("GET-DISPATCH-MACRO-CHARACTER", args[2])
                 : (LispReadtable)DynamicBindings.Get(Startup.Sym("*READTABLE*"));
             if (rt.GetDispatchTable(dispChar) == null)
                 throw new LispErrorException(new LispError($"{dispChar} is not a dispatching macro character in the current readtable"));

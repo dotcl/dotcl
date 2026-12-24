@@ -56,3 +56,30 @@
   (handler-case (progn (rus-recip 0) :no-error)
     (division-by-zero () :division-by-zero))
   :division-by-zero)
+
+;; The reciprocal where the parts stop fitting a long: the value, its type, and
+;; that taking it twice gives the ratio back.
+(defun rus-recip-check (r)
+  (let ((q (rus-recip r)))
+    (list q
+          (cond ((typep q 'integer) :integer) ((typep q 'ratio) :ratio) (t :other))
+          (eql (rus-recip q) r))))
+
+(deftest ratio-unit-step.reciprocal-unit-numerator
+  (mapcar #'rus-recip-check (list 1/2 -1/2 1/7 -1/7 -3/7))
+  ((2 :integer t) (-2 :integer t) (7 :integer t) (-7 :integer t) (-7/3 :ratio t)))
+
+(deftest ratio-unit-step.reciprocal-long-boundaries
+  (mapcar #'rus-recip-check
+          (list (/ most-positive-fixnum 2) (/ (- most-positive-fixnum) 2)
+                (/ 2 most-positive-fixnum) (/ -2 most-positive-fixnum)
+                (/ *rus-max* (1- *rus-max*)) (/ 1 *rus-max*)
+                (/ *rus-min* 3) (/ 3 *rus-min*) (/ 1 *rus-min*) (/ -1 *rus-big*)
+                (/ 1 *rus-big*) (/ (expt 2 70) 3) (/ -3 (expt 2 70))))
+  ((2/9223372036854775807 :ratio t) (-2/9223372036854775807 :ratio t)
+   (9223372036854775807/2 :ratio t) (-9223372036854775807/2 :ratio t)
+   (9223372036854775806/9223372036854775807 :ratio t) (9223372036854775807 :integer t)
+   (-3/9223372036854775808 :ratio t) (-9223372036854775808/3 :ratio t)
+   (-9223372036854775808 :integer t) (-9223372036854775808 :integer t)
+   (9223372036854775808 :integer t) (3/1180591620717411303424 :ratio t)
+   (-1180591620717411303424/3 :ratio t)))

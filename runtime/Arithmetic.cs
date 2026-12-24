@@ -295,10 +295,23 @@ public static class Arithmetic
         var my = BigInteger.Abs(y);
         long lx = mx.GetBitLength(), ly = my.GetBitLength();
         int m = (int)((lx + 63) >> 6), n = (int)((ly + 63) >> 6);
+        if (n == 1 && TryOneWordRemainder(mx, (ulong)my, out var rem))
+            return x.Sign < 0 ? -(BigInteger)rem : (BigInteger)rem;
         if (n < 2 || n > RemWordsMax || m > 2 * RemWordsMax || m - n < 2)
             return x % y;
         var r = RemainderWords(mx, my, m, n);
         return x.Sign < 0 ? -r : r;
+    }
+
+    /// <summary>The remainder of non-negative X of at most two 64-bit limbs by the one-word D, in one 128-bit
+    /// division. Longer dividends return false: BigInteger reduces them faster (measured: at 3 limbs and more the
+    /// 128-bit remainder per limb is slower than BigInteger's own, the more so for a divisor under 2^32).</summary>
+    private static bool TryOneWordRemainder(BigInteger x, ulong d, out ulong rem)
+    {
+        rem = 0;
+        if (x.GetBitLength() > 128) return false;
+        rem = (ulong)((UInt128)x % d);
+        return true;
     }
 
     [SkipLocalsInit]
@@ -578,6 +591,19 @@ public static class Arithmetic
             if (av == 0 || (av > 0) == (sb.Value.Sign > 0)) return sa;
             return (Number)Bignum.MakeInteger(sb.Value + av);
         }
+#if !NETSTANDARD2_0
+        // A bignum by a one-word divisor: reduce 64-bit limbs and box the fixnum once.
+        if (a is Bignum ba && b is Fixnum fbd)
+        {
+            ulong d = fbd.Value < 0 ? (ulong)(-(fbd.Value + 1)) + 1 : (ulong)fbd.Value;
+            if (TryOneWordRemainder(BigInteger.Abs(ba.Value), d, out var ur))
+            {
+                long r = ba.Value.Sign < 0 ? -(long)ur : (long)ur;
+                if (r != 0 && ((r ^ fbd.Value) < 0)) r += fbd.Value;
+                return Fixnum.Make(r);
+            }
+        }
+#endif
         // A float operand: MOD is the second value of FLOOR, computed the way
         // FLOOR computes it (see FloatRound), but without boxing a quotient
         // that MOD throws away.
@@ -801,6 +827,7 @@ public static class Arithmetic
 
     private static bool IsNumericEqualSlow(Number a, Number b)
     {
+        if ((a is Ratio || b is Ratio) && SmallRational.TryEqual(a, b, out bool smallEq)) return smallEq;
         if ((a is Bignum && b is Fixnum) || (a is Fixnum && b is Bignum)) return false;
         if (a is LispComplex ca && b is LispComplex cb)
             return IsNumericEqual(ca.Real, cb.Real) && IsNumericEqual(ca.Imaginary, cb.Imaginary);
@@ -817,7 +844,12 @@ public static class Arithmetic
         // A non-finite float (inf/nan) has no rational value; compare as doubles
         // instead of rationalizing (which would throw "cannot be converted").
         if (IsNonFiniteFloat(a, aFloat) || IsNonFiniteFloat(b, bFloat))
+        {
+            // An infinity is no rational's value, however large the rational is: a bignum past the
+            // double range must not be turned into an infinity and found equal to one.
+            if (aFloat != bFloat) return false;
             return ToDouble(a) == ToDouble(b);
+        }
         // A float against a fixnum: the float equals it only when it is a whole
         // number, and a whole double inside the long range converts exactly, so
         // the comparison needs no rational at all. ZEROP on a float coefficient
@@ -882,6 +914,7 @@ public static class Arithmetic
     public static int Compare(Number a, Number b)
     {
         if (a is Fixnum fa && b is Fixnum fb) return fa.Value.CompareTo(fb.Value);
+        if ((a is Ratio || b is Ratio) && SmallRational.TryCompare(a, b, out int smallCmp)) return smallCmp;
 
         // DoubleFloat fast path
         if (a is DoubleFloat da && b is DoubleFloat db)
@@ -898,7 +931,17 @@ public static class Arithmetic
         if (aFloat && bFloat)
             return ToDouble(a).CompareTo(ToDouble(b));
         if (IsNonFiniteFloat(a, aFloat) || IsNonFiniteFloat(b, bFloat))
+        {
+            // An infinity against a rational is above or below it whatever its size: a bignum past the
+            // double range must not be turned into an infinity and found equal to one. (NaN never gets
+            // here from the ordered comparisons, which test for it first.)
+            if (aFloat != bFloat)
+            {
+                double inf = ToDouble(aFloat ? a : b);
+                if (double.IsInfinity(inf)) return (aFloat == (inf > 0)) ? 1 : -1;
+            }
             return ToDouble(a).CompareTo(ToDouble(b));
+        }
         // A finite float against a fixnum needs no rational: compare in the long range.
         if (aFloat && b is Fixnum cfb) return -CompareLongToDouble(cfb.Value, ToDouble(a));
         if (bFloat && a is Fixnum cfa) return CompareLongToDouble(cfa.Value, ToDouble(b));
@@ -1102,6 +1145,27 @@ public static class Arithmetic
         return (Number)Bignum.MakeInteger(new BigInteger(q));
     }
 
+    /// <summary>FLOOR (MODE 0), TRUNCATE (1) or CEILING (2) of two integers (fixnum or bignum, the
+    /// divisor not zero) with one BigInteger division, where the general rational path multiplies
+    /// both operands by their denominators and builds the remainder from them afterwards.</summary>
+    private static (Number quotient, Number remainder) IntegerDivide(Number a, Number b, int mode)
+    {
+        var av = IntValue(a);
+        var bv = IntValue(b);
+        if (bv.IsZero) throw Runtime.QuotientByZero(a, b);
+        var q = BigInteger.DivRem(av, bv, out var r);
+        if (r.Sign != 0 && mode != 1)
+        {
+            // The remainder takes the dividend's sign; FLOOR rounds a negative quotient down and
+            // CEILING a positive one up, which is when the remainder and the divisor differ in sign
+            // (FLOOR) or agree (CEILING).
+            bool opposite = (r.Sign < 0) != (bv.Sign < 0);
+            if (mode == 0 && opposite) { q -= BigInteger.One; r += bv; }
+            else if (mode == 2 && !opposite) { q += BigInteger.One; r -= bv; }
+        }
+        return (Bignum.MakeInteger(q), Bignum.MakeInteger(r));
+    }
+
     public static (Number quotient, Number remainder) Floor(Number a, Number b)
     {
         // Fast path: both Fixnum: avoid BigInteger conversion
@@ -1117,6 +1181,9 @@ public static class Arithmetic
             if (r != 0 && ((r ^ bv) < 0)) { q--; r += bv; }
             return (Fixnum.Make(q), Fixnum.Make(r));
         }
+        if ((a is Fixnum || a is Bignum) && (b is Fixnum || b is Bignum)) return IntegerDivide(a, b, 0);
+        if (a is Ratio { IsSmall: true } fr1 && b is Fixnum { Value: 1 }) return SmallRational.RoundByOne(fr1, 0);
+        if ((a is Ratio || b is Ratio) && SmallRational.TryDivide(a, b, 0, true, out var sq0, out var sr0)) return (sq0, sr0);
         if (b is Fixnum { Value: 0 }) throw Runtime.QuotientByZero(a, b);
         if ((IsFloatNum(a) || IsFloatNum(b)) && FloatRound(a, b, RoundMode.Floor, false, out var fr))
             return fr;
@@ -1151,6 +1218,9 @@ public static class Arithmetic
             long q = Math.DivRem(av, bv, out long r);
             return (Fixnum.Make(q), Fixnum.Make(r));
         }
+        if ((a is Fixnum || a is Bignum) && (b is Fixnum || b is Bignum)) return IntegerDivide(a, b, 1);
+        if (a is Ratio { IsSmall: true } tr1 && b is Fixnum { Value: 1 }) return SmallRational.RoundByOne(tr1, 1);
+        if ((a is Ratio || b is Ratio) && SmallRational.TryDivide(a, b, 1, true, out var sq1, out var sr1)) return (sq1, sr1);
         if (b is Fixnum { Value: 0 }) throw Runtime.QuotientByZero(a, b);
         if ((IsFloatNum(a) || IsFloatNum(b)) && FloatRound(a, b, RoundMode.Truncate, false, out var fr))
             return fr;
@@ -1184,6 +1254,8 @@ public static class Arithmetic
             if (r != 0 && ((r ^ bv) >= 0)) { q++; r -= bv; }
             return (Fixnum.Make(q), Fixnum.Make(r));
         }
+        if ((a is Fixnum || a is Bignum) && (b is Fixnum || b is Bignum)) return IntegerDivide(a, b, 2);
+        if ((a is Ratio || b is Ratio) && SmallRational.TryDivide(a, b, 2, true, out var sq2, out var sr2)) return (sq2, sr2);
         if (b is Fixnum { Value: 0 }) throw Runtime.QuotientByZero(a, b);
         if ((IsFloatNum(a) || IsFloatNum(b)) && FloatRound(a, b, RoundMode.Ceiling, false, out var fr))
             return fr;
@@ -1205,6 +1277,7 @@ public static class Arithmetic
 
     public static (Number quotient, Number remainder) Round(Number a, Number b)
     {
+        if ((a is Ratio || b is Ratio) && SmallRational.TryDivide(a, b, 3, true, out var sq3, out var sr3)) return (sq3, sr3);
         if (b is Fixnum { Value: 0 }) throw Runtime.QuotientByZero(a, b);
         if ((IsFloatNum(a) || IsFloatNum(b)) && FloatRound(a, b, RoundMode.Round, false, out var fr))
             return fr;
@@ -1473,7 +1546,10 @@ public static class Arithmetic
 
     /// <summary>1/R: the reduced fraction turned over, the sign moved to the numerator.</summary>
     internal static Number RatioReciprocal(Ratio r) =>
-        r.Numerator.Sign < 0
+        // Parts held as longs go over as longs: reading Numerator / Denominator would build a BigInteger each time.
+        // This overload takes a negative denominator and long.MinValue.
+        r.IsSmall ? Ratio.MakeReduced(r.DenL, r.NumL)
+        : r.Numerator.Sign < 0
             ? Ratio.MakeReduced(-r.Denominator, -r.Numerator)
             : Ratio.MakeReduced(r.Denominator, r.Numerator);
 
@@ -1563,46 +1639,164 @@ public static class Arithmetic
     private static bool IsLargeComplex(System.Numerics.Complex z)
         => System.Math.Abs(z.Real) > LargeComplexMagnitude || System.Math.Abs(z.Imaginary) > LargeComplexMagnitude;
 
-    /// <summary>asinh(z) = log(z + sqrt(z*z+1)); for a huge |z| that is log(2z) (or minus
-    /// log(-2z) on the left half plane, asinh being odd), computed without squaring.</summary>
+    private const double ComplexLogSqrtHalf = 0.7071067811865476;
+    private const double ComplexLogLn2 = 0.6931471805599453;
+    private const double MinNormalDouble = 2.2250738585072014e-308;
+
+    private static int FloorLog2(double m)
+    {
+        long bits = BitConverter.DoubleToInt64Bits(m) & 0x7FFFFFFFFFFFFFFF;
+        int exponent = (int)(bits >> 52);
+        if (exponent != 0) return exponent - 1023;
+        long mantissa = bits & 0xFFFFFFFFFFFFFL;
+        int bit = 51;
+        while ((mantissa & (1L << bit)) == 0) bit--;
+        return bit - 1074;
+    }
+
+    /// <summary>Scaled x*x+y*y and its binary scale, as Kahan's complex log needs it.</summary>
+    private static void Cssqs(double x, double y, out double rho, out int k)
+    {
+        double r = x * x + y * y;
+        bool overflow = double.IsInfinity(r);
+        if (overflow && (double.IsInfinity(x) || double.IsInfinity(y)))
+        {
+            rho = double.PositiveInfinity;
+            k = 0;
+            return;
+        }
+        bool underflow = !overflow && r < MinNormalDouble && (x != 0.0 || y != 0.0);
+        if (overflow || underflow)
+        {
+            int e = FloorLog2(System.Math.Max(System.Math.Abs(x), System.Math.Abs(y)));
+            double sx = Compat.ScaleB(x, -e), sy = Compat.ScaleB(y, -e);
+            rho = sx * sx + sy * sy;
+            k = e;
+            return;
+        }
+        rho = r;
+        k = 0;
+    }
+
+    /// <summary>Kahan's complex log: log rho/2 for a scaled rho, log1p near the unit circle.</summary>
+    public static System.Numerics.Complex ComplexLog(System.Numerics.Complex z)
+    {
+        double x = z.Real, y = z.Imaginary;
+        Cssqs(x, y, out double rho, out int k);
+        double beta = System.Math.Max(System.Math.Abs(x), System.Math.Abs(y));
+        double theta = System.Math.Min(System.Math.Abs(x), System.Math.Abs(y));
+        double re = k == 0 && ComplexLogSqrtHalf < beta && (beta <= 1.2 || rho < 3.0)
+            ? Compat.Log1p((beta - 1.0) * (beta + 1.0) + theta * theta) / 2.0
+            : System.Math.Log(rho) / 2.0 + k * ComplexLogLn2;
+        return new System.Numerics.Complex(re, System.Math.Atan2(y, x));
+    }
+
+    /// <summary>Kahan's asin(w): Re = atan2(Re w, Re(sqrt(1-w) sqrt(1+w))), Im = asinh(Im(conj(sqrt(1-w)) sqrt(1+w))).
+    /// Exact for a tiny w and free of overflow for a huge one (the log forms lost every digit to
+    /// cancellation, or overflowed). System.Numerics.Complex drops the sign of a zero, so the lower
+    /// side of the cut (an imaginary part of -0.0) goes through the conjugate.</summary>
+    public static System.Numerics.Complex AsinComplex(System.Numerics.Complex w)
+    {
+        // CLHS puts asin's cuts on the real axis beyond +-1 and ties them to a quadrant (IV above +1,
+        // II below -1), not to the sign of a zero: -0.0 reads as +0.0.
+        if (w.Imaginary == 0.0) w = new System.Numerics.Complex(w.Real, 0.0);
+        var one = System.Numerics.Complex.One;
+        var s1 = System.Numerics.Complex.Sqrt(one - w);
+        var s2 = System.Numerics.Complex.Sqrt(one + w);
+        double re = System.Math.Atan2(w.Real, s1.Real * s2.Real - s1.Imaginary * s2.Imaginary);
+        double im = Compat.Asinh(s1.Real * s2.Imaginary - s1.Imaginary * s2.Real);
+        return new System.Numerics.Complex(re, im);
+    }
+
+    /// <summary>CLHS acos(w), in Kahan's form: Re = 2 atan2(Re sqrt(1-w), Re sqrt(1+w)),
+    /// Im = asinh(Im(conj(sqrt(1+w)) sqrt(1-w))).</summary>
+    public static System.Numerics.Complex AcosComplex(System.Numerics.Complex w)
+    {
+        if (w.Imaginary == 0.0) w = new System.Numerics.Complex(w.Real, 0.0);
+        var one = System.Numerics.Complex.One;
+        var s1 = System.Numerics.Complex.Sqrt(one - w);
+        var s2 = System.Numerics.Complex.Sqrt(one + w);
+        double re = 2.0 * System.Math.Atan2(s1.Real, s2.Real);
+        double im = Compat.Asinh(s2.Real * s1.Imaginary - s2.Imaginary * s1.Real);
+        return new System.Numerics.Complex(re, im);
+    }
+
+    /// <summary>asinh(z) = -i asin(iz) = (Im asin(iz), -Re asin(iz)); the cuts lie on the imaginary
+    /// axis, where the lower one is continuous with the third quadrant and the upper one with the
+    /// first (CLHS), whichever sign the zero real part has: iz then has a +0.0 imaginary part.</summary>
     public static System.Numerics.Complex AsinhComplex(System.Numerics.Complex z)
     {
-        if (IsLargeComplex(z))
-        {
-            double ln2 = System.Math.Log(2.0);
-            return z.Real >= 0
-                ? System.Numerics.Complex.Log(z) + ln2
-                : -(System.Numerics.Complex.Log(-z) + ln2);
-        }
-        return System.Numerics.Complex.Log(z + System.Numerics.Complex.Sqrt(z * z + 1));
-    }
-
-    public static System.Numerics.Complex AsinComplex(System.Numerics.Complex z)
-    {
-        var i = System.Numerics.Complex.ImaginaryOne;
-        // asin(z) = -i asinh(i z)
-        if (IsLargeComplex(z)) return -i * AsinhComplex(i * z);
-        var s = System.Numerics.Complex.Sqrt(1 - z) * System.Numerics.Complex.Sqrt(1 + z);
-        return -i * System.Numerics.Complex.Log(i * z + s);
-    }
-
-    /// <summary>CLHS acos(z) = -i log(z + i*sqrt(1-z)*sqrt(1+z)).</summary>
-    public static System.Numerics.Complex AcosComplex(System.Numerics.Complex z)
-    {
-        var i = System.Numerics.Complex.ImaginaryOne;
-        var s = System.Numerics.Complex.Sqrt(1 - z) * System.Numerics.Complex.Sqrt(1 + z);
-        return -i * System.Numerics.Complex.Log(z + i * s);
+        double x = z.Real;
+        // On the imaginary axis the sign of a zero real part does not pick the side of the cut.
+        if (x == 0.0) x = 0.0;
+        var a = AsinComplex(new System.Numerics.Complex(-z.Imaginary, x));
+        // The real part of a point on the axis is +0.0 (as SBCL answers), not the zero the cut's side left.
+        return new System.Numerics.Complex(a.Imaginary == 0.0 ? 0.0 : a.Imaginary, -a.Real);
     }
 
     /// <summary>CLHS acosh(z) = log(z + sqrt(z-1)*sqrt(z+1)). The factored sqrt
     /// (not sqrt(z*z-1)) chooses the branch CL specifies on the real cut.</summary>
     public static System.Numerics.Complex AcoshComplex(System.Numerics.Complex z)
-        => System.Numerics.Complex.Log(z + System.Numerics.Complex.Sqrt(z - 1) * System.Numerics.Complex.Sqrt(z + 1));
+    {
+        // System.Numerics.Complex does not keep the sign of a zero, so the lower side of the cut
+        // (an imaginary part of -0.0) is reached through the conjugate: acosh(conj z) = conj(acosh z).
+        if (z.Imaginary == 0.0 && BitConverter.DoubleToInt64Bits(z.Imaginary) < 0)
+        {
+            var w = AcoshComplex(new System.Numerics.Complex(z.Real, 0.0));
+            return new System.Numerics.Complex(w.Real, -w.Imaginary);
+        }
+        // Kahan's form of CLHS acosh z = log(z + sqrt(z-1) sqrt(z+1)): with a = sqrt(z-1) and
+        // b = sqrt(z+1), Re = asinh(Re(conj(a) b)) and Im = 2 atan2(Im a, Re b). It stays exact
+        // near the unit circle (acosh(0.5) has no 1e-16 real part) and on the upper side of the cut.
+        var a = System.Numerics.Complex.Sqrt(z - System.Numerics.Complex.One);
+        var b = System.Numerics.Complex.Sqrt(z + System.Numerics.Complex.One);
+        double re = Compat.Asinh(a.Real * b.Real + a.Imaginary * b.Imaginary);
+        double im = 2.0 * System.Math.Atan2(a.Imaginary, b.Real);
+        return new System.Numerics.Complex(re, im);
+    }
 
     /// <summary>CLHS atanh(z) = (log(1+z) - log(1-z))/2. Separated logs (not
     /// log((1+z)/(1-z))) keep the branch right on the real cut |x|>1.</summary>
     public static System.Numerics.Complex AtanhComplex(System.Numerics.Complex z)
-        => 0.5 * (System.Numerics.Complex.Log(1 + z) - System.Numerics.Complex.Log(1 - z));
+    {
+        double x = z.Real, y = z.Imaginary;
+        if (double.IsNaN(x) || double.IsNaN(y) || double.IsInfinity(x) || double.IsInfinity(y))
+            return 0.5 * (System.Numerics.Complex.Log(1 + z) - System.Numerics.Complex.Log(1 - z));
+        // atanh is odd: work on the side where the real part is not negative.
+        if (BitConverter.DoubleToInt64Bits(x) < 0)
+        {
+            var r = AtanhComplex(new System.Numerics.Complex(-x, -y));
+            return new System.Numerics.Complex(-r.Real, -r.Imaginary);
+        }
+        const double Huge = 1e150;
+        double re, im;
+        if (x > Huge || System.Math.Abs(y) > Huge)
+        {
+            // atanh(z) = 1/z + i pi/2 sign(y) up to 1/z^3: no square to overflow.
+            double m = System.Math.Max(x, System.Math.Abs(y));
+            double xs = x / m, ys = y / m;
+            re = xs / (m * (xs * xs + ys * ys));
+            im = Compat.CopySign(System.Math.PI / 2, y);
+            return new System.Numerics.Complex(re, im);
+        }
+        // Kahan: Re = log1p(4x / ((1-x)^2 + y^2)) / 4, Im = atan2(2y, (1-x)(1+x) - y^2) / 2. At the pole
+        // z = 1 the real part is infinite, as for the real argument 1.0, and the imaginary part is the
+        // limit pi/4 (with the sign of y).
+        double d = (1.0 - x) * (1.0 - x) + y * y;
+        if (d == 0.0)
+            return new System.Numerics.Complex(double.PositiveInfinity, Compat.CopySign(System.Math.PI / 4, y));
+        re = Compat.Log1p(4.0 * x / d) / 4.0;
+        im = System.Math.Atan2(2.0 * y, (1.0 - x) * (1.0 + x) - y * y) / 2.0;
+        return new System.Numerics.Complex(re, im);
+    }
+
+    /// <summary>atan(z) = -i atanh(iz): with w = iz = (-Im z, Re z) and atanh w = p + iq, atan z = q - ip.
+    /// The sign of a zero real part picks the side of the cut on the imaginary axis, as SBCL does.</summary>
+    public static System.Numerics.Complex AtanComplex(System.Numerics.Complex z)
+    {
+        var w = AtanhComplex(new System.Numerics.Complex(-z.Imaginary, z.Real));
+        return new System.Numerics.Complex(w.Imaginary, -w.Real);
+    }
 
     /// <summary>Convert a LispComplex to System.Numerics.Complex.</summary>
     public static System.Numerics.Complex ToSystemComplex(LispComplex c)

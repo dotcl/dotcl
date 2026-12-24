@@ -16,10 +16,19 @@ public static partial class Runtime
         gf.SetDirectDelegate(GFEntries.E2.CreateDelegate(typeof(Func<LispObject, LispObject, LispObject>), gf));
         gf.SetDirectDelegate(GFEntries.E3.CreateDelegate(typeof(Func<LispObject, LispObject, LispObject, LispObject>), gf));
         gf.SetDirectDelegate(GFEntries.E4.CreateDelegate(typeof(Func<LispObject, LispObject, LispObject, LispObject, LispObject>), gf));
+        gf.SetDirectDelegate(GFEntries.E5.CreateDelegate(typeof(Func<LispObject, LispObject, LispObject, LispObject, LispObject, LispObject>), gf));
+        gf.SetDirectDelegate(GFEntries.E6.CreateDelegate(typeof(Func<LispObject, LispObject, LispObject, LispObject, LispObject, LispObject, LispObject>), gf));
+        gf.SetDirectDelegate(GFEntries.E7.CreateDelegate(typeof(Func<LispObject, LispObject, LispObject, LispObject, LispObject, LispObject, LispObject, LispObject>), gf));
+        gf.SetDirectDelegate(GFEntries.E8.CreateDelegate(typeof(Func<LispObject, LispObject, LispObject, LispObject, LispObject, LispObject, LispObject, LispObject, LispObject>), gf));
         gf.MarkMvModeEntry(1);
         gf.MarkMvModeEntry(2);
         gf.MarkMvModeEntry(3);
         gf.MarkMvModeEntry(4);
+        gf.MarkMvModeEntry(5);
+        gf.MarkMvModeEntry(6);
+        gf.MarkMvModeEntry(7);
+        gf.MarkMvModeEntry(8);
+        gf.MarkMvModeEntry(31);
         nint entry = arity switch
         {
             1 => (nint)(delegate*<LispFunction, LispObject, LispObject>)&GFEntry1,
@@ -40,6 +49,10 @@ public static partial class Runtime
         internal static readonly System.Reflection.MethodInfo E2 = M(nameof(GFEntry2));
         internal static readonly System.Reflection.MethodInfo E3 = M(nameof(GFEntry3));
         internal static readonly System.Reflection.MethodInfo E4 = M(nameof(GFEntry4));
+        internal static readonly System.Reflection.MethodInfo E5 = M(nameof(GFEntry5));
+        internal static readonly System.Reflection.MethodInfo E6 = M(nameof(GFEntry6));
+        internal static readonly System.Reflection.MethodInfo E7 = M(nameof(GFEntry7));
+        internal static readonly System.Reflection.MethodInfo E8 = M(nameof(GFEntry8));
     }
 
     // A generic function links its own debugger frame, as a self-framed DEFUN body
@@ -63,6 +76,8 @@ public static partial class Runtime
                 if (mode != 0 && !sl.Fn.MvModeEntry(1)) MultipleValues.DropMode(mode);
                 r = ((delegate*<LispObject, LispObject>)sl.Entry1)(a); GC.KeepAlive(sl);
             }
+            else if (fr.Depth >= 0 && sl.Chain != null) { MultipleValues.DropMode(mode); r = InvokeChainLoose(sl.ChainGf!, sl.Chain, a, null, null, null, 1); }
+            else if (fr.Depth >= 0 && sl.Direct1 != null) { MultipleValues.DropMode(mode); r = sl.Direct1(a); }
             else
             {
                 MultipleValues.DropMode(mode);
@@ -88,8 +103,10 @@ public static partial class Runtime
         if (e != null && ReferenceEquals(e.Gf, fn) && e.Epoch == GenericFunction.MethodEpoch
             && (e.Kind == GFCallCache.KindFixnum ? a is Fixnum
                 : e.Kind == GFCallCache.KindInstance ? a is LispInstance inst && ReferenceEquals(inst.Class, e.C0)
-                : e.Kind == GFCallCache.KindStruct && LispStruct.TryAs(a, out var st) && ReferenceEquals(st.TypeName, e.StructName)
-                  && e.ClassEpoch == ClassRegistry.Epoch))
+                : e.Kind == GFCallCache.KindStruct ? LispStruct.TryAs(a, out var st) && ReferenceEquals(st.TypeName, e.StructName)
+                  && e.ClassEpoch == ClassRegistry.Epoch
+                : e.Kind == GFCallCache.KindClass ? a is LispClass lcA && ReferenceEquals(MetaclassOfClass(lcA), e.C0)
+                : e.Kind == GFCallCache.KindType && a.GetType() == e.ExactType && e.ClassEpoch == ClassRegistry.Epoch))
         {
             var sl = e.Slot;
             if (sl.EqlKeys != null && (sl = sl.PickEql(a)) == null) return null;
@@ -100,6 +117,8 @@ public static partial class Runtime
                 if (mode >= 0 && sl.Fn.MvModeEntry(1)) MultipleValues.SetMode(mode);
                 r = ((delegate*<LispObject, LispObject>)sl.Entry1)(a); GC.KeepAlive(sl);
             }
+            else if (fr.Depth >= 0 && sl.Chain != null) r = InvokeChainLoose(sl.ChainGf!, sl.Chain, a, null, null, null, 1);
+            else if (fr.Depth >= 0 && sl.Direct1 != null) r = sl.Direct1(a);
             else r = GFCallIC1Invoke(sl, a, mode);
             LispFunction.Leave(ref fr);
             return r;
@@ -111,9 +130,12 @@ public static partial class Runtime
     private static LispObject GFCallIC1Invoke(GenericFunction.LooseSlot sl, LispObject a, int mode) =>
         mode >= 0 ? sl.Fn.InvokeFast1M(a, mode) : sl.Fn.InvokeArgc(1, a, null, null, null);
 
+    internal static long GfIc1Misses;
+
     [MethodImpl(MethodImplOptions.NoInlining)]
     private static unsafe LispObject? GFCallIC1Miss(GFCallCache cell, LispFunction fn, LispObject a, int mode)
     {
+        GfIc1Misses++;
         var e = cell.E;
         if (e != null && ReferenceEquals(e.Gf, fn) && e.Epoch == GenericFunction.MethodEpoch)
         {
@@ -139,6 +161,8 @@ public static partial class Runtime
                 if (mode >= 0 && sl.Fn.MvModeEntry(1)) MultipleValues.SetMode(mode);
                 r = ((delegate*<LispObject, LispObject>)sl.Entry1)(a); GC.KeepAlive(sl);
             }
+            else if (fr.Depth >= 0 && sl.Chain != null) r = InvokeChainLoose(sl.ChainGf!, sl.Chain, a, null, null, null, 1);
+            else if (fr.Depth >= 0 && sl.Direct1 != null) r = sl.Direct1(a);
             else r = mode >= 0 ? sl.Fn.InvokeFast1M(a, mode) : sl.Fn.InvokeArgc(1, a, null, null, null);
             LispFunction.Leave(ref fr);
             return r;
@@ -185,6 +209,8 @@ public static partial class Runtime
                 if (mode != 0 && sl.Fn.MvModeEntry(2)) MultipleValues.SetMode(mode);
                 r = ((delegate*<LispObject, LispObject, LispObject>)sl.Entry2)(a, b); GC.KeepAlive(sl);
             }
+            else if (fr.Depth >= 0 && sl.Chain != null) r = InvokeChainLoose(sl.ChainGf!, sl.Chain, a, b, null, null, 2);
+            else if (fr.Depth >= 0 && sl.Direct2 != null) r = sl.Direct2(a, b);
             else r = mode != 0 ? sl.Fn.InvokeFast2M(a, b, mode) : sl.Fn.InvokeArgc(2, a, b, null, null);
         }
         else r = DispatchGF2(gf, a, b, mode);
@@ -216,13 +242,293 @@ public static partial class Runtime
         return r;
     }
 
+    // The entries for 5 to 8 arguments. They are plain direct entries (Invoke5-8 link the debugger frame of
+    // the call): the arguments stay in locals instead of an array, the dispatch looks the argument classes
+    // and the keywords up in place, and a method that cannot reach the next-method state is called through its
+    // own fixed-arity entry with the caller's value mode. Every other shape builds the array and goes through
+    // DISPATCHGF as before.
+    private static LispObject GFEntry5(LispFunction self, LispObject a, LispObject b, LispObject c, LispObject d, LispObject e)
+        => GFEntryN(self, 5, a, b, c, d, e, null, null, null);
+    private static LispObject GFEntry6(LispFunction self, LispObject a, LispObject b, LispObject c, LispObject d, LispObject e, LispObject f)
+        => GFEntryN(self, 6, a, b, c, d, e, f, null, null);
+    private static LispObject GFEntry7(LispFunction self, LispObject a, LispObject b, LispObject c, LispObject d, LispObject e, LispObject f, LispObject g)
+        => GFEntryN(self, 7, a, b, c, d, e, f, g, null);
+    private static LispObject GFEntry8(LispFunction self, LispObject a, LispObject b, LispObject c, LispObject d, LispObject e, LispObject f, LispObject g, LispObject h)
+        => GFEntryN(self, 8, a, b, c, d, e, f, g, h);
+
+    // A generic function whose own arity is ARGC links its own debugger frame (it is marked self-framed for
+    // that arity, so the caller links none); any other arity is framed by the caller's InvokeN.
+    private static unsafe LispObject GFEntryN(LispFunction self, int argc, LispObject a, LispObject b, LispObject c,
+        LispObject d, LispObject e, LispObject? f, LispObject? g, LispObject? h)
+    {
+        int mode = MultipleValues.TakeMode();
+        var gf = Unsafe.As<GenericFunction>(self);
+        var n = self.FrameNameField;
+        if (n == null || (self._sfMask & (1 << argc)) == 0)
+            return DispatchGFN(gf, argc, a, b, c, d, e, f, g, h, mode);
+        Unsafe.SkipInit(out LispFunction.Frame fr);
+        Unsafe.SkipInit(out LispFunction.FrameExt x);
+        LispFunction.EnterN(ref fr, ref x, n, argc, a, b, c, d, e, f, g, h);
+        var r = DispatchGFN(gf, argc, a, b, c, d, e, f, g, h, mode);
+        LispFunction.Leave(ref fr);
+        return r;
+    }
+
+    private static LispObject[] PackArgs(int argc, LispObject a, LispObject b, LispObject c, LispObject d,
+        LispObject e, LispObject? f, LispObject? g, LispObject? h)
+    {
+        var args = new LispObject[argc];
+        args[0] = a; args[1] = b; args[2] = c; args[3] = d; args[4] = e;
+        if (argc > 5) args[5] = f!;
+        if (argc > 6) args[6] = g!;
+        if (argc > 7) args[7] = h!;
+        return args;
+    }
+
+    private static LispObject? ArgN(int i, LispObject a, LispObject b, LispObject c, LispObject d,
+        LispObject e, LispObject? f, LispObject? g, LispObject? h)
+        => i switch { 0 => a, 1 => b, 2 => c, 3 => d, 4 => e, 5 => f, 6 => g, _ => h };
+
+    private static LispObject DispatchGFN(GenericFunction gf, int argc, LispObject a, LispObject b, LispObject c,
+        LispObject d, LispObject e, LispObject? f, LispObject? g, LispObject? h, int mode)
+    {
+        if (gf.DispatchFunction == null && !(AnyInvocationProtocolCustomized && UsesInvocationProtocol(gf)))
+        {
+            var entry = LooseEntryN(gf, argc, a, b, c, d, e, f, g, h);
+            if (entry != null)
+            {
+                if (entry.PlainPrimaryChain)
+                {
+                    var p0 = entry.Primary[0];
+                    if (!p0.IgnoresNextMethodState || p0.Function.HasFixedEntry(argc))
+                        return InvokeChainLooseN(gf, entry.Primary, argc, a, b, c, d, e, f, g, h, mode);
+                }
+                else if (entry.PrimaryChainWithBeforeAfter)
+                    return InvokeCombinationLooseN(gf, entry, argc, a, b, c, d, e, f, g, h);
+                else if (entry.AroundPlainChain)
+                    return InvokeChainLooseN(gf, entry.AroundChain!, argc, a, b, c, d, e, f, g, h, 0);
+            }
+        }
+        return DispatchGF(gf, PackArgs(argc, a, b, c, d, e, f, g, h), mode);
+    }
+
+
+    // ---- loose chains of 5 to 8 arguments: the same shapes as the 1-4 argument entries (a plain chain whose
+    // bodies reach CALL-NEXT-METHOD, :around methods, :before / :after around the primaries) with the
+    // arguments kept in the next-method state's slots instead of an array.
+
+    /// <summary>The cache entry for a call of ARGC (5 to 8) loose arguments when it is a plain primary chain,
+    /// :around methods around one, or :before / :after around one, with the keywords of the call checked
+    /// against it; else null and the caller takes the array path, which reports every error.</summary>
+    private static CachedDispatch? LooseEntryN(GenericFunction gf, int n, LispObject a, LispObject b, LispObject c,
+        LispObject d, LispObject e, LispObject? f, LispObject? g, LispObject? h)
+    {
+        if (!gf.LambdaListInfoSet) return null;
+        var dcache = gf.DispatchCache;
+        if (dcache == null) return null;
+        int req = gf.RequiredCount, opt = gf.OptionalCount;
+        if (n < req) return null;
+        if (n > req + opt && !gf.HasRest && !gf.HasKey) return null;
+        int epoch = ClassRegistry.Epoch;
+        for (int i = 0; i < dcache.Length; i++)
+        {
+            var entry = dcache[i];
+            var types = entry.ArgTypes;
+            if (types.Length > n) continue;
+            bool match = true;
+            for (int j = 0; j < types.Length; j++)
+                if (!ReferenceEquals(LooseArgClass(ArgN(j, a, b, c, d, e, f, g, h)!, epoch), types[j])) { match = false; break; }
+            if (!match) continue;
+            if (entry.FallbackOnly || entry.EffectiveMethodFunction != null
+                || !(entry.PlainPrimaryChain || entry.PrimaryChainWithBeforeAfter || entry.AroundPlainChain))
+                return null;
+            if (gf.HasKey && !gf.HasAllowOtherKeys && n > req + opt)
+            {
+                int keyStart = req + opt;
+                if (((n - keyStart) & 1) != 0) return null;
+                if (!entry.KeyReady) PrepareLooseKeys(gf, entry);
+                if (entry.KeyUnsupported) return null;
+                for (int k = keyStart; k < n; k += 2)
+                    if (ArgN(k, a, b, c, d, e, f, g, h) is not Symbol ks || !KeyAccepted(entry, ks)) return null;
+            }
+            return entry;
+        }
+        return null;
+    }
+
+    /// <summary>INVOKECHAINLOOSE for 5 to 8 arguments.</summary>
+    private static unsafe LispObject InvokeChainLooseN(
+        GenericFunction gf, List<LispMethod> primary, int argc, LispObject a, LispObject b, LispObject c,
+        LispObject d, LispObject e, LispObject? f, LispObject? g, LispObject? h, int mode)
+    {
+        var first = primary[0];
+        if (first.IgnoresNextMethodState)
+        {
+            var fn = first.Function;
+            if (mode == 0) return InvokeArgcN(fn, argc, a, b, c, d, e, f, g, h);
+            return argc switch
+            {
+                5 => fn.Invoke5M(a, b, c, d, e, mode),
+                6 => fn.Invoke6M(a, b, c, d, e, f!, mode),
+                7 => fn.Invoke7M(a, b, c, d, e, f!, g!, mode),
+                _ => fn.Invoke8M(a, b, c, d, e, f!, g!, h!, mode),
+            };
+        }
+        NextMethodState st = default;
+        st.Gf = gf;
+        st.Method = first;
+        st.Chain = primary;
+        st.Index = 1;
+        st.Arg0 = a; st.Arg1 = b; st.Arg2 = c; st.Arg3 = d; st.Arg4 = e;
+        st.Arg5 = f; st.Arg6 = g; st.Arg7 = h;
+        st.Argc = argc;
+        if (primary.Count == 1) st.CapturedNmp = _defaultNmp;
+        NextMethodFramePushes++;
+        st.Prev = _nmTop;
+        _nmTop = (nint)Unsafe.AsPointer(ref st);
+        try
+        {
+            return InvokeArgcN(first.Function, argc, a, b, c, d, e, f, g, h);
+        }
+        finally
+        {
+            _nmTop = st.Prev;
+        }
+    }
+
+    /// <summary>INVOKELOOSE for 5 to 8 arguments: an auxiliary method has no next method.</summary>
+    private static void InvokeLooseN(LispMethod m, int argc, LispObject a, LispObject b, LispObject c, LispObject d,
+        LispObject e, LispObject? f, LispObject? g, LispObject? h)
+    {
+        var fn = m.Function;
+        if (m.IgnoresNextMethodState) { InvokeArgcN(fn, argc, a, b, c, d, e, f, g, h); return; }
+        ref var nm = ref Nm;
+        var saved = nm;
+        nm.Method = m;
+        nm.Chain = null;
+        nm.Args = null;
+        nm.Arg0 = a; nm.Arg1 = b; nm.Arg2 = c; nm.Arg3 = d; nm.Arg4 = e;
+        nm.Arg5 = f; nm.Arg6 = g; nm.Arg7 = h;
+        nm.Argc = argc;
+        nm.Fallback = null;
+        nm.CapturedNmp = _defaultNmp;
+        nm.CapturedCnm = null;
+        try { InvokeArgcN(fn, argc, a, b, c, d, e, f, g, h); }
+        finally
+        {
+            nm.Method = saved.Method;
+            nm.Chain = saved.Chain;
+            nm.Args = saved.Args;
+            nm.Arg0 = saved.Arg0; nm.Arg1 = saved.Arg1; nm.Arg2 = saved.Arg2; nm.Arg3 = saved.Arg3;
+            nm.Arg4 = saved.Arg4; nm.Arg5 = saved.Arg5; nm.Arg6 = saved.Arg6; nm.Arg7 = saved.Arg7;
+            nm.Argc = saved.Argc;
+            nm.Fallback = saved.Fallback;
+            nm.CapturedNmp = saved.CapturedNmp;
+            nm.CapturedCnm = saved.CapturedCnm;
+        }
+    }
+
+    /// <summary>INVOKECOMBINATIONLOOSE for 5 to 8 arguments.</summary>
+    private static LispObject InvokeCombinationLooseN(
+        GenericFunction gf, CachedDispatch entry, int argc, LispObject a, LispObject b, LispObject c, LispObject d,
+        LispObject e, LispObject? f, LispObject? g, LispObject? h)
+    {
+        ref var nm = ref Nm;
+        var savedGf = nm.Gf;
+        nm.Gf = gf;
+        try
+        {
+            var before = entry.Before;
+            for (int i = 0; i < before.Count; i++) InvokeLooseN(before[i], argc, a, b, c, d, e, f, g, h);
+            if (before.Count != 0) MultipleValues.Reset();
+            var result = InvokeChainLooseN(gf, entry.Primary, argc, a, b, c, d, e, f, g, h, 0);
+            var after = entry.After;
+            if (after.Count == 0) return result;
+            var held = MultipleValues.Hold(result);
+            for (int i = 0; i < after.Count; i++) InvokeLooseN(after[i], argc, a, b, c, d, e, f, g, h);
+            MultipleValues.RestoreHeld(held);
+            return result;
+        }
+        finally
+        {
+            nm.Gf = savedGf;
+        }
+    }
+
+    /// <summary>ARRAYFASTENTRY for arguments held in locals: the cache entry DISPATCHGFCORE would run when it is a
+    /// plain chain of primary methods (the keywords of the call checked against it), else null.</summary>
+    private static CachedDispatch? FastEntryN(GenericFunction gf, int n, LispObject a, LispObject b, LispObject c,
+        LispObject d, LispObject e, LispObject? f, LispObject? g, LispObject? h)
+    {
+        if (!gf.LambdaListInfoSet) return null;
+        var dcache = gf.DispatchCache;
+        if (dcache == null) return null;
+        int req = gf.RequiredCount, opt = gf.OptionalCount;
+        if (n < req) return null;
+        if (n > req + opt && !gf.HasRest && !gf.HasKey) return null;
+        int epoch = ClassRegistry.Epoch;
+        for (int i = 0; i < dcache.Length; i++)
+        {
+            var entry = dcache[i];
+            var types = entry.ArgTypes;
+            if (types.Length > n) continue;
+            bool match = true;
+            for (int j = 0; j < types.Length; j++)
+                if (!ReferenceEquals(LooseArgClass(ArgN(j, a, b, c, d, e, f, g, h)!, epoch), types[j])) { match = false; break; }
+            if (!match) continue;
+            if (!entry.PlainPrimaryChain || entry.FallbackOnly || entry.EffectiveMethodFunction != null)
+                return null;
+            if (gf.HasKey && !gf.HasAllowOtherKeys && n > req + opt)
+            {
+                int keyStart = req + opt;
+                if (((n - keyStart) & 1) != 0) return null;
+                if (!entry.KeyReady) PrepareLooseKeys(gf, entry);
+                if (entry.KeyUnsupported) return null;
+                for (int k = keyStart; k < n; k += 2)
+                    if (ArgN(k, a, b, c, d, e, f, g, h) is not Symbol ks || !KeyAccepted(entry, ks)) return null;
+            }
+            return entry;
+        }
+        return null;
+    }
+
+    /// <summary>Whether the keyword KS is one the entry accepts (it is not :ALLOW-OTHER-KEYS, which DISPATCHGF
+    /// handles). A keyword accepted once is remembered by identity, so the same keyword in a later call is a
+    /// reference comparison instead of a comparison of names as strings.</summary>
+    private static bool KeyAccepted(CachedDispatch e, Symbol ks)
+    {
+        var known = e.KeyAcceptedSyms;
+        if (known != null)
+            for (int i = 0; i < known.Length; i++)
+                if (ReferenceEquals(known[i], ks)) return true;
+        var name = ks.Name;
+        if (name == "ALLOW-OTHER-KEYS") return false;
+        if (!e.KeyAny)
+        {
+            var names = e.KeyNames!;
+            bool found = false;
+            for (int j = 0; j < names.Length; j++)
+                if (ReferenceEquals(names[j], name) || names[j] == name) { found = true; break; }
+            if (!found) return false;
+        }
+        if (known == null || known.Length < 16)
+        {
+            var grown = new Symbol[(known?.Length ?? 0) + 1];
+            if (known != null) Array.Copy(known, grown, known.Length);
+            grown[^1] = ks;
+            e.KeyAcceptedSyms = grown;
+        }
+        return true;
+    }
+
     private static LispObject GFEntryArgs(GenericFunction gf, LispObject[] args)
     {
+        int mode = MultipleValues.TakeMode();
         var n = gf.FrameNameField;
-        if (n == null) { LispFunction.DropBorrow(); return DispatchGF(gf, args); }
+        if (n == null) { LispFunction.DropBorrow(); return DispatchGF(gf, args, mode); }
         Unsafe.SkipInit(out LispFunction.Frame fr);
         LispFunction.EnterArgs(ref fr, n, args);
-        var r = DispatchGF(gf, args);
+        var r = DispatchGF(gf, args, mode);
         LispFunction.Leave(ref fr);
         return r;
     }
@@ -256,7 +562,16 @@ public static partial class Runtime
                 return InvokeChainLoose(gf, entry.Primary, a, null, null, null, 1);
             }
             if (entry.PrimaryChainWithBeforeAfter)
+            {
+                ComboDispatchCalls++;
+                NoteLooseCombo(gf, entry, 1);
                 return InvokeCombinationLoose(gf, entry, a, null, null, null, 1);
+            }
+            if (entry.AroundPlainChain)
+            {
+                NoteLooseChain(gf, entry, 1, entry.AroundChain!);
+                return InvokeChainLoose(gf, entry.AroundChain!, a, null, null, null, 1);
+            }
             // EQL-specialized generic functions are cached only for one required
             // argument, so this is the only arity that can take them without an array.
             if (entry.HasEqlSpecializers)
@@ -316,6 +631,17 @@ public static partial class Runtime
             return DispatchGFCore(gf, new[] { a, b });
         if (LooseFast(gf, a, b, 2) is { } sl)
             return mode != 0 ? sl.Fn.InvokeFast2M(a, b, mode) : sl.Fn.InvokeArgc(2, a, b, null, null);
+        if (gf.EqlSigCache is { } sig2 && gf.LambdaListInfoSet && gf.RequiredCount == 2 && gf.OptionalCount == 0 && !gf.HasRest && !gf.HasKey
+            && EqlSigLookup2(gf, sig2, a, b) is { } hit2
+            && hit2.Around.Count == 0 && hit2.Before.Count == 0 && hit2.After.Count == 0
+            && hit2.Primary.Count > 0 && hit2.EffectiveMethodFunction == null)
+        {
+            EqlSigLooseHits++;
+            var first2 = hit2.Primary[0];
+            if (first2.IgnoresNextMethodState)
+                return mode != 0 ? first2.Function.InvokeFast2M(a, b, mode) : first2.Function.InvokeArgc(2, a, b, null, null);
+            return InvokeChainLoose(gf, hit2.Primary, a, b, null, null, 2);
+        }
         var entry = LooseEntry(gf, a, b, null, null, 2);
         if (entry != null)
         {
@@ -329,7 +655,16 @@ public static partial class Runtime
                 return InvokeChainLoose(gf, entry.Primary, a, b, null, null, 2);
             }
             if (entry.PrimaryChainWithBeforeAfter)
+            {
+                ComboDispatchCalls++;
+                NoteLooseCombo(gf, entry, 2);
                 return InvokeCombinationLoose(gf, entry, a, b, null, null, 2);
+            }
+            if (entry.AroundPlainChain)
+            {
+                NoteLooseChain(gf, entry, 2, entry.AroundChain!);
+                return InvokeChainLoose(gf, entry.AroundChain!, a, b, null, null, 2);
+            }
         }
         return DispatchGF(gf, new[] { a, b }, mode);
     }
@@ -341,12 +676,21 @@ public static partial class Runtime
         if (AnyInvocationProtocolCustomized && UsesInvocationProtocol(gf))
             return DispatchGFCore(gf, new[] { a, b, c });
         var entry = LooseEntry(gf, a, b, c, null, 3);
-        if (entry != null)
+        if (entry != null && LooseKeywordsOk(gf, entry, a, b, c, null, 3))
         {
             if (entry.PlainPrimaryChain)
                 return InvokeChainLoose(gf, entry.Primary, a, b, c, null, 3, mode);
             if (entry.PrimaryChainWithBeforeAfter)
+            {
+                ComboDispatchCalls++;
+                NoteLooseCombo(gf, entry, 3);
                 return InvokeCombinationLoose(gf, entry, a, b, c, null, 3);
+            }
+            if (entry.AroundPlainChain)
+            {
+                NoteLooseChain(gf, entry, 3, entry.AroundChain!);
+                return InvokeChainLoose(gf, entry.AroundChain!, a, b, c, null, 3);
+            }
         }
         return DispatchGF(gf, new[] { a, b, c }, mode);
     }
@@ -363,6 +707,7 @@ public static partial class Runtime
         GenericFunction gf, CachedDispatch entry, LispObject a, LispObject? b,
         LispObject? c, LispObject? d, int argc)
     {
+        if (entry.AuxAllIgnore) return InvokeComboIgnoring(entry, a, b, c, d, argc);
         ref var nm = ref Nm;
         var savedGf = nm.Gf;
         nm.Gf = gf;
@@ -383,6 +728,97 @@ public static partial class Runtime
         {
             nm.Gf = savedGf;
         }
+    }
+
+    /// <summary>Calls of the loose-argument entry points that reached a before/after combination through
+    /// the dispatcher, rather than through a loose-cache slot or a call site cache. A diagnostic: the
+    /// combination runs from a slot once the generic function has seen the class.</summary>
+    public static long ComboDispatchCalls;
+
+    /// <summary>The before/primary/after combination of ENTRY when none of its methods can reach the
+    /// next-method state: each is called as it is, with nothing published and nothing to restore.</summary>
+    private static LispObject InvokeComboIgnoring(
+        CachedDispatch entry, LispObject a, LispObject? b, LispObject? c, LispObject? d, int argc)
+    {
+        if (argc == 1 && entry.Primary1 is { } p1)
+        {
+            var bf = entry.Before1!;
+            for (int i = 0; i < bf.Length; i++) bf[i](a);
+            if (bf.Length != 0) MultipleValues.Reset();
+            var r1 = p1(a);
+            var af = entry.After1!;
+            if (af.Length == 0) return r1;
+            var h1 = MultipleValues.Hold(r1);
+            for (int i = 0; i < af.Length; i++) af[i](a);
+            MultipleValues.RestoreHeld(h1);
+            return r1;
+        }
+        if (argc == 2 && entry.Primary2 is { } p2)
+        {
+            var bf = entry.Before2!;
+            for (int i = 0; i < bf.Length; i++) bf[i](a, b!);
+            if (bf.Length != 0) MultipleValues.Reset();
+            var r2 = p2(a, b!);
+            var af = entry.After2!;
+            if (af.Length == 0) return r2;
+            var h2 = MultipleValues.Hold(r2);
+            for (int i = 0; i < af.Length; i++) af[i](a, b!);
+            MultipleValues.RestoreHeld(h2);
+            return r2;
+        }
+        var before = entry.Before;
+        for (int i = 0; i < before.Count; i++) before[i].Function.InvokeArgc(argc, a, b, c, d);
+        if (before.Count != 0) MultipleValues.Reset();
+        var result = entry.Primary[0].Function.InvokeArgc(argc, a, b, c, d);
+        var after = entry.After;
+        if (after.Count == 0) return result;
+        var held = MultipleValues.Hold(result);
+        for (int i = 0; i < after.Count; i++) after[i].Function.InvokeArgc(argc, a, b, c, d);
+        MultipleValues.RestoreHeld(held);
+        return result;
+    }
+
+    /// <summary>The combination of ENTRY as one function: its before methods, its primary chain and its
+    /// after methods on the arguments it is called with. It is the method function of a loose-cache slot
+    /// (so a call site that has seen the classes reaches it without the dispatcher), and the last link
+    /// of an :around chain.</summary>
+    internal static LispFunction BuildComboFunction(GenericFunction gf, CachedDispatch entry)
+    {
+        var fn = new LispFunction(args => args.Length >= 1 && args.Length <= 4
+                ? InvokeCombinationLoose(gf, entry, args[0], args.Length > 1 ? args[1] : null,
+                                         args.Length > 2 ? args[2] : null, args.Length > 3 ? args[3] : null, args.Length)
+                : InvokeStandardCombination(gf, entry.Before, entry.Primary, entry.After, args),
+            gf.Name.Name, -1);
+        fn.SetDirectDelegate((Func<LispObject, LispObject>)(a => InvokeCombinationLoose(gf, entry, a, null, null, null, 1)));
+        fn.SetDirectDelegate((Func<LispObject, LispObject, LispObject>)((a, b) => InvokeCombinationLoose(gf, entry, a, b, null, null, 2)));
+        fn.SetDirectDelegate((Func<LispObject, LispObject, LispObject, LispObject>)((a, b, c) => InvokeCombinationLoose(gf, entry, a, b, c, null, 3)));
+        fn.SetDirectDelegate((Func<LispObject, LispObject, LispObject, LispObject, LispObject>)((a, b, c, d) => InvokeCombinationLoose(gf, entry, a, b, c, d, 4)));
+        if (entry.AuxAllIgnore)
+        {
+            var b1 = new Func<LispObject, LispObject>?[entry.Before.Count]; var a1 = new Func<LispObject, LispObject>?[entry.After.Count];
+            var b2 = new Func<LispObject, LispObject, LispObject>?[entry.Before.Count]; var a2 = new Func<LispObject, LispObject, LispObject>?[entry.After.Count];
+            bool ok1 = true, ok2 = true;
+            for (int i = 0; i < b1.Length; i++) { b1[i] = entry.Before[i].Function.PlainFunc1; b2[i] = entry.Before[i].Function.PlainFunc2; ok1 &= b1[i] != null; ok2 &= b2[i] != null; }
+            for (int i = 0; i < a1.Length; i++) { a1[i] = entry.After[i].Function.PlainFunc1; a2[i] = entry.After[i].Function.PlainFunc2; ok1 &= a1[i] != null; ok2 &= a2[i] != null; }
+            var pf = entry.Primary[0].Function;
+            if (ok1 && pf.PlainFunc1 != null) { entry.Before1 = b1!; entry.After1 = a1!; entry.Primary1 = pf.PlainFunc1; }
+            if (ok2 && pf.PlainFunc2 != null) { entry.Before2 = b2!; entry.After2 = a2!; entry.Primary2 = pf.PlainFunc2; }
+        }
+        return fn;
+    }
+
+    /// <summary>Put the combination of ENTRY in GF's loose cache, as NOTELOOSE does for a single
+    /// method, when the cache is keyed on the classes the entry is.</summary>
+    private static void NoteLooseCombo(GenericFunction gf, CachedDispatch entry, int argc)
+    {
+        if (entry.ComboFn is not { } fn || entry.Loose != null) return;
+        var types = entry.ArgTypes;
+        int known = gf.LooseKnown(argc);
+        if (known > 2 || types.Length != known) return;
+        var sl = new GenericFunction.LooseSlot(types[0], known > 1 ? types[1] : null, fn);
+        sl.Direct1 = fn.PlainFunc1; sl.Direct2 = fn.PlainFunc2;
+        entry.Loose = sl;
+        gf.AddLoose(sl);
     }
 
     /// <summary>Invoke one method on loose arguments, by arity.</summary>
@@ -472,14 +908,68 @@ public static partial class Runtime
         if (AnyInvocationProtocolCustomized && UsesInvocationProtocol(gf))
             return DispatchGFCore(gf, new[] { a, b, c, d });
         var entry = LooseEntry(gf, a, b, c, d, 4);
-        if (entry != null)
+        if (entry != null && LooseKeywordsOk(gf, entry, a, b, c, d, 4))
         {
             if (entry.PlainPrimaryChain)
                 return InvokeChainLoose(gf, entry.Primary, a, b, c, d, 4, mode);
             if (entry.PrimaryChainWithBeforeAfter)
+            {
+                ComboDispatchCalls++;
+                NoteLooseCombo(gf, entry, 4);
                 return InvokeCombinationLoose(gf, entry, a, b, c, d, 4);
+            }
+            if (entry.AroundPlainChain)
+            {
+                NoteLooseChain(gf, entry, 4, entry.AroundChain!);
+                return InvokeChainLoose(gf, entry.AroundChain!, a, b, c, d, 4);
+            }
         }
         return DispatchGF(gf, new[] { a, b, c, d }, mode);
+    }
+
+
+    /// <summary>Whether the keyword portion of a loose call (ARGC arguments, the keywords starting at
+    /// the generic function's first keyword position) is one the entry accepts, so the call may run
+    /// without an argument array. False sends the call to DISPATCHGF, which reports an odd count, a
+    /// non-symbol key, an unknown keyword, and honours :ALLOW-OTHER-KEYS.</summary>
+    private static bool LooseKeywordsOk(GenericFunction gf, CachedDispatch e,
+        LispObject a, LispObject? b, LispObject? c, LispObject? d, int argc)
+    {
+        if (!(gf.LambdaListInfoSet && gf.HasKey && !gf.HasAllowOtherKeys)) return true;
+        int keyStart = gf.RequiredCount + gf.OptionalCount;
+        if (argc <= keyStart) return true;
+        if (((argc - keyStart) & 1) != 0) return false;
+        if (!e.KeyReady) PrepareLooseKeys(gf, e);
+        if (e.KeyUnsupported) return false;
+        for (int i = keyStart; i < argc; i += 2)
+        {
+            var k = i == 0 ? a : i == 1 ? b : i == 2 ? c : d;
+            if (k is not Symbol ks || !KeyAccepted(e, ks)) return false;
+        }
+        return true;
+    }
+
+    private static void PrepareLooseKeys(GenericFunction gf, CachedDispatch e)
+    {
+        var names = new List<string>();
+        bool any = false;
+        void AddList(List<LispMethod>? ms)
+        {
+            if (ms == null) return;
+            for (int i = 0; i < ms.Count; i++)
+            {
+                var m = ms[i];
+                if (m.HasAllowOtherKeys || (m.HasRest && !m.HasKey)) any = true;
+                names.AddRange(m.KeywordNames);
+            }
+        }
+        if (e.Applicable is { } appl) AddList(appl);
+        else { AddList(e.Around); AddList(e.Before); AddList(e.Primary); AddList(e.After); }
+        names.AddRange(gf.KeywordNames);
+        e.KeyUnsupported = e.EqlMethods != null || e.HasEqlSpecializers;
+        e.KeyAny = any;
+        e.KeyNames = names.ToArray();
+        e.KeyReady = true;
     }
 
     /// <summary>The cache entry for these loose arguments, from the front cache or the
@@ -597,7 +1087,7 @@ public static partial class Runtime
         if (entry.Primary.Count > 0 && !entry.Primary[0].IgnoresNextMethodState) return false;
         if (entry.Primary.Count == 0 && entry.EqlChains.Length == 0) return false;
         foreach (var v in entry.EqlValues)
-            if (!(v is Fixnum || v is Symbol))
+            if (!(v is Fixnum || v is Symbol || v is Nil || v is T))
                 return false;
         foreach (var chain in entry.EqlChains)
             if (!chain[0].IgnoresNextMethodState) return false;
@@ -621,10 +1111,49 @@ public static partial class Runtime
         gf.AddLoose(sl);
     }
 
+    /// <summary>The chain CHAIN of ENTRY as one function that runs it on loose arguments the way
+    /// INVOKECHAINLOOSE does, for a loose-cache slot whose first method needs the next-method state
+    /// (so cannot be the slot function itself).</summary>
+    internal static long ChainClosureCalls;
+
+    private static LispFunction BuildChainFunction(GenericFunction gf, List<LispMethod> chain)
+    {
+        var fn = new LispFunction(args => args.Length >= 1 && args.Length <= 4
+                ? InvokeChainLoose(gf, chain, args[0], args.Length > 1 ? args[1] : null,
+                                   args.Length > 2 ? args[2] : null, args.Length > 3 ? args[3] : null, args.Length)
+                : InvokeWithNextMethods(chain, 0, args, null, gf),
+            gf.Name.Name, -1);
+        fn.SetDirectDelegate((Func<LispObject, LispObject>)(a => { ChainClosureCalls++; return InvokeChainLoose(gf, chain, a, null, null, null, 1); }));
+        fn.SetDirectDelegate((Func<LispObject, LispObject, LispObject>)((a, b) => { ChainClosureCalls++; return InvokeChainLoose(gf, chain, a, b, null, null, 2); }));
+        return fn;
+    }
+
+    private static void NoteLooseChain(GenericFunction gf, CachedDispatch entry, int argc, List<LispMethod> chain)
+    {
+        var types = entry.ArgTypes;
+        int known = gf.LooseKnown(argc);
+        if (known > 2 || types.Length != known) return;
+        var sl = entry.Loose;
+        if (sl == null)
+        {
+            if (chain[0].IgnoresNextMethodState)
+                sl = new GenericFunction.LooseSlot(types[0], known > 1 ? types[1] : null, chain[0].Function);
+            else
+            {
+                var fn = BuildChainFunction(gf, chain);
+                sl = new GenericFunction.LooseSlot(types[0], known > 1 ? types[1] : null, fn);
+                sl.Direct1 = fn.PlainFunc1; sl.Direct2 = fn.PlainFunc2;
+                sl.ChainGf = gf; sl.Chain = chain;
+            }
+            entry.Loose = sl;
+        }
+        gf.AddLoose(sl);
+    }
+
     private static void NoteLoose(GenericFunction gf, CachedDispatch entry, int argc)
     {
         var first = entry.Primary[0];
-        if (!first.IgnoresNextMethodState) return;
+        if (!first.IgnoresNextMethodState) { NoteLooseChain(gf, entry, argc, entry.Primary); return; }
         var types = entry.ArgTypes;
         int known = gf.LooseKnown(argc);
         if (known > 2 || types.Length != known) return;
@@ -654,6 +1183,8 @@ public static partial class Runtime
         else if (obj is Nil) { if (_dcNull is { } c) return c; }
         else if (obj is Symbol) { if (_dcSymbol is { } c) return c; }
         else if (obj is Fixnum) { if (_dcFixnum is { } c) return c; }
+        else if (obj is LispFunction lf && lf.GetType() == typeof(LispFunction)) { if (_dcFunction is { } c) return c; }
+        else if (obj is LispStream st) { if (StreamDispatchClass(st) is { } c) return c; }
         return ArgDispatchClass(obj);
     }
 
@@ -666,7 +1197,7 @@ public static partial class Runtime
     /// is the case that has more than one). The arguments of the current invocation are
     /// published lazily: only CALL-NEXT-METHOD with no arguments needs them as a list,
     /// and it materialises them from the loose slots through CURRENTGFARGS.</summary>
-    private static LispObject InvokeChainLoose(
+    private static unsafe LispObject InvokeChainLoose(
         GenericFunction gf, List<LispMethod> primary, LispObject a, LispObject? b,
         LispObject? c, LispObject? d, int argc, int mode = 0)
     {
@@ -680,65 +1211,40 @@ public static partial class Runtime
             return argc == 3 ? first.Function.InvokeFast3M(a, b!, c!, mode)
                              : first.Function.InvokeFast4M(a, b!, c!, d!, mode);
         }
-        ref var nm = ref Nm;
-        var savedGf = nm.Gf;
-        var savedMethod = nm.Method;
-        var savedChain = nm.Chain;
-        var savedIndex = nm.Index;
-        var savedArgs = nm.Args;
-        var savedFallback = nm.Fallback;
-        var savedCapturedNmp = nm.CapturedNmp;
-        var savedCapturedCnm = nm.CapturedCnm;
-        var savedArg0 = nm.Arg0;
-        // Only the first ARGC loose slots are live (CurrentGFArgs reads no more), so only
-        // those are saved and restored; a store of a reference into the heap-held state
-        // costs a GC write barrier, and most calls have one or two arguments.
-        var savedArg1 = argc > 1 ? nm.Arg1 : null;
-        var savedArg2 = argc > 2 ? nm.Arg2 : null;
-        var savedArg3 = argc > 3 ? nm.Arg3 : null;
-        var savedArgc = nm.Argc;
-        nm.Gf = gf;
-        nm.Method = first;
-        nm.Chain = primary;
-        nm.Index = 1;
-        if (savedArgs != null) nm.Args = null;
-        nm.Arg0 = a;
-        if (argc > 1) nm.Arg1 = b;
-        if (argc > 2) nm.Arg2 = c;
-        if (argc > 3) nm.Arg3 = d;
-        nm.Argc = argc;
-        if (savedFallback != null) nm.Fallback = null;
+        return InvokeChainLooseWithState(gf, primary, first, a, b, c, d, argc);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static unsafe LispObject InvokeChainLooseWithState(
+        GenericFunction gf, List<LispMethod> primary, LispMethod first, LispObject a, LispObject? b,
+        LispObject? c, LispObject? d, int argc)
+    {
+        // The invocation's next-method state lives in this frame, and the thread points at it
+        // for the duration of the call: entering is filling a local and one pointer write, and
+        // leaving puts the previous pointer back. Nothing of the enclosing invocation's state
+        // is saved or restored, because nothing of it is written.
+        NextMethodState st = default;
+        st.Gf = gf;
+        st.Method = first;
+        st.Chain = primary;
+        st.Index = 1;
+        st.Arg0 = a;
+        st.Arg1 = b;
+        st.Arg2 = c;
+        st.Arg3 = d;
+        st.Argc = argc;
         // Leave the slot empty so a capture builds from this chain state.
-        bool single = primary.Count == 1;
-        var newNmp = single ? _defaultNmp : null;
-        if (!ReferenceEquals(savedCapturedNmp, newNmp)) nm.CapturedNmp = newNmp;
-        if (savedCapturedCnm != null) nm.CapturedCnm = null;
+        if (primary.Count == 1) st.CapturedNmp = _defaultNmp;
+        NextMethodFramePushes++;
+        st.Prev = _nmTop;
+        _nmTop = (nint)Unsafe.AsPointer(ref st);
         try
         {
-            var fn = first.Function;
-            return argc switch
-            {
-                1 => fn.Invoke1(a),
-                2 => fn.Invoke2(a, b!),
-                3 => fn.Invoke3(a, b!, c!),
-                _ => fn.Invoke4(a, b!, c!, d!)
-            };
+            return InvokePlainArgc(first.Function, argc, a, b, c, d);
         }
         finally
         {
-            nm.Gf = savedGf;
-            nm.Method = savedMethod;
-            nm.Chain = savedChain;
-            nm.Index = savedIndex;
-            if (savedArgs != null || nm.Args != null) nm.Args = savedArgs;
-            nm.Arg0 = savedArg0;
-            if (argc > 1) nm.Arg1 = savedArg1;
-            if (argc > 2) nm.Arg2 = savedArg2;
-            if (argc > 3) nm.Arg3 = savedArg3;
-            nm.Argc = savedArgc;
-            if (savedFallback != null || nm.Fallback != null) nm.Fallback = savedFallback;
-            if (!ReferenceEquals(nm.CapturedNmp, savedCapturedNmp)) nm.CapturedNmp = savedCapturedNmp;
-            if (!ReferenceEquals(nm.CapturedCnm, savedCapturedCnm)) nm.CapturedCnm = savedCapturedCnm;
+            _nmTop = st.Prev;
         }
     }
 
@@ -751,8 +1257,58 @@ public static partial class Runtime
         // that are most common. Null on every generic function until something
         // installs one, so the cost on the usual path is a field read.
         if (gf.DispatchFunction is LispFunction dfN) return dfN.Invoke(args);
+        if (ArrayFastEntry(gf, args) is { } fast)
+        {
+            // A body that cannot reach the next-method state runs as it is (as INVOKECHAINLOOSE does).
+            var first = fast.Primary[0];
+            if (first.IgnoresNextMethodState) return InvokeArrayM(first.Function, args, mode);
+            return InvokeStandardCombination(gf, fast.Before, fast.Primary, fast.After, args, mode);
+        }
         return DispatchGFCore(gf, args, mode);
     }
+
+    /// <summary>The cache entry DISPATCHGFCORE would run for ARGS when that is a plain chain of primary
+    /// methods (no :around/:before/:after, no EQL, no built-in combination, no slot shortcut), found
+    /// without entering DISPATCHGFCORE, whose frame is large; or null, and the caller takes the full
+    /// dispatcher. Keywords are checked against the entry, and anything the full dispatcher reports
+    /// (too few or too many arguments, an odd keyword portion, an unknown keyword) is left to it.</summary>
+    private static CachedDispatch? ArrayFastEntry(GenericFunction gf, LispObject[] args)
+    {
+        if (!gf.LambdaListInfoSet) return null;
+        var dcache = gf.DispatchCache;
+        if (dcache == null) return null;
+        int req = gf.RequiredCount, opt = gf.OptionalCount, n = args.Length;
+        if (n < req) return null;
+        if (n > req + opt && !gf.HasRest && !gf.HasKey) return null;
+        int epoch = ClassRegistry.Epoch;
+        for (int e = 0; e < dcache.Length; e++)
+        {
+            var entry = dcache[e];
+            var types = entry.ArgTypes;
+            if (types.Length > n) continue;
+            bool match = true;
+            for (int i = 0; i < types.Length; i++)
+                if (!ReferenceEquals(LooseArgClass(args[i], epoch), types[i])) { match = false; break; }
+            if (!match) continue;
+            if (!entry.PlainPrimaryChain || entry.FallbackOnly || entry.EffectiveMethodFunction != null)
+                return null;
+            if (gf.HasKey && !gf.HasAllowOtherKeys && n > req + opt && !ArrayKeywordsOk(gf, entry, args, req + opt))
+                return null;
+            return entry;
+        }
+        return null;
+    }
+
+    private static bool ArrayKeywordsOk(GenericFunction gf, CachedDispatch e, LispObject[] args, int keyStart)
+    {
+        if (((args.Length - keyStart) & 1) != 0) return false;
+        if (!e.KeyReady) PrepareLooseKeys(gf, e);
+        if (e.KeyUnsupported) return false;
+        for (int i = keyStart; i < args.Length; i += 2)
+            if (args[i] is not Symbol ks || !KeyAccepted(e, ks)) return false;
+        return true;
+    }
+
 
     /// <summary>dotcl.s own dispatch with the discriminating-function check skipped.
     /// COMPUTE-DISCRIMINATING-FUNCTION.s default method hands this back, so a user
@@ -844,7 +1400,7 @@ public static partial class Runtime
         }
         if (cached == null && gf.EqlSigCache is { } sigCache && args.Length >= requiredCount)
         {
-            var hit = EqlSigLookup(sigCache, args);
+            var hit = EqlSigLookup(gf, sigCache, args);
             if (hit != null)
             {
                 if (gf.LambdaListInfoSet && gf.HasKey && !gf.HasAllowOtherKeys
@@ -974,8 +1530,7 @@ public static partial class Runtime
                             return gf.FallbackFunction.Invoke(args);
                         return CallNoApplicableMethod(gf, args);
                     }
-                    throw new LispErrorException(new LispError(
-                        $"No primary method for generic function {gf.Name.Name}"));
+                    return CallNoPrimaryMethod(gf, args);
                 }
                 // Cache hit: reuse sorted method lists
                 if (cached.IsBuiltinCombination && cached.BuiltinCombined != null)
@@ -994,7 +1549,8 @@ public static partial class Runtime
         // to dotcl's own dispatch, which reports no-applicable-method the usual way.
         if (UsesInvocationProtocol(gf))
         {
-            var protocolEmf = EffectiveMethodThroughProtocol(gf, args);
+            var protocolEmf = EffectiveMethodThroughProtocol(gf, args, out bool protocolCacheable);
+            if (protocolEmf != null && !protocolCacheable) return protocolEmf.Invoke(args);
             if (protocolEmf != null)
             {
                 var protocolTypes = new LispClass?[Math.Min(args.Length, Math.Max(1, requiredCount))];
@@ -1116,8 +1672,7 @@ public static partial class Runtime
         }
 
         if (primaryMethods.Count == 0 && gf.FallbackFunction == null)
-            throw new LispErrorException(new LispError(
-                $"No primary method for generic function {gf.Name.Name}"));
+            return CallNoPrimaryMethod(gf, args);
 
         // Sort: more specific first
         var bySpecificity = new SpecificityComparer(args, false);
@@ -1289,7 +1844,7 @@ public static partial class Runtime
     private static bool EqlSigMatches(LispObject a, LispObject v)
         => ReferenceEquals(a, v)
            || (a is Fixnum fa ? v is Fixnum fv && fa.Value == fv.Value
-                              : v is not Fixnum && IsTrueEql(a, v));
+                              : a is not Symbol && v is not Fixnum && IsTrueEql(a, v));   // a symbol is eql to itself only
 
     private static int EqlSigIndex(LispObject a, LispObject[] values)
     {
@@ -1298,21 +1853,92 @@ public static partial class Runtime
         return -1;
     }
 
-    private static CachedDispatch? EqlSigLookup(CachedDispatch[] cache, LispObject[] args)
+    internal static long EqlSigLooseHits;
+
+    // The dispatch class of each argument is worked out once per lookup, and so is the position of the argument
+    // among the EQL values of a position (the entries of one generic function share those arrays, see
+    // StoreEqlSigEntry): the scan over the entries then only compares.
+    private static CachedDispatch? EqlSigLookup2(GenericFunction gf, CachedDispatch[] cache, LispObject a, LispObject b)
     {
-        foreach (var entry in cache)
+        var ca = ArgDispatchClass(a); var cb = ArgDispatchClass(b);
+        LispObject[]? memoVals = null; int memoPos = -1, memoIdx = 0;
+        for (int ei = 0; ei < cache.Length; ei++)
         {
+            var entry = cache[ei];
+            var types = entry.ArgTypes;
+            if (types.Length != 2) continue;
+            if (!ReferenceEquals(ca, types[0]) || !ReferenceEquals(cb, types[1])) continue;
+            var pos = entry.EqlSigPositions!; var vals = entry.EqlSigValues!; var sig = entry.EqlSig!;
+            bool match = true;
+            for (int k = 0; k < pos.Length; k++)
+            {
+                int idx;
+                if (ReferenceEquals(vals[k], memoVals) && pos[k] == memoPos) idx = memoIdx;
+                else { idx = EqlSigIndex(pos[k] == 0 ? a : b, vals[k]); memoVals = vals[k]; memoPos = pos[k]; memoIdx = idx; }
+                if (idx != sig[k]) { match = false; break; }
+            }
+            if (match) return Promote(gf, cache, ei);
+        }
+        return null;
+    }
+
+    // A hit counts for its entry, and an entry hit clearly more often than the one before it swaps places with it (in a copy of the array), so the entries a program keeps asking for are the
+    // ones the scan reaches first (a generic function with many EQL values -- cl-store dispatches on a type name
+    // per object -- holds an entry for each).
+    private static CachedDispatch Promote(GenericFunction gf, CachedDispatch[] cache, int at)
+    {
+        var hit = cache[at];
+        hit.Hits++;
+        if (at > 0 && hit.Hits > cache[at - 1].Hits + 16)
+        {
+            // Cache arrays are never written after publication: a reordered copy replaces the old one.
+            var copy = (CachedDispatch[])cache.Clone();
+            copy[at] = cache[at - 1]; copy[at - 1] = hit;
+            System.Threading.Interlocked.CompareExchange(ref gf.EqlSigCache, copy, cache);
+        }
+        return hit;
+    }
+
+    private static CachedDispatch? EqlSigLookup(GenericFunction gf, CachedDispatch[] cache, LispObject[] args)
+    {
+        LispClass? c0 = null, c1 = null, c2 = null; bool h0 = false, h1 = false, h2 = false;
+        LispObject[]? memoVals = null; int memoPos = -1, memoIdx = 0;
+        for (int ei = 0; ei < cache.Length; ei++)
+        {
+            var entry = cache[ei];
             var types = entry.ArgTypes;
             bool match = true;
             for (int i = 0; i < types.Length; i++)
-                if (!ReferenceEquals(ArgDispatchClass(args[i]), types[i])) { match = false; break; }
+            {
+                LispClass? c;
+                switch (i)
+                {
+                    case 0: if (!h0) { c0 = ArgDispatchClass(args[0]); h0 = true; } c = c0; break;
+                    case 1: if (!h1) { c1 = ArgDispatchClass(args[1]); h1 = true; } c = c1; break;
+                    case 2: if (!h2) { c2 = ArgDispatchClass(args[2]); h2 = true; } c = c2; break;
+                    default: c = ArgDispatchClass(args[i]); break;
+                }
+                if (!ReferenceEquals(c, types[i])) { match = false; break; }
+            }
             if (!match) continue;
             var pos = entry.EqlSigPositions!; var vals = entry.EqlSigValues!; var sig = entry.EqlSig!;
             for (int k = 0; k < pos.Length; k++)
-                if (EqlSigIndex(args[pos[k]], vals[k]) != sig[k]) { match = false; break; }
-            if (match) return entry;
+            {
+                int idx;
+                if (ReferenceEquals(vals[k], memoVals) && pos[k] == memoPos) idx = memoIdx;
+                else { idx = EqlSigIndex(args[pos[k]], vals[k]); memoVals = vals[k]; memoPos = pos[k]; memoIdx = idx; }
+                if (idx != sig[k]) { match = false; break; }
+            }
+            if (match) return Promote(gf, cache, ei);
         }
         return null;
+    }
+
+    private static bool SameEqlValues(LispObject[] a, LispObject[] b)
+    {
+        if (a.Length != b.Length) return false;
+        for (int i = 0; i < a.Length; i++) if (!ReferenceEquals(a[i], b[i])) return false;
+        return true;
     }
 
     private static void StoreEqlSigEntry(GenericFunction gf, int requiredCount, LispObject[] args,
@@ -1340,6 +1966,16 @@ public static partial class Runtime
         for (int k = 0; k < vals.Length; k++)
         {
             vals[k] = valLists[k].ToArray();
+            // The same arrays as an entry already cached for this generic function holds, when they hold the same
+            // values: the lookup recognises that it has already searched one.
+            if (gf.EqlSigCache is { } cached)
+                foreach (var ce in cached)
+                {
+                    var cp = ce.EqlSigPositions; var cv = ce.EqlSigValues;
+                    if (cp == null || cv == null) continue;
+                    int at = Array.IndexOf(cp, posList[k]);
+                    if (at >= 0 && SameEqlValues(cv[at], vals[k])) { vals[k] = cv[at]; break; }
+                }
             sig[k] = EqlSigIndex(args[posList[k]], vals[k]);
         }
         var types = new LispClass?[requiredCount];

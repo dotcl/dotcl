@@ -24,9 +24,10 @@
   (let ((old dotcl-internal::*mv-mode-elision*))
     (setq dotcl-internal::*mv-mode-elision* nil)
     (unwind-protect
-        ;; (PROGN (VALUES ...)): a bare (VALUES ...) there is bound as two LETs, with no capture
+        ;; (LOCALLY (VALUES ...)): a bare (VALUES ...), or one at the end of a COND / IF / PROGN, is bound
+        ;; without a capture
         (eval '(defun %mvbn-pair (a b)
-                 (multiple-value-bind (x y) (progn (values a (+ b 1)))
+                 (multiple-value-bind (x y) (locally (values a (+ b 1)))
                    (list x y))))
       (setq dotcl-internal::*mv-mode-elision* old))))
 (%mvbn-build-pair)

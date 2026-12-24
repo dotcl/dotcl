@@ -313,6 +313,7 @@ public static partial class Runtime
             InstallAsdfR2rHook();
             InstallAsdfRecompileOnFaslMismatch();
             UseErrorOnCompileFileFailure();
+            SkipRecompileOfSharedCompileOutput();
         }
     }
 
@@ -496,19 +497,16 @@ public static partial class Runtime
     }
 
     /// <summary>
-    /// After ASDF is loaded, push every contrib subdirectory onto
-    /// asdf:*central-registry*, so the bundled systems (dotcl-gray, dotcl-socket and
-    /// the rest) are found by name without the user registering a source directory.
-    /// The central registry is searched before the source registry, so a bundled
-    /// name wins over a same-named system found elsewhere.
+    /// After ASDF is loaded, make every contrib subdirectory's systems findable by name (dotcl-gray,
+    /// dotcl-socket and the rest) without the user registering a source directory, through one search
+    /// function (InstallBundledSystemSearch). The registry search comes before the source registry, so a
+    /// bundled name wins over a same-named system found there.
     /// </summary>
     private static void RegisterContribWithAsdf(IEnumerable<string> searchDirs)
     {
-        // Walk every search dir (not just the first one with a hit). asdf's
-        // pushnew on *central-registry* deduplicates by equal pathname, so
-        // contributions from runtime/bin/...staged copy/ + source contrib/
-        // merge cleanly. Without this, a stale staged copy hides newer .asd
-        // files added under source contrib/.
+        // Walk every search dir (not just the first one with a hit): the later dir wins for a name that
+        // is in both, so contributions from runtime/bin/...staged copy/ + source contrib/ merge cleanly.
+        // Without this, a stale staged copy hides newer .asd files added under source contrib/.
         var dirs = new List<string>();
         foreach (var baseContrib in searchDirs)
         {
@@ -517,8 +515,90 @@ public static partial class Runtime
             foreach (var sub in Directory.GetDirectories(contribFull))
                 dirs.Add(Path.GetFullPath(sub).Replace('\\', '/') + "/");
         }
-        PushPathnamesToCentralRegistry(dirs);
+        InstallBundledSystemSearch(dirs);
         ResolveAsdlessContribsAsRequireSystems(searchDirs);
+    }
+
+    /// <summary>The bundled contrib systems found through one search function placed just before the registry search in
+    /// ASDF:*SYSTEM-DEFINITION-SEARCH-FUNCTIONS*, in place of about 30 directories pushed onto
+    /// *CENTRAL-REGISTRY*: the registry search probed every one of them for every system looked up
+    /// (an average quickload does tens of thousands of probes). The answers are the ones the pushed
+    /// directories gave. The directories sat in front of whatever the registry held when ASDF was
+    /// loaded (the --asd-search-path directories) and behind what the program pushed afterwards, so
+    /// the function asks the registry entries added since first, then its own table, and leaves the
+    /// rest to the registry search. Of two directories holding the same .asd the later one in DIRS
+    /// wins, as it did when each was pushed to the front in turn. Does nothing when ASDF is not loaded.</summary>
+    private static void InstallBundledSystemSearch(IList<string> dirs)
+    {
+        if (dirs.Count == 0) return;
+        try
+        {
+            var asdfPkg = Package.FindPackage("ASDF");
+            if (asdfPkg == null) return;
+            var (fnsSym, fnsStatus) = asdfPkg.FindSymbol("*SYSTEM-DEFINITION-SEARCH-FUNCTIONS*");
+            var (regSym, regStatus) = asdfPkg.FindSymbol("*CENTRAL-REGISTRY*");
+            var (searchSym, searchStatus) = asdfPkg.FindSymbol("SYSDEF-CENTRAL-REGISTRY-SEARCH");
+            if (fnsStatus == SymbolStatus.None || regStatus == SymbolStatus.None || searchStatus == SymbolStatus.None
+                || !DynamicBindings.TryGet(fnsSym, out var current)
+                || !DynamicBindings.TryGet(regSym, out var registryNow)) return;
+            // The file system decides whether a probe of dir/Name.asd finds dir/name.asd.
+            var cmp = System.Runtime.InteropServices.RuntimeInformation.IsOSPlatform(System.Runtime.InteropServices.OSPlatform.Linux)
+                ? StringComparer.Ordinal : StringComparer.OrdinalIgnoreCase;
+            var table = new Dictionary<string, string>(cmp);
+            foreach (var d in dirs)
+            {
+                string[] files;
+                try { files = Directory.GetFiles(d.TrimEnd('/'), "*.asd"); } catch { continue; }
+                foreach (var f in files)
+                    table[Path.GetFileNameWithoutExtension(f)] = f.Replace('\\', '/');
+            }
+            if (table.Count == 0) return;
+            var early = new List<LispObject>();
+            for (var c = registryNow; c is Cons cc; c = cc.Cdr) early.Add(cc.Car);
+            var search = new LispFunction(args =>
+            {
+                if (args.Length != 1 || args[0] is not LispString s) return Nil.Instance;
+                // Entries pushed since: searched ahead of the bundled directories, as they were.
+                LispObject late = Nil.Instance;
+                if (DynamicBindings.TryGet(regSym, out var reg))
+                {
+                    var added = new List<LispObject>();
+                    for (var c = reg; c is Cons cc; c = cc.Cdr)
+                    {
+                        bool seen = false;
+                        foreach (var e in early)
+                            if (ReferenceEquals(e, cc.Car) || Runtime.IsTrueEqual(e, cc.Car)) { seen = true; break; }
+                        if (!seen) added.Add(cc.Car);
+                    }
+                    for (int i = added.Count - 1; i >= 0; i--) late = new Cons(added[i], late);
+                }
+                if (late is Cons && searchSym.Function is LispFunction centralSearch)
+                {
+                    DynamicBindings.Push(regSym, late);
+                    LispObject r;
+                    try { r = centralSearch.Invoke1(args[0]); }
+                    finally { DynamicBindings.Pop(regSym); }
+                    if (r is not Nil) return r;
+                }
+                string name = s.Value;
+                int slash = name.IndexOf('/');
+                if (slash >= 0) name = name.Substring(0, slash);
+                return table.TryGetValue(name, out var path) ? Runtime.Pathname(new LispString(path)) : Nil.Instance;
+            }, "BUNDLED-SYSTEM-SEARCH", 1);
+            // The pushed directories used to leave the registry; take them out of what "early" saw too.
+            // The function takes the place of the registry search in the list: the registry directories
+            // were searched after the package-inferred-system search, so a name like "pkg/sub" must reach
+            // that search first (ahead of it, the registry would answer with pkg.asd and the
+            // package-inferred system "pkg/sub" would never be found).
+            var items = new List<LispObject>();
+            for (var c = current; c is Cons cc; c = cc.Cdr) items.Add(cc.Car);
+            int at = items.FindIndex(x => ReferenceEquals(x, searchSym));
+            items.Insert(at < 0 ? 0 : at, search);
+            LispObject updated = Nil.Instance;
+            for (int i = items.Count - 1; i >= 0; i--) updated = new Cons(items[i], updated);
+            Runtime.SetSymbolValue(fnsSym, updated);
+        }
+        catch { /* ignore if ASDF symbols not yet available */ }
     }
 
     /// <summary>
@@ -673,6 +753,53 @@ public static partial class Runtime
             Runtime.EvalSetupForm(read);
         }
         catch { }
+    }
+
+    /// <summary>One source file that is a component of several systems (serapeum's package-inferred
+    /// subsystems share unlocked.lisp) is compiled into the same fasl once per component. Each later
+    /// compile rewrites the fasl after the dependents of the earlier one were compiled against it, so
+    /// in the next run the dependents are older than a dependency and are compiled again (13 s, 8 s,
+    /// 8 s, then 1.7 s for a quickload of serapeum). A compile-op whose output another system already
+    /// wrote in this image from this version of the source, and is unchanged since, does nothing. A
+    /// system compiling its own file again (after an edited macro, or :force) is not skipped.</summary>
+    private static void SkipRecompileOfSharedCompileOutput()
+    {
+        const string form = @"
+(let ((perform (find-symbol ""PERFORM"" ""ASDF""))
+      (cop     (find-symbol ""COMPILE-OP"" ""ASDF""))
+      (src     (find-symbol ""CL-SOURCE-FILE"" ""ASDF""))
+      (ins     (find-symbol ""INPUT-FILES"" ""ASDF""))
+      (outs    (find-symbol ""OUTPUT-FILES"" ""ASDF""))
+      (mark    (find-symbol ""MARK-OPERATION-DONE"" ""ASDF""))
+      (sys     (find-symbol ""COMPONENT-SYSTEM"" ""ASDF""))
+      (cname   (find-symbol ""COMPONENT-NAME"" ""ASDF"")))
+  (when (and perform cop src ins outs mark sys cname)
+    (let ((written (make-hash-table :test (quote equal))))
+      (dotcl.cil-compiler::%mini-eval
+       `(defmethod ,perform :around ((o ,cop) (c ,src))
+          (let* ((in (first (,ins o c)))
+                 (out (first (,outs o c)))
+                 (key (and in out (namestring out)))
+                 (who (,cname (,sys c)))
+                 (rec (and key (gethash key ',written))))
+            (if (and rec (car rec) (cadr rec) (not (equal who (caddr rec)))
+                     (equal (car rec) (ignore-errors (dotnet:invoke (dotnet:static ""System.IO.File"" ""GetLastWriteTimeUtc"" (namestring in)) ""Ticks"")))
+                     (equal (cadr rec) (ignore-errors (dotnet:invoke (dotnet:static ""System.IO.File"" ""GetLastWriteTimeUtc"" (namestring out)) ""Ticks""))))
+                (,mark o c)
+                (prog1 (call-next-method)
+                  (when key
+                    (setf (gethash key ',written)
+                          (list (ignore-errors (dotnet:invoke (dotnet:static ""System.IO.File"" ""GetLastWriteTimeUtc"" (namestring in)) ""Ticks""))
+                                (ignore-errors (dotnet:invoke (dotnet:static ""System.IO.File"" ""GetLastWriteTimeUtc"" (namestring out)) ""Ticks""))
+                                who)))))))
+       nil))))";
+        try
+        {
+            var read = MultipleValues.Primary(
+                Runtime.ReadFromString(new LispObject[] { new LispString(form) }));
+            Runtime.EvalSetupForm(read);
+        }
+        catch { /* ignore if ASDF is not there */ }
     }
 
     /// <summary>A COMPILE-FILE that reports failure-p stops the ASDF build, as on

@@ -35,7 +35,8 @@
 
 (defun make-thread (function &key (name "Anonymous"))
   "Create and start a new thread running FUNCTION.
-   The new thread inherits the parent thread's dynamic bindings."
+   The new thread starts with the global values of the special variables:
+   it does not inherit the parent thread's dynamic bindings."
   (%make-thread function :name name))
 
 (defun current-thread ()

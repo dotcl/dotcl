@@ -171,7 +171,7 @@ public static class MultipleValues
 
     public static LispObject Values0()
     {
-        _values = Array.Empty<LispObject>();
+        // Only the count: every reader looks at _count first and ignores _values when it is 0.
         _count = 0;
         return _noValues;
     }
@@ -411,6 +411,15 @@ public static class MultipleValues
         int n = OwnCount(primary);
         if (n == 1 || n < 0) { _count = -1; return primary; }
         return new MvReturn(Get());
+    }
+
+    /// <summary>The two values a runtime entry just published as the pair state for PRIMARY, as the caller's
+    /// value mode asks: the primary alone, both in the bind snapshot for a capture, or the usual MvReturn.</summary>
+    public static LispObject PairMode(LispObject primary, int mode)
+    {
+        if (mode == ModePrimary) return PrimaryOnly(primary);
+        if (mode == ModeCapture) return Capture2(primary, _pair1!);
+        return Boxed(primary);
     }
 
     /// <summary>BOXED followed by RUNTIME.UNWRAPMV: the primary value, alone.</summary>
@@ -670,6 +679,18 @@ public static class MultipleValues
         return CaptureN(8, a);
     }
 
+    public static LispObject Values9Mode(LispObject a, LispObject b, LispObject c, LispObject d,
+                                         LispObject e, LispObject f, LispObject g, LispObject h,
+                                         LispObject i, int mode)
+    {
+        if (mode == ModePrimary) return PrimaryOnly(a);
+        if (mode != ModeCapture) return Values(a, b, c, d, e, f, g, h, i);
+        var s = SnapFor(9);
+        SnapSet(s, 0, a); SnapSet(s, 1, b); SnapSet(s, 2, c); SnapSet(s, 3, d);
+        SnapSet(s, 4, e); SnapSet(s, 5, f); SnapSet(s, 6, g); SnapSet(s, 7, h); SnapSet(s, 8, i);
+        return CaptureN(9, a);
+    }
+
     /// <summary>(VALUES ...) of more than eight values where a value mode applies.</summary>
     public static LispObject ValuesArrayMode(LispObject[] vals, int mode)
     {
@@ -814,6 +835,10 @@ public static class MultipleValues
 
     /// <summary>The values of the form whose value is PRIMARY: the MvReturn, or the
     /// thread state when it is that form's (OWNCOUNT's test).</summary>
+    /// <summary>True for the MvReturn a form hands out with several values.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    public static bool IsMvReturn(LispObject o) => o is MvReturn;
+
     public static MvHeld HoldValues(LispObject primary)
     {
         MvHeld h = default;

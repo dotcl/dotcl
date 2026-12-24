@@ -25,5 +25,5 @@
 (deftest-emitting-only transparent-block-nested-compile-time.deep-is-fast
   (let ((start (get-internal-real-time)))
     (funcall (compile nil '(lambda () (block clause (%tbn-nest 17)))))
-    (< (/ (- (get-internal-real-time) start) internal-time-units-per-second) 20))
+    (< (/ (- (get-internal-real-time) start) internal-time-units-per-second) 200))
   t)

@@ -55,7 +55,6 @@
         (key-tail nil)
         (key-keywords nil)
         (key-shape-cell nil)
-        (key-check-cell nil)
         (allow-other-keys-p nil))
     ;; Handle &whole
     (when (and (consp pattern) (eq (car pattern) '&whole))
@@ -96,13 +95,11 @@
                key-tail rest-var)
          ;; Check the shape of what &KEY is about to consume once, here, before
          ;; any key is looked up: the per-key MEMBER below cannot tell a missing
-         ;; key from a list whose pairs are out of step. Filled in below.
+         ;; key from a list whose pairs are out of step. An unknown key is reported in the
+         ;; same check, before any default form runs. Filled in below.
          (when strict
            (setq key-shape-cell (list (gensym "KEYCHK") nil))
-           (push key-shape-cell bindings)
-           ;; Report an unknown key before any default form runs; filled in below.
-           (setq key-check-cell (list (gensym "KEYUNK") nil))
-           (push key-check-cell bindings)))
+           (push key-shape-cell bindings)))
         ((eq elem '&allow-other-keys) (setq allow-other-keys-p t))
         ((eq elem '&aux) (check-tail) (setq mode :aux))
         (t
@@ -186,12 +183,7 @@
               (push (list var init) bindings)))))))
     (when key-shape-cell
       (setf (cadr key-shape-cell)
-            `(%check-key-list ,key-tail
-                              (or ,allow-other-keys-p
-                                  (%db-allow-other-keys ,key-tail)))))
-    (when key-check-cell
-      (setf (cadr key-check-cell)
-            `(%check-key-arguments ,key-tail ',(nreverse key-keywords) ,allow-other-keys-p)))
+            `(%db-key-check ,key-tail ',(reverse key-keywords) ,allow-other-keys-p)))
     (check-tail))
     (nreverse bindings)))
 
@@ -336,6 +328,23 @@ before.")
     (if (and r (>= (car r) (- (ash 1 31))) (< (cdr r) (ash 1 32)))
         expanded
         declared)))
+
+(defun %normalize-slot-integer-type (ty)
+  "A slot type written as an AND of integer types with FIXNUM ((and fixnum (integer 0 *)), (and fixnum
+   unsigned-byte)) or as (MOD n), as the (INTEGER lo hi) it is: INTEGER-TYPE-RANGE, which decides which
+   slots are stored raw, reads only the plain forms, so an index slot written that way was boxed and
+   every INCF of it allocated. FIXNUM is the whole int64 range here. Any other type is returned as it is."
+  (cond ((and (consp ty) (eq (car ty) 'mod) (integerp (cadr ty)) (plusp (cadr ty)))
+         (list 'integer 0 (1- (cadr ty))))
+        ((and (consp ty) (eq (car ty) 'and) (cdr ty)
+              (every (lambda (c) (or (member c '(fixnum unsigned-byte integer))
+                                     (and (consp c) (member (car c) '(integer signed-byte unsigned-byte mod)))))
+                     (cdr ty)))
+         (let ((r (declared-integer-range ty)))
+           (if (and r (range-fits-int64-p r))
+               (list 'integer (car r) (cdr r))
+               ty)))
+        (t ty)))
 
 (defun %slot-raw-kind (slot)
   "0 when SLOT is stored as a raw int64, 1 when as a raw double, 2 when as a
@@ -588,6 +597,23 @@ quietly took every typed slot back off the raw path."
 ;;; so that code compiled in an image that only LOADed the fasl inlines the
 ;;; accessors too.
 
+(defun %form-may-assign-var-p (form var)
+  "True when FORM mentions the variable VAR and also contains an assignment operator: a conservative
+   test, by the shape of the form, for a value form that may change VAR before the store."
+  (let ((mentions nil) (assigns nil))
+    (labels ((walk (x)
+               (cond ((eq x var) (setq mentions t))
+                     ((and (consp x) (not (eq (car x) (quote quote))))
+                      (when (member (car x) '(setq setf psetq psetf incf decf push pop pushnew shiftf rotatef
+                                              multiple-value-setq remf))
+                        (setq assigns t))
+                      (loop for rest = x then (cdr rest)
+                            while (consp rest)
+                            do (walk (car rest))
+                            finally (when rest (walk rest)))))))
+      (walk form))
+    (and mentions assigns)))
+
 (defun %standard-struct-setf-expander (raw-index slot sname)
   "The SETF expander of the accessor of SLOT (a parsed DEFSTRUCT slot) of the
    standard structure SNAME, whose call sites address the slot as RAW-INDEX.
@@ -605,9 +631,12 @@ quietly took every typed slot back off the raw path."
         (let* ((tmp (gensym "V"))
                ;; The structure form is a subform of the place: it is evaluated
                ;; before the new value (CLHS 5.1.1.1). A variable has no effects to
-               ;; order, and keeps its declared type at the store.
+               ;; order, and keeps its declared type at the store, unless the value
+               ;; form assigns it (then its current value is taken first).
                (obj-form (cadr place))
-               (obj (if (or (symbolp obj-form) (constantp obj-form)) obj-form (gensym "O"))))
+               (obj (if (or (and (symbolp obj-form) (not (%form-may-assign-var-p value obj-form)))
+                       (constantp obj-form))
+                   obj-form (gensym "O"))))
           `(let* (,@(unless (eq obj obj-form) `((,obj ,obj-form)))
                   (,tmp ,value))
              ;; A raw slot holds an int64, so the temporary holds one too.
@@ -1517,6 +1546,13 @@ quietly took every typed slot back off the raw path."
                   ;; (setf (symbol-value sym) val)
                   ((and (consp place) (eq (car place) 'symbol-value))
                    `(%set-symbol-value ,(cadr place) ,value))
+                  ;; (setf (acc obj) v) for a slot of a (:type vector) structure: the AREF store
+                  ;; the setter's DEFUN computes, so the value is not boxed for a call.
+                  ((and (consp place) (symbolp (car place))
+                        (dotcl.cil-compiler::%typed-vector-struct-write-index place))
+                   `(%aref-set ,(cadr place)
+                               ,(dotcl.cil-compiler::%typed-vector-struct-write-index place)
+                               ,value))
                   ;; Local (setf sym) function in scope: call it per CLHS 5.1.2.9.
                   ;; Returns what the setter function returns (not necessarily value).
                   ;; FUNCALL of #'(SETF sym) rather than the bare ((SETF sym) ...)
@@ -2057,11 +2093,53 @@ quietly took every typed slot back off the raw path."
                    ,result-var)))))))
 
 ;;; The store variables of each place, bound to its old values once, left to right.
+;;; A place that has one store variable and a getter the compiler knows to be a double-float,
+;;; single-float or fixnum binds it in a LET with that declaration, so the old value stays a native
+;;; slot (a swap of two elements of a float array allocated a DoubleFloat per element).
+(defun %bind-place-value (vars form body)
+  (if (and (consp vars) (null (cdr vars)))
+      (let ((decl (%typed-delta-declaration form (car vars))))
+        `(let ((,(car vars) ,form)) ,@decl ,body))
+      `(multiple-value-bind ,vars ,form ,body)))
+
 (defun %save-place-values (expansions save-lists body)
   (if (null expansions)
       body
-      `(multiple-value-bind ,(car save-lists) ,(fifth (car expansions))
-         ,(%save-place-values (cdr expansions) (cdr save-lists) body))))
+      (%bind-place-value (car save-lists) (fifth (car expansions))
+                         (%save-place-values (cdr expansions) (cdr save-lists) body))))
+
+(defun %bind-store-vars (stores saves body)
+  "BODY with the store variables STORES bound to the saved old values SAVES: a LET for one
+   variable (its type then follows the saved variable), else MULTIPLE-VALUE-BIND."
+  (if (and (consp stores) (null (cdr stores)) (consp saves) (null (cdr saves)))
+      `(let ((,(car stores) ,(car saves))) ,body)
+      `(multiple-value-bind ,stores (values ,@saves) ,body)))
+
+(defun %fixnum-index-place (p)
+  "P, with each computed index of an AREF place wrapped in (THE FIXNUM ...): an index is a
+   fixnum or the access is an error anyway, and the temporary the expansion binds for it then
+   stays a native integer ((rotatef (aref v i) (aref v (- n i 1))) boxed the index per swap)."
+  (if (and (consp p) (eq (car p) 'aref) (consp (cdr p)) (consp (cddr p)))
+      `(aref ,(cadr p)
+             ,@(mapcar (lambda (i) (if (and (consp i) (not (eq (car i) 'quote))) `(the fixnum ,i) i))
+                       (cddr p)))
+      p))
+
+(defun %place-temp-declarations (bindings)
+  "One DECLARE for the temporaries of a place's setf expansion whose value form is statically a
+   fixnum, double-float or single-float ((aref v (- n i 1)): the index is not boxed per use)."
+  (let ((fix '()) (dbl '()) (sgl '()))
+    (dolist (b bindings)
+      (when (and (consp b) (symbolp (car b)) (consp (cdr b)) (consp (cadr b)))
+        (let ((d (%typed-delta-declaration (cadr b) (car b))))
+          (when d
+            (let ((ty (second (second (car d)))))
+              (case ty (fixnum (push (car b) fix)) (double-float (push (car b) dbl)) (single-float (push (car b) sgl))))))))
+    (let ((decls '()))
+      (when fix (push `(type fixnum ,@(nreverse fix)) decls))
+      (when dbl (push `(type double-float ,@(nreverse dbl)) decls))
+      (when sgl (push `(type single-float ,@(nreverse sgl)) decls))
+      (and decls `((declare ,@decls))))))
 
 (defun %place-store-vars (exp)
   (mapcar (lambda (s) (declare (ignore s)) (gensym "OLD")) (third exp)))
@@ -2076,7 +2154,7 @@ quietly took every typed slot back off the raw path."
               'nil
               (let* ((expansions
                       (mapcar (lambda (p)
-                                (multiple-value-list (%get-setf-expansion p)))
+                                (multiple-value-list (%get-setf-expansion (%fixnum-index-place p))))
                               places))
                      (all-bindings
                       (apply #'append
@@ -2087,12 +2165,12 @@ quietly took every typed slot back off the raw path."
                      ;; rotate: place[i] <- old values of place[i+1 mod N]
                      (rotated (append (cdr save-lists) (list (car save-lists)))))
                 `(let* (,@all-bindings)
+                   ,@(%place-temp-declarations all-bindings)
                    ,(%save-place-values
                      expansions save-lists
                      `(progn
                         ,@(mapcar (lambda (exp saves)
-                                    `(multiple-value-bind ,(third exp) (values ,@saves)
-                                       ,(fourth exp)))
+                                    (%bind-store-vars (third exp) saves (fourth exp)))
                                   expansions rotated)
                         nil))))))))
 
@@ -2106,11 +2184,20 @@ quietly took every typed slot back off the raw path."
         (let* ((args (cdr form))
                (places (butlast args))
                (newval (car (last args))))
-          (if (null places)
-              nil
+          (cond
+            ((null places) nil)
+            ;; One variable: (PROG1 P (SETQ P NEW)). The new value stays in the SETQ, where the typed
+            ;; paths see it ((shiftf i (1+ i)) is a counter step). With more places the new value has
+            ;; to be computed before the first store: (shiftf a b (+ a b)) reads the old A.
+            ((and (null (cdr places))
+                  (let ((p (car places)))
+                    (and (symbolp p) p (not (eq p t)) (not (keywordp p))
+                         (not (nth-value 1 (lookup-symbol-macro p))))))
+             `(prog1 ,(car places) (setq ,(car places) ,newval)))
+            (t
               (let* ((expansions
                       (mapcar (lambda (p)
-                                (multiple-value-list (%get-setf-expansion p)))
+                                (multiple-value-list (%get-setf-expansion (%fixnum-index-place p))))
                               places))
                      (all-bindings
                       (apply #'append
@@ -2122,15 +2209,15 @@ quietly took every typed slot back off the raw path."
                      ;; Each place gets the old values of the next; last gets newval.
                      (shifted (append (cdr save-lists) (list new-saves))))
                 `(let* (,@all-bindings)
+                   ,@(%place-temp-declarations all-bindings)
                    ,(%save-place-values
                      expansions save-lists
                      `(multiple-value-bind ,new-saves ,newval
                         (progn
                           ,@(mapcar (lambda (exp saves)
-                                      `(multiple-value-bind ,(third exp) (values ,@saves)
-                                         ,(fourth exp)))
+                                      (%bind-store-vars (third exp) saves (fourth exp)))
                                     expansions shifted)
-                          ,(car (car save-lists)))))))))))
+                          ,(car (car save-lists))))))))))))
 
 ;;; The temporary that holds INCF's / DECF's delta (kept so the delta is
 ;;; evaluated after the place's subforms and before the place is read) was an
@@ -2182,6 +2269,89 @@ quietly took every typed slot back off the raw path."
               (list (second set) (third set) (cadr (fifth set))
                     (cons (cadr (fourth chk)) (cadr (fifth chk))))))))
 
+;;; INCF / DECF of an AREF whose array and index forms are plain variables (or numbers):
+;;; binding them to temporaries first makes the array an alias the compiler cannot
+;;; see the element type through, so a double-float or fixnum array element read
+;;; and written back ran the generic path (a 64-element gradient update: 1.2 us
+;;; against 34 ns). When the delta cannot assign anything (only arithmetic on
+;;; variables, numbers and array reads), reading the variables again after the
+;;; delta is the same as having read them before it, so the temporaries go.
+(defparameter +incf-pure-delta-heads+
+  '(+ - * / 1+ 1- aref svref elt float sqrt abs min max exp log sin cos tan tanh expt
+    coerce the ash logand logior logxor mod rem floor truncate ceiling round))
+
+(defun %incf-plain-variable-p (v)
+  "T when V is a variable (or number) to use as is: not a symbol macro, whose
+   expansion would be evaluated again at every use."
+  (or (numberp v)
+      (and (symbolp v) v (not (keywordp v)) (not (eq v t))
+           (not (nth-value 1 (lookup-symbol-macro v))))))
+
+(defun %incf-arith-delta-p (form)
+  "True when FORM is an integer arithmetic tree: numbers, variables, and + - * (two operands), 1+ and 1-.
+   Evaluating it has no effect, so (INCF N FORM) can read it after N and compute N + FORM as one tree (the
+   typed paths then keep the sum in an int64 where a temporary for FORM boxed it)."
+  (cond ((numberp form) t)
+        ((symbolp form) (and form (%incf-plain-variable-p form)))
+        ((and (consp form) (symbolp (car form)) (not (local-function-entry (car form)))
+              (not (macrolet-shadowed-p (car form))))
+         (case (car form)
+           ((+ - *) (and (= (length form) 3) (%incf-arith-delta-p (cadr form)) (%incf-arith-delta-p (caddr form))))
+           ((1+ 1-) (and (= (length form) 2) (%incf-arith-delta-p (cadr form))))
+           (t nil)))
+        (t nil)))
+
+(defun %incf-pure-delta-p (form)
+  (cond ((atom form) (or (not (symbolp form)) (null form)
+                         (not (nth-value 1 (lookup-symbol-macro form)))))
+        ((eq (car form) 'quote) t)
+        ((eq (car form) 'the) (and (consp (cdr form)) (consp (cddr form))
+                                   (%incf-pure-delta-p (caddr form))))
+        ((and (symbolp (car form)) (member (car form) +incf-pure-delta-heads+)
+              (not (local-function-entry (car form))))
+         (every #'%incf-pure-delta-p (cdr form)))
+        (t nil)))
+
+(defun %incf-elide-aref-temps (place temps vals setter getter delta)
+  "TEMPS VALS SETTER GETTER of an AREF place with the temporaries that hold a plain
+   variable or number replaced by it, when DELTA cannot assign (see above). The
+   other temporaries stay, in their order."
+  (if (and (consp place) (eq (car place) 'aref)
+           (not (local-function-entry 'aref))
+           (%incf-pure-delta-p delta))
+      (let ((keep-temps '()) (keep-vals '()) (alist '()))
+        (loop for tm in temps for v in vals
+              do (if (%incf-plain-variable-p v)
+                     (push (cons tm v) alist)
+                     (progn (push tm keep-temps) (push v keep-vals))))
+        (values (nreverse keep-temps) (nreverse keep-vals)
+                (sublis alist setter) (sublis alist getter)))
+      (values temps vals setter getter)))
+
+(defun %ranged-int-type-p (ty)
+  "True when TY is an integer type whose every value is a fixnum."
+  (or (and (consp ty) (member (car ty) '(unsigned-byte signed-byte))
+           (consp (cdr ty)) (integerp (cadr ty)) (null (cddr ty))
+           (<= 1 (cadr ty) 62))
+      (and (consp ty) (eq (car ty) 'integer) (= (length ty) 3)
+           (typep (cadr ty) 'fixnum) (typep (caddr ty) 'fixnum))
+      (and (consp ty) (eq (car ty) 'mod) (consp (cdr ty)) (typep (cadr ty) 'fixnum))))
+
+(defun %ranged-slot-setter-p (setter stores)
+  "True for the setter of a structure accessor whose slot is declared a bounded integer type other
+   than FIXNUM: (PROGN (%CHECK-SLOT-TYPE S 'TYPE ...) (%STRUCT-SET OBJ IDX S 'STRUCT)) with S the one
+   store variable."
+  (and (consp setter) (eq (car setter) 'progn) (= (length setter) 3)
+       (null (cdr stores))
+       (let ((chk (second setter)) (set (third setter)) (v (car stores)))
+         (and (consp chk) (eq (car chk) '%check-slot-type) (= (length chk) 5)
+              (eq (second chk) v)
+              (consp (third chk)) (eq (car (third chk)) 'quote)
+              (%ranged-int-type-p (cadr (third chk)))
+              (consp set) (eq (car set) '%struct-set) (= (length set) 5)
+              (integerp (third set))
+              (eq (fourth set) v)))))
+
 (defun %incf-expansion (form op tmp-name)
   "The expansion of INCF (OP +) or DECF (OP -) FORM."
   (%check-macro-arity form 1 2)
@@ -2195,6 +2365,8 @@ quietly took every typed slot back off the raw path."
          (getter (fifth exp))
          (literal (numberp delta))
          (delta-tmp (gensym tmp-name)))
+    (multiple-value-setq (temps vals setter getter)
+      (%incf-elide-aref-temps place temps vals setter getter delta))
     ;; (INCF (GETHASH KEY TABLE [DEF]) DELTA): one call that finds the entry once. KEY, TABLE,
     ;; DEF and DELTA are evaluated in this order, before the table is read, as in the general
     ;; expansion below.
@@ -2204,11 +2376,36 @@ quietly took every typed slot back off the raw path."
       (return-from %incf-expansion
         `(,(if (eq op '+) '%gethash-incf '%gethash-decf)
           ,(second place) ,(third place) ,(if (fourth place) (fourth place) nil) ,delta)))
+    ;; (INCF (AREF A I ...) DELTA) where A and the subscripts are plain variables or numbers: no
+    ;; temporaries. The general expansion below binds A and I to fresh variables, which hides the
+    ;; declared type of the array from the typed AREF paths: (incf (aref a i) (* (aref b i) x)) on
+    ;; DOUBLE-FLOAT arrays was 30 ns an element, 40 times the SETF form, which keeps the array
+    ;; variable. The old value is read before the delta here and after it in the general expansion,
+    ;; so this is only for a delta that cannot store into the element: a call in it might.
+    (when (and (consp place) (eq (car place) 'aref) (cdr place)
+               (%incf-pure-delta-p delta)
+               (not (local-function-entry 'aref))
+               (not (macrolet-shadowed-p 'aref))
+               (every (lambda (f) (or (numberp f)
+                                      (and (symbolp f) f (not (keywordp f))
+                                           (not (%symbol-macro-name-p f)))))
+                      (cdr place)))
+      (return-from %incf-expansion
+        `(%aref-set ,@(cdr place) (,op (aref ,@(cdr place)) ,delta))))
     ;; INCF / DECF of a structure slot declared FIXNUM: one primitive reads, adds, checks that the
     ;; result is still a fixnum and stores, on the raw slot, instead of boxing the sum for a
     ;; separate check and store. The setter is the one the accessor's SETF expansion made.
     (let ((m (%struct-incf-match setter stores)))
       (when m
+        ;; The object and the delta plain variables or numbers: no temporaries, so the form is the
+        ;; primitive itself (a statement then calls its void entry).
+        (when (and (every (function %incf-plain-variable-p) vals)
+                   (%incf-plain-variable-p delta)
+                   (null (cdr temps)))
+          (return-from %incf-expansion
+            `(,(if (eq op '+) '%struct-incf '%struct-decf)
+              ,(sublis (mapcar (function cons) temps vals) (first m)) ,(second m) ,delta
+              (quote ,(third m)) (quote ,(fourth m)))))
         (return-from %incf-expansion
           `(let* (,@(mapcar #'list temps vals)
                   ,@(unless literal `((,delta-tmp ,delta))))
@@ -2217,7 +2414,7 @@ quietly took every typed slot back off the raw path."
               (quote ,(third m)) (quote ,(fourth m)))))))
     (if (and (symbolp place) (null temps)
              (equal setter `(setq ,place ,(car stores))))
-        (if literal
+        (if (or literal (%incf-arith-delta-p delta))
             `(setq ,place (,op ,place ,delta))
             `(let ((,delta-tmp ,delta))
                ,@(%typed-delta-declaration delta delta-tmp)
@@ -2231,17 +2428,23 @@ quietly took every typed slot back off the raw path."
                               (and (consp place) (member (car place) '(getf ldb mask-field))))
                           `(progn ,setter ,(car stores))
                           setter))
-              (extra (mapcar (lambda (s) (list s nil)) (cdr stores))))
+              (extra (mapcar (lambda (s) (list s nil)) (cdr stores)))
+              ;; A bounded-integer slot: the sum is held as a raw int64, the overflow check of the typed
+              ;; add and the slot check make the range test.
+              (ranged-decl (when (%ranged-slot-setter-p setter stores)
+                             `((declare (type fixnum ,(car stores)))))))
           (if literal
               `(let* (,@(mapcar #'list temps vals)
                       (,(car stores) (,op ,getter ,delta))
                       ,@extra)
+                 ,@ranged-decl
                  ,result)
               `(let* (,@(mapcar #'list temps vals)
                       (,delta-tmp ,delta)
                       (,(car stores) (,op ,getter ,delta-tmp))
                       ,@extra)
                  ,@(%typed-delta-declaration delta delta-tmp)
+                 ,@ranged-decl
                  ,result))))))
 
 ;;; --- incf ---
@@ -2466,6 +2669,27 @@ quietly took every typed slot back off the raw path."
       (walk x)
       t)))
 
+(defun %find-induction-decl (x)
+  "The first (%INDUCTION ...) declaration in the expansion X, or NIL."
+  (cond ((atom x) nil)
+        ((eq (car x) (quote quote)) nil)
+        ((and (symbolp (car x)) (string= (symbol-name (car x)) "%INDUCTION")) x)
+        (t (or (%find-induction-decl (car x)) (%find-induction-decl (cdr x))))))
+
+(defun %do-fixnum-limit-version (form exp)
+  "EXP, the expansion of the DO FORM, wrapped as (%INDUCTION-LIMIT-VERSION N EXP) when its counting variable's limit N is
+   a variable that is not one of the DO's own: the compiler (COMPILE-INDUCTION-LIMIT-VERSION) then makes a copy in which
+   N is a fixnum, entered when N is one at run time, unless it knows N already."
+  (let* ((decl (%find-induction-decl exp))
+         (lim (and decl (consp (cdr decl)) (consp (cddr decl)) (consp (cdddr decl)) (fourth decl))))
+    (if (and lim (symbolp lim) (not (eq lim t)) (not (keywordp lim))
+             (not (member lim (mapcar (lambda (vc) (if (consp vc) (car vc) vc)) (cadr form)) :test #'eq))
+             (%form-size-within-p (cdddr form) 400))
+        `(%induction-limit-version ,lim ,exp)
+        exp)))
+
+(setf (gethash '%induction-limit-version *macros*) (lambda (form) (third form)))
+
 (setf (gethash 'do *macros*)
       (lambda (form)
         (%check-do-var-specs form)
@@ -2473,7 +2697,7 @@ quietly took every typed slot back off the raw path."
         ;; test goes only for one sign of V. The compiler picks the copy by
         ;; V's sign (%INDUCTION-VERSION); the other copy does not count.
         (multiple-value-bind (exp vdelta) (%expand-do form t)
-          (cond ((null vdelta) exp)
+          (cond ((null vdelta) (%do-fixnum-limit-version form exp))
                 ((%form-size-within-p (cdddr form) 400)
                  `(%induction-version ,(car vdelta) ,(cdr vdelta) ,exp
                                       ,(%expand-do form nil)))
@@ -2630,15 +2854,16 @@ quietly took every typed slot back off the raw path."
                     (go ,loop-tag)))))))))
 
 ;;; --- dolist ---
-(defun %check-iteration-clause (form min max)
+(defun %check-iteration-clause (form min max &optional (second-name nil))
   "Signal a PROGRAM-ERROR unless the (var count-or-list [result]) clause of the DOLIST / DOTIMES FORM is a
-   list of MIN to MAX elements whose first is a symbol."
+   list of MIN to MAX elements whose first is a symbol. SECOND-NAME names the second element in the message
+   (DO-SYMBOLS and the like pass \"package\")."
   (let ((clause (cadr form)))
     (unless (and (consp clause) (symbolp (car clause)) (listp (cdr clause))
                  (<= min (length clause) max))
       (error 'program-error
              :format-control "~S: malformed iteration clause ~S (expected (var ~A [result]))"
-             :format-arguments (list (car form) clause (if (eq (car form) 'dolist) "list-form" "count-form"))))))
+             :format-arguments (list (car form) clause (or second-name (if (eq (car form) 'dolist) "list-form" "count-form")))))))
 
 (defun %check-do-var-specs (form)
   "Signal a PROGRAM-ERROR for a DO / DO* variable spec that is not VAR or (VAR [INIT [STEP]])."
@@ -2737,6 +2962,7 @@ quietly took every typed slot back off the raw path."
 
 (defun %mentions-double-literal-p (x)
   (cond ((typep x 'double-float) t)
+        ((and (consp x) (eq (car x) (quote quote))) nil) ; a constant may be circular
         ((consp x) (or (%mentions-double-literal-p (car x)) (%mentions-double-literal-p (cdr x))))
         (t nil)))
 
@@ -2854,6 +3080,9 @@ quietly took every typed slot back off the raw path."
                (body (cdddr form))
                (primary-var (gensym "MVP"))
                (split (or (%mv-split-values vars value-form body)
+                          (%mv-split-branches vars value-form body)
+                          (%mv-split-macro vars value-form body)
+                          (%mv-split-inline vars value-form body)
                           (%mv-split-floor vars value-form body)
                           (%mv-split-floor-forms vars value-form body)
                           (%mv-split-float-round vars value-form body)
@@ -2937,6 +3166,66 @@ quietly took every typed slot back off the raw path."
                       when (consp x) collect (list tm x))
            ,inner)))))
 
+(defun %mv-split-inline-decls-p (decls params)
+  "True when the declarations DECLS of an inline function's expansion can stand around the body of a
+   MULTIPLE-VALUE-BIND at the call: they say nothing about a name other than PARAMS, and do not lower
+   safety."
+  (every (lambda (d)
+           (every (lambda (spec)
+                    (and (consp spec)
+                         (case (car spec)
+                           (optimize (notany (lambda (q)
+                                               (and (consp q) (eq (car q) 'safety) (eql (cadr q) 0)))
+                                             (cdr spec)))
+                           ((special inline notinline ftype declaration) nil)
+                           (type (every (lambda (n) (member n params)) (cddr spec)))
+                           (t (every (lambda (n) (member n params)) (cdr spec))))))
+                  (cdr d)))
+         decls))
+
+(defun %mv-split-inline (vars value-form body)
+  "(MULTIPLE-VALUE-BIND VARS (F ARGS...) BODY...) with F an INLINE function whose expansion is
+   (LET PARAMS (BLOCK F (VALUES X...))): the LET with the VALUES bound by VARS in its scope, which
+   %MV-SPLIT-VALUES then turns into LETs (no values are captured and read back, and a variable bound
+   from a typed parameter keeps its type). Not when BODY mentions one of the parameter names other than
+   as one of VARS (the LET would capture it), or the block is returned from."
+  (when (and (consp value-form) (symbolp (car value-form)) (car value-form)
+             (consp vars)
+             (every (lambda (v) (and (symbolp v) v (not (keywordp v)))) vars)
+             (not (%op-shadowed-p (car value-form)))
+             (not (special-operator-p (car value-form)))
+             (not (find-macro-expander (car value-form)))
+             (not (member (car value-form) '(values))))
+    (let ((e (ignore-errors (maybe-expand-inline (car value-form) value-form))))
+      ;; A body too large to substitute everywhere is substituted where the DEFUN being compiled has the
+      ;; budget for it; an analysis walk expands before that is known, so its answer must not be kept.
+      (when (and (null e) (null *large-inline-cell*) (gethash (car value-form) *inline-defs*))
+        (setf *expansion-unreusable* t))
+      (when (and (consp e) (eq (car e) 'let) (consp (cdr e)) (listp (cadr e))
+                 (every (lambda (b) (or (symbolp b) (and (consp b) (symbolp (car b))))) (cadr e)))
+        (let* ((inner (cddr e))
+               (decls (loop while (and (consp (car inner)) (eq (caar inner) 'declare)) collect (pop inner)))
+               (tail (and inner (null (cdr inner)) (car inner)))
+               (blk (and (consp tail) (eq (car tail) 'block) (consp (cdr tail)) (symbolp (cadr tail))
+                         (consp (cddr tail)) (null (cdddr tail))))
+               (vals (if blk (caddr tail) tail))
+               (params (mapcar (lambda (b) (if (consp b) (car b) b)) (cadr e))))
+          (when (and (consp vals) (member (car vals) '(values let let*)) (listp (cdr vals)) (null (cdr (last vals)))
+                     (not (and (member (car vals) '(let let*)) (%op-shadowed-p (car vals))))
+                     (or (null blk) (not (%may-exit-block-p (cadr tail) (list vals))))
+                     (%mv-split-inline-decls-p decls params)
+                     (notany (lambda (p) (and (not (member p vars)) (%tree-mentions-p body (list p)))) params)
+                     (notany (lambda (p) (and (not (member p vars)) (member p (cdr vars)))) params)
+                     ;; A macro or symbol macro in BODY can name a parameter without showing it,
+                     ;; and a special parameter is visible to whatever BODY calls.
+                     (notany (lambda (p)
+                               (and (not (member p vars))
+                                    (or (special-var-p p) (%let-subst-hidden-reads-p body))))
+                             params))
+            (setf *expansion-unreusable* t)
+            `(let ,(cadr e) ,@decls
+               (multiple-value-bind ,vars ,vals ,@body))))))))
+
 (defun %mv-split-values (vars value-form body)
   "(MULTIPLE-VALUE-BIND (A B C) (VALUES X Y) BODY...) as the LETs it means: X and Y evaluated in
    order, then A bound to the first, B to the second and C to NIL. No values are captured and read
@@ -2957,6 +3246,225 @@ quietly took every typed slot back off the raw path."
                        for i from 0
                        collect (list v (nth i temps))))
            ,@body)))))
+
+;;; (MULTIPLE-VALUE-BIND (A B C D) (COND (T1 (VALUES ...)) (T (VALUES ...))) BODY...): the branches that
+;;; end in VALUES store into temporaries in place of returning the values, and the variables are bound
+;;; from the temporaries. The values are not captured and read back (about 25 ns whatever the count).
+
+(defun %mvb-type-default (ty)
+  "A value of type TY to start a temporary at, or :NONE for a type this does not know."
+  (cond ((member ty '(fixnum integer bit)) 0)
+        ((eq ty 'double-float) 0d0)
+        ((eq ty 'single-float) 0f0)
+        ((and (consp ty) (member (car ty) '(unsigned-byte signed-byte mod))) 0)
+        ((and (consp ty) (eq (car ty) 'integer) (consp (cdr ty)) (integerp (cadr ty))
+              (consp (cddr ty)) (integerp (caddr ty)))
+         (if (<= (cadr ty) 0 (caddr ty)) 0 (cadr ty)))
+        (t :none)))
+
+(defun %mvb-declared-types (vars body)
+  "An alist (VAR . TYPE) from the DECLARE forms leading BODY."
+  (let ((alist '()))
+    (dolist (f body)
+      (unless (and (consp f) (eq (car f) 'declare)) (return))
+      (dolist (spec (cdr f))
+        (when (and (consp spec) (consp (cdr spec)))
+          (cond ((eq (car spec) 'type)
+                 (dolist (v (cddr spec))
+                   (when (member v vars) (push (cons v (cadr spec)) alist))))
+                ((member (car spec) '(fixnum double-float single-float integer bit))
+                 (dolist (v (cdr spec))
+                   (when (member v vars) (push (cons v (car spec)) alist))))))))
+    alist))
+
+(defvar *mvb-tail-hits* 0)
+
+;;; Which temporaries of a MULTIPLE-VALUE-BIND split are always assigned an integer in [0, 2^64): every
+;;; VALUES argument that reaches one is a u64 word expression (%U64-WORD-OPERAND-P), or a variable an
+;;; enclosing LET / LET* of the tail binds to one and no form of its body assigns. *MVB-WORD-FLAGS* is a
+;;; list parallel to the temporaries (T while every assignment so far is such a word); *MVB-WORD-VARS*
+;;; holds the names known to hold one.
+(defvar *mvb-word-flags* nil)
+(defvar *mvb-word-vars* nil)
+
+(defun %mvb-word-form-p (form)
+  (or (and (symbolp form) form (member form *mvb-word-vars*) t)
+      (and (consp form) (ignore-errors (%u64-word-operand-p form)) t)))
+
+(defun %mvb-let-word-vars (op bindings body)
+  "The names *MVB-WORD-VARS* holds after the BINDINGS of a LET or LET* of BODY: those whose init is a u64
+   word, that are not special and that neither BODY nor an init form of the bindings assigns, on top of
+   the earlier ones a binding of the same name does not hide."
+  (let ((known *mvb-word-vars*) (cands '())
+        (declared-special
+          (loop for f in body
+                while (and (consp f) (eq (car f) 'declare))
+                append (loop for spec in (cdr f)
+                             when (and (consp spec) (eq (car spec) 'special))
+                               append (cdr spec)))))
+    (dolist (b bindings)
+      (when (and (consp b) (symbolp (car b)) (car b) (consp (cdr b)) (null (cddr b)))
+        (let* ((v (car b))
+               (word (let ((*mvb-word-vars* (if (eq op 'let) *mvb-word-vars* known)))
+                       (%mvb-word-form-p (cadr b)))))
+          (setf known (remove v known))
+          (setf cands (remove v cands))
+          (when word (push v cands) (push v known)))))
+    (when cands
+      (let* ((forms (append (loop for b in bindings
+                                  when (and (consp b) (consp (cdr b))) collect (cadr b))
+                            body))
+             ;; A failed analysis says nothing about any of them.
+             (mutated (handler-case
+                          (find-mutated-and-captured-vars forms (mapcar (function var-name) cands))
+                        (error () (mapcar (function var-name) cands)))))
+        (setf known (remove-if (lambda (v) (and (member v cands)
+                                                (or (special-var-p v)
+                                                    (member v declared-special)
+                                                    (member (var-name v) mutated :test (function string=)))))
+                               known))))
+    known))
+
+(defun %mvb-tail-body (forms temps)
+  "FORMS (a body: leading declarations, then forms) with its last form a tail; and whether every path
+   through it sets all of TEMPS."
+  (let ((decls (loop while (and (consp (car forms)) (eq (caar forms) 'declare)) collect (pop forms))))
+    (if (null forms)
+        (values (append decls nil) nil)
+        (multiple-value-bind (last complete) (%mvb-tail (car (last forms)) temps)
+          (values (append decls (butlast forms) (list last)) complete)))))
+
+(defun %mvb-tail (form temps)
+  "FORM, a form whose values are the values of the MULTIPLE-VALUE-BIND, rewritten to store them into
+   TEMPS (in statement position); and whether every path through it sets all of TEMPS."
+  (let ((n (length temps))
+        (op (and (consp form) (symbolp (car form)) (car form))))
+    (flet ((leaf ()
+             (setf *mvb-word-flags* (mapcar (lambda (fl) (declare (ignore fl)) nil) *mvb-word-flags*))
+             (cond ((null form) (values nil nil))
+                   ((atom form) (values `(setq ,(car temps) ,form) (= n 1)))
+                   (t (values `(multiple-value-setq ,temps ,form) t)))))
+      (if (or (null op) (%op-shadowed-p op) (not (listp (cdr form))) (cdr (last form)))
+          (leaf)
+          (case op
+            (values
+             (incf *mvb-tail-hits*)
+             (let* ((forms (cdr form)) (k (length forms)))
+               (setf *mvb-word-flags*
+                     (loop for fl in *mvb-word-flags* for i from 0
+                           collect (and fl (< i k) (%mvb-word-form-p (nth i forms)))))
+               (cond ((= k 0) (values nil nil))
+                     (t (let ((assigned (mapcar (lambda (f)
+                                                  ;; a variable known to hold a u64 word, said as the word
+                                                  ;; the 64-bit lane reads without boxing it
+                                                  (if (and (symbolp f) f (member f *mvb-word-vars*))
+                                                      `(logand ,f #xFFFFFFFFFFFFFFFF)
+                                                      f))
+                                                (subseq forms 0 (min k n))))
+                              (extra (nthcdr n forms)))
+                          (values `(progn (setq ,@(loop for tm in temps for f in assigned append (list tm f)))
+                                          ,@extra)
+                                  (>= k n)))))))
+            (progn
+             (if (cdr form)
+                 (multiple-value-bind (last complete) (%mvb-tail (car (last form)) temps)
+                   (values `(progn ,@(butlast (cdr form)) ,last) complete))
+                 (values nil nil)))
+            (if
+             (if (and (consp (cdr form)) (consp (cddr form)) (null (cddddr form)))
+                 (multiple-value-bind (a ca) (%mvb-tail (caddr form) temps)
+                   (if (cdddr form)
+                       (multiple-value-bind (b cb) (%mvb-tail (cadddr form) temps)
+                         (values `(if ,(cadr form) ,a ,b) (and ca cb)))
+                       (values `(if ,(cadr form) ,a) nil)))
+                 (leaf)))
+            ((when unless)
+             (if (consp (cdr form))
+                 (multiple-value-bind (body complete) (%mvb-tail-body (cddr form) temps)
+                   (declare (ignore complete))
+                   (values `(,op ,(cadr form) ,@body) nil))
+                 (leaf)))
+            (cond
+             (if (every (lambda (c) (and (consp c) (listp (cdr c)) (null (cdr (last c))))) (cdr form))
+                 (let ((complete t) (clauses '()))
+                   (dolist (c (cdr form))
+                     (if (null (cdr c))
+                         (progn (push `((setq ,(car temps) ,(car c))) clauses) (setq complete nil))
+                         (multiple-value-bind (body cc) (%mvb-tail-body (cdr c) temps)
+                           (push `(,(car c) ,@body) clauses)
+                           (unless cc (setq complete nil)))))
+                   (setq clauses (nreverse clauses))
+                   (unless (and (cdr form) (eq (car (car (last (cdr form)))) t)) (setq complete nil))
+                   (values `(cond ,@clauses) complete))
+                 (leaf)))
+            ((case ecase typecase etypecase)
+             (if (and (consp (cdr form))
+                      (every (lambda (c) (and (consp c) (listp (cdr c)) (null (cdr (last c))))) (cddr form)))
+                 (let ((complete t) (clauses '()))
+                   (dolist (c (cddr form))
+                     (multiple-value-bind (body cc) (%mvb-tail-body (cdr c) temps)
+                       (push `(,(car c) ,@body) clauses)
+                       (unless cc (setq complete nil))))
+                   (setq clauses (nreverse clauses))
+                   (when (member op '(case typecase))
+                     (let ((lastc (car (last (cddr form)))))
+                       (unless (and lastc (member (car lastc) '(t otherwise))) (setq complete nil))))
+                   (values `(,op ,(cadr form) ,@clauses) complete))
+                 (leaf)))
+            ((let let*)
+             (if (and (consp (cdr form)) (listp (cadr form)))
+                 (multiple-value-bind (body complete)
+                     (let ((*mvb-word-vars* (%mvb-let-word-vars op (cadr form) (cddr form))))
+                       (%mvb-tail-body (cddr form) temps))
+                   (values `(,op ,(cadr form) ,@body) complete))
+                 (leaf)))
+            (t (leaf)))))))
+
+(defun %mv-split-branches (vars value-form body)
+  "(MULTIPLE-VALUE-BIND VARS (COND ... (VALUES ...)) BODY...), or the same over IF, PROGN, LET, WHEN,
+   UNLESS and CASE, as the form with each tail that is a VALUES storing into temporaries and VARS
+   bound from them. A tail that is another form stores its values with MULTIPLE-VALUE-SETQ. A
+   temporary takes the declared type of its variable when every path sets every one."
+  (when (and (consp value-form) (symbolp (car value-form))
+             (member (car value-form) '(cond if progn let let* when unless case ecase typecase etypecase))
+             (not (%op-shadowed-p (car value-form)))
+             (consp vars) (consp (cdr vars))
+             (every (lambda (v) (and (symbolp v) v (not (keywordp v)))) vars)
+             (= (length vars) (length (remove-duplicates vars)))
+             (not (%op-shadowed-p 'values))
+             (not (%op-shadowed-p 'setq))
+             (not (%op-shadowed-p 'multiple-value-setq)))
+    (let* ((temps (mapcar (lambda (v) (declare (ignore v)) (gensym "MVB")) vars))
+           (*mvb-tail-hits* 0)
+           (*mvb-word-flags* (mapcar (lambda (v) (declare (ignore v)) t) vars))
+           (*mvb-word-vars* nil))
+      (multiple-value-bind (form complete) (%mvb-tail value-form temps)
+        (when (> *mvb-tail-hits* 0)
+          (setf *expansion-unreusable* t)
+          (let* ((types (%mvb-declared-types vars body))
+                 (typed (and complete
+                             (loop for v in vars
+                                   always (let ((ty (cdr (assoc v types))))
+                                            (and ty (not (eq (%mvb-type-default ty) :none)))))))
+                 ;; A temporary that only ever takes a u64 word, for a variable declared nothing, is a raw
+                 ;; word slot of its own: no bignum is made to carry the value from the tail to the variable.
+                 (words (and complete (not typed) (not *cross-compiling*)
+                             (loop for v in vars for fl in *mvb-word-flags*
+                                   collect (and fl (null (assoc v types))))))
+                 (bindings (loop for tm in temps for v in vars for w in (or words (mapcar (lambda (v) (declare (ignore v)) nil) vars))
+                                 collect (list tm (cond (typed (%mvb-type-default (cdr (assoc v types))))
+                                                        (w 0)
+                                                        (t nil))))))
+            `(let ,bindings
+               ,@(cond (typed
+                        `((declare ,@(loop for tm in temps for v in vars
+                                           collect `(type ,(cdr (assoc v types)) ,tm)))))
+                       ((some #'identity words)
+                        `((declare (type (unsigned-byte 64)
+                                         ,@(loop for tm in temps for w in words when w collect tm))))))
+               ,form
+               (let ,(loop for v in vars for tm in temps collect (list v tm))
+                 ,@body))))))))
 
 (defun %mv-split-gethash (vars value-form body)
   "(MULTIPLE-VALUE-BIND (V P) (GETHASH K H [D]) BODY...) as one lookup that
@@ -3103,14 +3611,15 @@ quietly took every typed slot back off the raw path."
 ;;; hit the same symbol the macro is keyed on) and because host SBCL has no DOTCL
 ;;; package during cross-compile (find-package returns nil -> harmless fallback).
 ;;;
-;;; First-cut grammar (await may appear in these positions only):
-;;;   - a statement in an implicit/explicit progn
-;;;   - the top-level init of a let* binding:  (let* ((v (dotcl:await E))) ...)
-;;; (await E) requires E itself synchronous (no nested await: use let*).
-;;; let with an await binding is rejected (use let*). Forms that contain await in
-;;; any other position (if/cond branches, function-argument position, lambda body)
-;;; are rejected with an error; restructure with let*. Out of scope for this cut:
-;;; special-variable bindings, handler-case/unwind-protect, and multiple values
+;;; Await may appear in a progn, a let* / let binding, an IF (and so WHEN, UNLESS,
+;;; COND, CASE, AND, OR), a SETQ, an argument of a function call, THE, the form of
+;;; MULTIPLE-VALUE-BIND, HANDLER-CASE / HANDLER-BIND / UNWIND-PROTECT / RESTART-CASE,
+;;; and in a BLOCK or TAGBODY, so DOTIMES, DOLIST, DO and LOOP work. (await E)
+;;; requires E itself synchronous (no nested await: use let*). A form with an await in
+;;; any other position (a lambda body, a special form not listed) is rejected with an
+;;; error. A RETURN-FROM or GO cannot leave a HANDLER-CASE, UNWIND-PROTECT,
+;;; HANDLER-BIND or RESTART-CASE that has an await in it, because its body runs as a
+;;; task of its own. Out of scope: special-variable bindings, and multiple values
 ;;; spanning an await (the continuation runs on a thread-pool thread).
 
 (defun %async-bind-sym ()
@@ -3151,6 +3660,38 @@ quietly took every typed slot back off the raw path."
         ((eq (car form) (%async-await-sym)) t)
         (t (some #'%async-contains-await-p form))))
 
+;;; Loops. A BLOCK or TAGBODY with an await in it is rewritten as continuation
+;;; functions, so a RETURN-FROM or GO that reaches it from inside, await or not, must
+;;; call the continuation rather than leave by a non-local exit that no longer exists.
+;;; These two lists name the blocks (name . continuation variable) and tags (tag .
+;;; local function) that were rewritten, innermost first, for the extent of the
+;;; rewriting of their bodies.
+(defvar *async-blocks* nil)
+(defvar *async-tags* nil)
+
+(defun %async-transfer-p (form)
+  "True if FORM is a RETURN-FROM / RETURN / GO to a block or tag rewritten as
+   continuations."
+  (and (consp form)
+       (cond ((eq (car form) 'return-from)
+              (and (consp (cdr form)) (assoc (cadr form) *async-blocks*) t))
+             ((eq (car form) 'return) (and (assoc nil *async-blocks*) t))
+             ((eq (car form) 'go)
+              (and (consp (cdr form)) (assoc (cadr form) *async-tags* :test #'eql) t))
+             (t nil))))
+
+(defun %async-needs-cps-p (form)
+  "True if FORM contains an await, or a transfer to an enclosing rewritten block or
+   tagbody: either way it cannot run as ordinary synchronous code."
+  (cond ((atom form) nil)
+        ((eq (car form) 'quote) nil)
+        ((eq (car form) (%async-async-sym)) nil)
+        ((eq (car form) (%async-await-sym)) t)
+        ((%async-transfer-p form) t)
+        (t (loop for tail = form then (cdr tail)
+                 while (consp tail)
+                 thereis (%async-needs-cps-p (car tail))))))
+
 (defun %async-await-form-p (form)
   (and (consp form) (eq (car form) (%async-await-sym))))
 
@@ -3159,6 +3700,176 @@ quietly took every typed slot back off the raw path."
   (cond ((symbolp b) (values b nil))
         ((null (cdr b)) (values (car b) nil))
         (t (values (car b) (cadr b)))))
+
+(defun %async-var (k)
+  "K itself when it is a symbol, so a continuation used in several branches is
+   named once rather than copied into each."
+  (if (symbolp k) k (gensym "K")))
+
+(defun %async-wrap-k (kv k body)
+  "BODY with the continuation form K bound to the variable KV, unless K is KV."
+  (if (eq kv k) body `(let ((,kv ,k)) ,body)))
+
+(defun %async-simple-arg-p (form)
+  "True for an argument that needs no temporary: a constant."
+  (or (and (atom form) (not (symbolp form)))
+      (keywordp form) (eq form t) (null form)
+      (and (consp form) (member (car form) '(quote function)))))
+
+(defun %async-cps-call (form k)
+  "CPS (f a1 ... an) where an argument contains await: evaluate the arguments in
+   order into temporaries, then call."
+  (let* ((temps nil)
+         (args (mapcar (lambda (a)
+                         (if (%async-simple-arg-p a)
+                             a
+                             (let ((tmp (gensym "ARG")))
+                               (push (list tmp a) temps)
+                               tmp)))
+                       (cdr form))))
+    (%async-cps `(let* ,(nreverse temps) (,(car form) ,@args)) k)))
+
+(defun %async-cps-if (test then else k)
+  (let* ((kv (%async-var k))
+         (branches
+           (lambda (tform)
+             `(if ,tform
+                  ,(%async-cps then kv)
+                  ,(%async-cps else kv)))))
+    (%async-wrap-k
+     kv k
+     (if (%async-needs-cps-p test)
+         (let ((tv (gensym "TEST")) (ig (gensym "IG")))
+           (%async-cps test `(lambda (,tv &rest ,ig)
+                               (declare (ignore ,ig))
+                               ,(funcall branches tv))))
+         (funcall branches test)))))
+
+(defun %async-cps-setq (pairs k)
+  (cond ((null pairs) `(funcall ,k nil))
+        ((cddr pairs)
+         (%async-cps `(progn ,@(loop for (var val) on pairs by #'cddr
+                                     collect `(setq ,var ,val)))
+                     k))
+        (t (let ((tmp (gensym "SET")))
+             (%async-cps `(let* ((,tmp ,(cadr pairs))) (setq ,(car pairs) ,tmp)) k)))))
+
+(defun %async-cps-block (name body k)
+  (let ((kv (%async-var k)))
+    (%async-wrap-k kv k
+                   (let ((*async-blocks* (acons name kv *async-blocks*)))
+                     (%async-cps-seq body kv)))))
+
+(defun %async-cps-return-from (name value k)
+  (declare (ignore k))
+  (let ((target (assoc name *async-blocks*)))
+    (if target
+        (%async-cps value (cdr target))
+        (error "ASYNC: RETURN-FROM ~S leaves the async form" name))))
+
+(defun %async-tagbody-segments (items)
+  "Split the body of a TAGBODY into (tag . forms) segments; the first has tag NIL."
+  (let ((segments (list (list nil))))
+    (dolist (item items)
+      (if (consp item)
+          (push item (cdr (car segments)))
+          (push (list item) segments)))
+    (mapcar (lambda (s) (cons (car s) (reverse (cdr s)))) (reverse segments))))
+
+(defun %async-cps-tagbody (items k)
+  "A TAGBODY with an await in it: each stretch between tags becomes a local function
+   that runs its forms and then calls the next, and (go tag) calls the stretch's
+   function. The value of the TAGBODY is NIL, passed to K at the end."
+  (let* ((kv (%async-var k))
+         (count (gensym "GO-COUNT"))
+         (segments (%async-tagbody-segments items))
+         (names (mapcar (lambda (s) (declare (ignore s)) (gensym "TAGBODY-SEG")) segments))
+         (*async-tags* (append (loop for s in segments
+                                     for n in names
+                                     when (car s) collect (list* (car s) n count))
+                               *async-tags*)))
+    (%async-wrap-k
+     kv k
+     `(let ((,count 0)) (labels ,(loop for s in segments
+                     for (n next) on names
+                     collect (let ((ig (gensym "IG")))
+                               `(,n ()
+                                    ,(%async-cps-seq
+                                      (cdr s)
+                                      (if next
+                                          `(lambda (&rest ,ig)
+                                             (declare (ignore ,ig))
+                                             (,next))
+                                          `(lambda (&rest ,ig)
+                                             (declare (ignore ,ig))
+                                             (funcall ,kv nil)))))))
+        (,(first names)))))))
+
+(defun %async-bounce-form (call)
+  "CALL, run on a fresh stack: through an already completed task, whose
+   continuation %ASYNC-BIND hands to the thread pool."
+  (let ((ig (gensym "IG")))
+    `(,(%async-bind-sym)
+      (,(or (find-symbol "STATIC" "DOTNET") (intern "STATIC" "DOTNET"))
+       "System.Threading.Tasks.Task" "CompletedTask")
+      (lambda (,ig) (declare (ignore ,ig)) ,call))))
+
+(defun %async-cps-go (tag)
+  "Call the stretch TAG names. A loop that never actually waits would grow the stack
+   by a call per iteration, so every 256th jump goes through a task instead."
+  (let ((target (assoc tag *async-tags* :test #'eql)))
+    (if target
+        (destructuring-bind (name . count) (cdr target)
+          `(if (< (setq ,count (1+ ,count)) 256)
+               (,name)
+               (progn (setq ,count 0)
+                      ,(%async-bounce-form `(,name)))))
+        (error "ASYNC: GO ~S leaves the async form" tag))))
+
+(defun %async-cps-the (type value k)
+  (let ((tmp (gensym "THE")))
+    (%async-cps `(let* ((,tmp ,value)) (the ,type ,tmp)) k)))
+
+(defun %async-cps-mv-call (fn forms k)
+  "(multiple-value-call #'(lambda ...) forms...), what MULTIPLE-VALUE-BIND expands
+   to, with an await in the lambda's body: the forms run synchronously and the
+   body is CPS'd."
+  (let ((ll (cadr (cadr fn)))
+        (body (cddr (cadr fn))))
+    (multiple-value-bind (decls forms-body) (%async-split-decls body)
+      `(multiple-value-call
+           (lambda ,ll ,@decls ,(%async-cps-seq forms-body k))
+         ,@forms))))
+
+(defun %async-split-decls (body)
+  "The leading (declare ...) forms of BODY, without the compiler's internal
+   %INDUCTION notes, and the rest. The notes describe a loop the rewriting has
+   already taken apart."
+  (let ((decls nil))
+    (loop while (and (consp body) (consp (car body)) (eq (caar body) 'declare))
+          do (let ((specs (remove-if (lambda (spec)
+                                       (and (consp spec) (symbolp (car spec))
+                                            (string= (symbol-name (car spec)) "%INDUCTION")))
+                                     (cdar body))))
+               (when specs (push `(declare ,@specs) decls))
+               (setq body (cdr body))))
+    (values (nreverse decls) body)))
+
+(defun %async-decls-for (decls var)
+  "The parts of DECLS that concern VAR, as one DECLARE (or nothing)."
+  (let ((out nil))
+    (dolist (d decls)
+      (dolist (spec (cdr d))
+        (when (consp spec)
+          (let ((head (car spec)))
+            (cond ((member head '(ignore ignorable special dynamic-extent))
+                   (when (member var (cdr spec)) (push `(,head ,var) out)))
+                  ((eq head 'type)
+                   (when (member var (cddr spec)) (push `(type ,(cadr spec) ,var) out)))
+                  ((and (symbolp head) (not (member head '(optimize inline notinline ftype
+                                                           declaration))))
+                   (when (member var (cdr spec)) (push `(,head ,var) out))))))))
+    (when out `((declare ,@(nreverse out))))))
 
 (defun %async-cps (form k)
   "Return a form that computes FORM and passes the result to continuation K
@@ -3169,7 +3880,7 @@ quietly took every typed slot back off the raw path."
     ;; K is the terminal continuation and all its values must survive. Binder
     ;; continuations take a primary parameter plus &rest, so extra values are
     ;; dropped there exactly as (let ((x (floor 7 2)))) drops them.
-    ((not (%async-contains-await-p form)) `(multiple-value-call ,k ,form))
+    ((not (%async-needs-cps-p form)) `(multiple-value-call ,k ,form))
     ;; (await E): E must be synchronous.
     ((%async-await-form-p form)
      (let ((e (cadr form)))
@@ -3181,20 +3892,53 @@ quietly took every typed slot back off the raw path."
        ((progn) (%async-cps-seq (cdr form) k))
        ((let*) (%async-cps-let* (cadr form) (cddr form) k))
        ((let) (%async-cps-let (cadr form) (cddr form) k))
-       ((handler-bind) (%async-cps-handler-bind (cadr form) (cddr form) k))
-       ((unwind-protect) (%async-cps-unwind-protect (cadr form) (cddr form) k))
-       ((handler-case) (%async-cps-handler-case (cadr form) (cddr form) k))
-       ((restart-case) (%async-cps-restart-case (cadr form) (cddr form) k))
+       ((if) (%async-cps-if (cadr form) (caddr form) (cadddr form) k))
+       ((setq) (%async-cps-setq (cdr form) k))
+       ((the) (%async-cps-the (cadr form) (caddr form) k))
+       ((block) (%async-cps-block (cadr form) (cddr form) k))
+       ((return-from) (%async-cps-return-from (cadr form) (caddr form) k))
+       ((tagbody) (%async-cps-tagbody (cdr form) k))
+       ((go) (%async-cps-go (cadr form)))
+       ;; Control that leaves the form by an exit inside a separate task cannot
+       ;; target a block or tag outside it: those are not visible there.
+       ((handler-bind)
+        (let ((*async-blocks* nil) (*async-tags* nil))
+          (%async-cps-handler-bind (cadr form) (cddr form) k)))
+       ((unwind-protect)
+        (let ((*async-blocks* nil) (*async-tags* nil))
+          (%async-cps-unwind-protect (cadr form) (cddr form) k)))
+       ((handler-case)
+        (let ((*async-blocks* nil) (*async-tags* nil))
+          (%async-cps-handler-case (cadr form) (cddr form) k)))
+       ((restart-case)
+        (let ((*async-blocks* nil) (*async-tags* nil))
+          (%async-cps-restart-case (cadr form) (cddr form) k)))
+       ((multiple-value-call)
+        (let ((fn (cadr form)))
+          (if (and (consp fn) (member (car fn) '(function lambda))
+                   (or (eq (car fn) 'lambda) (and (consp (cadr fn)) (eq (car (cadr fn)) 'lambda))))
+              (%async-cps-mv-call (if (eq (car fn) 'lambda) `(function ,fn) fn) (cddr form) k)
+              (error "ASYNC: unsupported form containing await: ~S" form))))
        (t
         ;; Unknown operator: if it's a macro (e.g. with-simple-restart ->
         ;; restart-case, when/unless/cond -> if/progn), expand once and re-CPS the
         ;; result, so any macro that bottoms out in a CPS-handled special form works
         ;; across await without enumerating every wrapper here.
-        (let ((expander (and (symbolp (car form)) (find-macro-expander (car form)))))
-          (if expander
-              (%async-cps (cached-macroexpand form expander) k)
-              (error "ASYNC: unsupported form containing await: ~S~%~
-                      Move the await into a let* binding or a progn statement." form))))))
+        (let* ((op (car form))
+               (expander (and (symbolp op) (find-macro-expander op))))
+          (cond
+            (expander (%async-cps (cached-macroexpand form expander) k))
+            ((and (symbolp op) (macro-function op))
+             (let ((expansion (macroexpand-1 form)))
+               (if (eq expansion form)
+                   (error "ASYNC: unsupported form containing await: ~S" form)
+                   (%async-cps expansion k))))
+            ;; An ordinary function: its arguments are evaluated in order, so an
+            ;; await in one is hoisted into a binding ahead of the call.
+            ((and (symbolp op) (not (special-operator-p op)))
+             (%async-cps-call form k))
+            (t (error "ASYNC: unsupported form containing await: ~S~%~
+                       Move the await into a let* binding or a progn statement." form)))))))
     (t (error "ASYNC: cannot transform ~S" form))))
 
 (defun %async-cps-handler-case (body clauses k)
@@ -3322,7 +4066,7 @@ quietly took every typed slot back off the raw path."
     ((null forms) `(funcall ,k nil))
     ((null (cdr forms)) (%async-cps (car forms) k))
     (t (let ((s (car forms)))
-         (if (%async-contains-await-p s)
+         (if (%async-needs-cps-p s)
              ;; await statement: discard its value(s), then run the rest.
              (let ((ig (gensym "IG")) (igr (gensym "IGR")))
                (%async-cps s `(lambda (,ig &rest ,igr)
@@ -3331,30 +4075,40 @@ quietly took every typed slot back off the raw path."
              ;; synchronous statement: run for effect, then the rest (a Task).
              `(progn ,s ,(%async-cps-seq (cdr forms) k)))))))
 
-(defun %async-cps-let* (bindings body k)
+(defun %async-cps-let* (bindings body k &optional (decls nil decls-p))
+  (unless decls-p
+    (multiple-value-setq (decls body) (%async-split-decls body)))
   (if (null bindings)
       (%async-cps-seq body k)
       (multiple-value-bind (var init) (%async-binding-parts (car bindings))
-        (if (%async-contains-await-p init)
+        (if (%async-needs-cps-p init)
             ;; Async init (await / unwind-protect / handler-bind / nested let* ...):
             ;; compute it, bind VAR to its primary value (&rest absorbs any extra,
             ;; like an ordinary LET binding does), then continue with the rest.
             (let ((mvr (gensym "MVR")))
               (%async-cps init `(lambda (,var &rest ,mvr)
                                   (declare (ignore ,mvr))
-                                  ,(%async-cps-let* (cdr bindings) body k))))
+                                  ,@(%async-decls-for decls var)
+                                  ,(%async-cps-let* (cdr bindings) body k decls))))
             ;; Synchronous binding.
             `(let ((,var ,init))
-               ,(%async-cps-let* (cdr bindings) body k))))))
+               ,@(%async-decls-for decls var)
+               ,(%async-cps-let* (cdr bindings) body k decls))))))
 
 (defun %async-cps-let (bindings body k)
-  ;; let binds in parallel; an await binding would imply ordering, so reject it.
-  (dolist (b bindings)
-    (multiple-value-bind (var init) (%async-binding-parts b)
-      (declare (ignore var))
-      (when (%async-contains-await-p init)
-        (error "ASYNC: await in a let binding is unsupported; use let*: ~S" b))))
-  `(let ,bindings ,(%async-cps-seq body k)))
+  (multiple-value-bind (decls forms) (%async-split-decls body)
+    (if (some (lambda (b) (%async-needs-cps-p (nth-value 1 (%async-binding-parts b)))) bindings)
+        ;; An await in a binding: the inits run in order into temporaries, which
+        ;; then bind the variables all at once, as LET does.
+        (let ((temps (mapcar (lambda (b) (declare (ignore b)) (gensym "INIT")) bindings)))
+          (%async-cps-let*
+           (mapcar (lambda (tmp b) (list tmp (nth-value 1 (%async-binding-parts b))))
+                   temps bindings)
+           `((let ,(mapcar (lambda (tmp b) (list (%async-binding-parts b) tmp)) temps bindings)
+               ,@decls
+               ,@forms))
+           k nil))
+        `(let ,bindings ,@decls ,(%async-cps-seq forms k)))))
 
 ;;; Register under the DOTCL-package symbols so user code (dotcl:async /
 ;;; dotcl:await) hits the same key. Under host SBCL (cross-compile) DOTCL is
@@ -3507,11 +4261,24 @@ quietly took every typed slot back off the raw path."
               (type-string (cadddr form))
               (tag (gensym "CHECK-TYPE-"))
               (blk (gensym "CHECK-TYPE-")))
-          `(block ,blk
-             (tagbody ,tag
-               (when (typep ,place ',type) (return-from ,blk nil))
-               (setf ,place (%check-type-store ',place ,place ',type ,type-string))
-               (go ,tag))))))
+          (if (or (and (atom place) (not (symbolp place)))
+                  (keywordp place) (null place) (eq place t)
+                  (and (consp place) (eq (car place) 'quote)))
+              ;; A constant is no place: there is nothing to store a corrected value into, so
+              ;; the failure is the plain TYPE-ERROR, not a STORE-VALUE restart around a SETF
+              ;; of the constant (which would not even macroexpand).
+              `(progn
+                 (unless (typep ,place ',type)
+                   (error 'simple-type-error
+                          :datum ,place :expected-type ',type
+                          :format-control "The value ~S is not ~:[of type ~S~;~:*~A~]"
+                          :format-arguments (list ,place ,type-string ',type)))
+                 nil)
+              `(block ,blk
+                 (tagbody ,tag
+                   (when (typep ,place ',type) (return-from ,blk nil))
+                   (setf ,place (%check-type-store ',place ,place ',type ,type-string))
+                   (go ,tag)))))))
 
 ;;; --- defstruct ---
 ;; find-defstruct-option: look up an option keyword in defstruct options list.
@@ -3892,7 +4659,7 @@ quietly took every typed slot back off the raw path."
                                 (if (consp s)
                                     (list (car s) (cadr s)
                                           :read-only (getf (cddr s) :read-only)
-                                          :type (getf (cddr s) :type))
+                                          :type (%normalize-slot-integer-type (getf (cddr s) :type)))
                                     (list s nil :read-only nil :type nil)))
                               raw-slots))
                ;; Parse :include option for struct inheritance
@@ -4465,6 +5232,19 @@ quietly took every typed slot back off the raw path."
                                 `(defun (setf ,acc) (value obj)
                                    ,@(remove nil (list (%slot-check-stmt 'value s name)))
                                    (setf (aref obj ,idx) value)))))
+             ;; (setf (acc obj) v) of an untyped writable slot is that AREF store.
+             ,@(when (and type-option (not (eq type-option 'list)) accessor-names)
+                 (let ((acc-list nil) (idx-list nil))
+                   (loop for s in all-slots
+                         for acc in accessor-names
+                         for idx in slot-indices
+                         for inherited in inherited-accessor-p
+                         unless (or inherited (getf (cddr s) :read-only) (getf (cddr s) :type))
+                           do (push acc acc-list) (push idx idx-list))
+                   (when acc-list
+                     `((eval-when (:compile-toplevel :load-toplevel :execute)
+                         (dotcl.cil-compiler::%register-typed-vector-struct-setters
+                          ',(nreverse acc-list) ',(nreverse idx-list)))))))
              ;; Predicate
              ,@(cond
                  ;; Standard struct: always generate predicate if effective-pred-name
@@ -4898,16 +5678,12 @@ quietly took every typed slot back off the raw path."
                            (accessors (fifth ps))
                            (readers (sixth ps))
                            (writers (seventh ps)))
-                       ;; Accessor = reader + writer (use defmethod to work with defgeneric)
+                       ;; The reader, writer and :accessor methods of the slot are defined by one call at
+                       ;; load time (%DEFINE-SLOT-ACCESSOR-METHODS): the methods are the ones DEFMETHOD makes
+                       ;; for them, without each one being compiled into the file.
+                       (when (or accessors readers writers)
+                         (push `(%define-slot-accessor-methods ',name ',sname ',accessors ',readers ',writers) defs))
                        (dolist (accessor accessors)
-                         (push `(%class-hook-save ',accessor ',name nil) defs)
-                         (push `(defmethod ,accessor ((obj ,name)) (slot-value obj ',sname)) defs)
-                         (push `(%register-accessor-method #',accessor (find-class ',name) ',sname) defs)
-                         (push `(%class-hook-restore ',accessor ',name nil) defs)
-                         (push `(%class-hook-save ',accessor ',name t) defs)
-                         (push `(defmethod (setf ,accessor) ((val t) (obj ,name)) (%set-slot-value obj ',sname val) val) defs)
-                         (push `(%register-accessor-method #'(setf ,accessor) (find-class ',name) ',sname) defs)
-                         (push `(%class-hook-restore ',accessor ',name t) defs)
                          ;; Register setf expander: calls (setf accessor) GF so that
                          ;; :around and other qualifier methods are properly dispatched.
                          (let ((acc accessor))
@@ -4933,17 +5709,9 @@ quietly took every typed slot back off the raw path."
                                              (,tmp ,value))
                                         (funcall #'(setf ,acc) ,tmp ,obj)
                                         ,tmp))))))
-                       ;; Readers (use defmethod)
-                       (dolist (reader readers)
-                         (push `(%class-hook-save ',reader ',name nil) defs)
-                         (push `(defmethod ,reader ((obj ,name)) (slot-value obj ',sname)) defs)
-                         (push `(%register-accessor-method #',reader (find-class ',name) ',sname) defs)
-                         (push `(%class-hook-restore ',reader ',name nil) defs))
-                       ;; Writers (use defmethod): :writer names a GF taking
-                       ;; (new-value object); the accessor's (setf acc) is handled above.
-                       (dolist (writer writers)
-                         (push `(defmethod ,writer ((val t) (obj ,name)) (%set-slot-value obj ',sname val)) defs)
-                         (push `(%register-accessor-method #',writer (find-class ',name) ',sname) defs))))))
+                       ;; (:reader names, and :writer names, which take (new-value object): see
+                       ;; %DEFINE-SLOT-ACCESSOR-METHODS.)
+                       nil))))
                ;; Build default-initargs setup form
                (default-initargs-form
                  (when default-initargs-forms
@@ -4985,9 +5753,14 @@ quietly took every typed slot back off the raw path."
                                           ,@(mapcan (lambda (kv)
                                                       (list `',(car kv) `',(cdr kv)))
                                                     extra-class-initargs))))
+                                 ;; The default initargs belong to the class object when it is registered:
+                                 ;; registering first and setting them in a next step left a window in which
+                                 ;; a redefined class had none, and an instance made in it lacked its defaults.
+                                 (default-initargs-form
+                                  `(%with-default-initargs
+                                    (%make-class ',name ,supers-expr ,slotdefs-expr)
+                                    ,(third default-initargs-form)))
                                  (t `(%make-class ',name ,supers-expr ,slotdefs-expr))))
-             ,@(when (and default-initargs-form (not custom-metaclass-p))
-                 (list default-initargs-form))
              ,@(when class-doc
                  (list `(funcall #'(setf documentation) ,class-doc ',name 'type)))
              ,@(let ((form (%clos-accessors-proclamation
@@ -5102,6 +5875,8 @@ quietly took every typed slot back off the raw path."
                (docstring (and (consp body) (stringp (car body)) (cdr body) (car body)))
                (body (if docstring (cdr body) body)))
           `(progn
+             ,@(when (and (not *cross-compiling*) (symbolp name))
+                 `((%check-package-lock ',name "DEFTYPE")))
              (%register-type-expander ',name ,(%deftype-expander-lambda name params body))
              ,@(when (and docstring (not *cross-compiling*))
                  `((funcall #'(setf documentation) ,docstring ',name 'type)))
@@ -5168,18 +5943,8 @@ quietly took every typed slot back off the raw path."
                     ((and (consp opt) (eq (car opt) :documentation) (null (cadr opt))))
                     ((consp opt)
                      (push opt defclass-options)))))
-          (let* ((validation-form
-                   `(dolist (parent ',parents)
-                      (let ((class (find-class parent nil)))
-                        (unless class
-                          (error 'program-error
-                                 :format-control "DEFINE-CONDITION ~S: parent ~S is not defined"
-                                 :format-arguments (list ',name parent)))
-                        (unless (subtypep parent 'condition)
-                          (error 'type-error
-                                 :datum parent
-                                 :expected-type 'condition)))))
-                 (forms (list `(defclass ,name ,parents ,slots
+          (let* ((validation-form `(%check-condition-parents ',name ',parents))
+                 (forms (list `(%defclass ,name ,parents ,slots
                                  ,@(nreverse defclass-options)))))
             (when report-option
               (let ((report-body
@@ -5627,6 +6392,14 @@ quietly took every typed slot back off the raw path."
                    (when (macro-function ',name)
                      (error 'program-error :format-control "DEFGENERIC: ~S names a macro"
                             :format-arguments (list ',name)))))
+             ;; A name in a locked package is refused before anything is touched: the
+             ;; ordinary-function check below makes the name unbound first, and the lock
+             ;; would then fire in FMAKUNBOUND with the standard function already gone. A name
+             ;; that is a generic function already (PRINT-OBJECT, INITIALIZE-INSTANCE) is
+             ;; left alone by that check and is let through, as SBCL does.
+             ,@(when (symbolp name)
+                 `((unless (and (fboundp ',name) (typep (fdefinition ',name) 'generic-function))
+                     (%check-package-lock ',name "DEFGENERIC"))))
              ;; CLHS 7.6.1 recommends signaling program-error, but SBCL-compatible
              ;; behavior is to warn and replace (many real libraries rely on this).
              (when (and (fboundp ',name)
@@ -6470,6 +7243,44 @@ quietly took every typed slot back off the raw path."
         (funcall #'(setf documentation) docstring m t))
       m))))
 
+(defun %define-slot-accessor-methods (class-name slot-name accessors readers writers)
+  "The reader, writer and :ACCESSOR methods a DEFCLASS slot asks for, defined as the
+   expansion used to define them one DEFMETHOD at a time: an :ACCESSOR is a reader and a
+   (SETF name) writer, each set aside from and put back over a method of the same name
+   on the class (%CLASS-HOOK-SAVE / %CLASS-HOOK-RESTORE) and registered as the slot's
+   accessor method; a :READER is the reader alone and a :WRITER takes (new-value object)."
+  (flet ((reader-method (name)
+           (%defmethod-run name nil (list class-name)
+                           (lambda (obj) (declare (ignorable obj)) (slot-value obj slot-name))
+                           '(1 1 0 nil nil nil nil (obj) t) nil))
+         (register (name)
+           ;; The generic function the methods were just added to (what #'NAME names), found the way
+           ;; %DEFMETHOD-RUN finds it.
+           (%register-accessor-method (%find-gf name) (find-class class-name) slot-name)))
+    (dolist (accessor accessors)
+      (%class-hook-save accessor class-name nil)
+      (reader-method accessor)
+      (register accessor)
+      (%class-hook-restore accessor class-name nil)
+      (%class-hook-save accessor class-name t)
+      (let ((setf-name (list 'setf accessor)))
+        (%defmethod-run setf-name nil (list t class-name)
+                        (lambda (val obj) (declare (ignorable val obj)) (%set-slot-value obj slot-name val) val)
+                        '(2 2 0 nil nil nil nil (val obj) t) nil)
+        (register setf-name))
+      (%class-hook-restore accessor class-name t))
+    (dolist (reader readers)
+      (%class-hook-save reader class-name nil)
+      (reader-method reader)
+      (register reader)
+      (%class-hook-restore reader class-name nil))
+    (dolist (writer writers)
+      (%defmethod-run writer nil (list t class-name)
+                      (lambda (val obj) (declare (ignorable val obj)) (%set-slot-value obj slot-name val))
+                      '(2 2 0 nil nil nil nil (val obj) t) nil)
+      (register writer))
+    nil))
+
 ;;; --- defpackage ---
 
 ;; CLHS glossary: a string designator is a string, a symbol, or a character.
@@ -6890,6 +7701,7 @@ defined). Write ~A here, or declare the nickname on the package this form is rea
 (setf (gethash 'do-symbols *macros*)
       (lambda (form)
         ;; (do-symbols (var package-form &optional result) body...)
+        (%check-iteration-clause form 1 3 "package-form")
         (let* ((var-clause (cadr form))
                (var (car var-clause))
                (pkg-form (if (cdr var-clause) (cadr var-clause) '*package*))
@@ -6903,6 +7715,7 @@ defined). Write ~A here, or declare the nickname on the package this form is rea
 (setf (gethash 'do-external-symbols *macros*)
       (lambda (form)
         ;; (do-external-symbols (var package-form &optional result) body...)
+        (%check-iteration-clause form 1 3 "package-form")
         (let* ((var-clause (cadr form))
                (var (car var-clause))
                (pkg-form (if (cdr var-clause) (cadr var-clause) '*package*))
@@ -6917,6 +7730,7 @@ defined). Write ~A here, or declare the nickname on the package this form is rea
       (lambda (form)
         ;; (do-all-symbols (var &optional result) body...)
         ;; Iterate over all symbols in all packages (present symbols only, no inherited duplicates)
+        (%check-iteration-clause form 1 2 "result-form")
         (let* ((var-clause (cadr form))
                (var (car var-clause))
                (result-form (cadr var-clause))
@@ -7023,7 +7837,23 @@ defined). Write ~A here, or declare the nickname on the package this form is rea
                                    (t (push (car ll) result)
                                       (setq ll (cdr ll)))))
                            (nreverse result)))
-               (decls (nth-value 0 (extract-declarations body)))
+               ;; IGNORE / IGNORABLE of the &WHOLE and &ENVIRONMENT variables name
+               ;; bindings made outside the DESTRUCTURING-BIND these declarations
+               ;; end up in (both are already declared ignorable where bound), so
+               ;; they would be reported as declarations of unknown variables.
+               (decls (mapcar (lambda (decl)
+                                (cons 'declare
+                                      (mapcar (lambda (spec)
+                                                (if (and (consp spec)
+                                                         (member (car spec) '(ignore ignorable)))
+                                                    (cons (car spec)
+                                                          (remove-if (lambda (v)
+                                                                       (and v (or (eq v whole-var)
+                                                                                  (eq v env-var))))
+                                                                     (cdr spec)))
+                                                    spec))
+                                              (cdr decl))))
+                              (nth-value 0 (extract-declarations body))))
                (forms (nth-value 1 (extract-declarations body)))
                ;; &environment binding
                (wrapped-body (if env-var
@@ -7536,7 +8366,12 @@ defined). Write ~A here, or declare the nickname on the package this form is rea
 ;;; call through the function table on every evaluation, and a long list keeps it.
 (defun %case-keys-test (keyvar keys)
   (cond ((null (cdr keys)) `(eql ,keyvar ',(car keys)))
-        ((<= (length keys) 6) `(or ,@(mapcar (lambda (k) `(eql ,keyvar ',k)) keys)))
+        ((or (<= (length keys) 6)
+         ;; Characters, small integers and symbols compare in one instruction each: a longer list of them
+         ;; is still faster as inline tests than as a call of MEMBER (a JSON scanner's `(case c ((#\{ #\[ ...)))`).
+         (and (<= (length keys) 24)
+              (every (lambda (k) (or (characterp k) (typep k 'fixnum) (and (symbolp k) k))) keys)))
+     `(or ,@(mapcar (lambda (k) `(eql ,keyvar ',k)) keys)))
         (t `(member ,keyvar '(,@keys) :test #'eql))))
 
 (setf (gethash 'case *macros*)
@@ -7555,6 +8390,7 @@ defined). Write ~A here, or declare the nickname on the package this form is rea
                   do (warn "Bad CASE clause:  ~S~%~A allowed as the key designator only in the final otherwise-clause, not in a normal-clause."
                            clause (car clause)))
           `(let ((,keyvar ,keyform))
+             ,@(when (fixnum-typed-p keyform) `((declare (fixnum ,keyvar))))
              (cond
                ,@(remove nil
                    (mapcar (lambda (clause)
@@ -7701,6 +8537,7 @@ defined). Write ~A here, or declare the nickname on the package this form is rea
   (let ((found nil))
     (labels ((mentions-var-p (x)
                (cond ((symbolp x) (member x vars :test #'eq))
+                     ((and (consp x) (eq (car x) (quote quote))) nil)
                      ((consp x) (or (mentions-var-p (car x)) (mentions-var-p (cdr x))))))
              (fail () (return-from %mv-setq-sink :fail))
              (tail (f)
@@ -7730,8 +8567,22 @@ defined). Write ~A here, or declare the nickname on the package this form is rea
                  ((and (consp f) (eq (car f) 'progn) (consp (cdr f)))
                   `(progn ,@(butlast (cdr f)) ,(tail (car (last f)))))
                  ((and (consp f) (eq (car f) 'block) (consp (cdr f)) (symbolp (cadr f))
-                       (consp (cddr f)) (not (%block-returns-to-p (cadr f) (cddr f))))
+                       (consp (cddr f)) (not (%block-returns-to-p (cadr f) (cddr f)))
+                       (not (%may-exit-block-p (cadr f) (cddr f))))
                   `(block ,(cadr f) ,@(butlast (cddr f)) ,(tail (car (last f)))))
+                 ((and (consp f) (eq (car f) 'block) (consp (cdr f)) (symbolp (cadr f))
+                       (consp (cddr f)) (not (%block-returns-to-p (cadr f) (cddr f))))
+                  ;; A macro in the body may expand into a RETURN-FROM of this block:
+                  ;; the tail assigns and leaves through SKIP, and whatever leaves the
+                  ;; block otherwise hands its values to the assignment around it.
+                  (let ((skip (gensym "MVSKIP")))
+                    `(progn
+                       (block ,skip
+                         (multiple-value-setq ,vars
+                           (block ,(cadr f)
+                             ,@(butlast (cddr f))
+                             (return-from ,skip (progn ,(tail (car (last f))) nil)))))
+                       ,(car vars))))
                  ((and (consp f) (eq (car f) 'if) (<= 3 (length f) 4))
                   `(if ,(second f) ,(tail (third f)) ,(tail (fourth f))))
                  ((and (consp f) (eq (car f) 'cond) (not (macrolet-shadowed-p 'cond)))
@@ -7848,14 +8699,10 @@ defined). Write ~A here, or declare the nickname on the package this form is rea
                 ;; Per CL spec: if any var is a symbol-macro, treat as PSETF
                 ;; with each var replaced by its symbol-macro expansion.
                 (let ((expanded-vars
+                       ;; Asked through LOOKUP-SYMBOL-MACRO, which ties this expansion to the scope.
                        (mapcar (lambda (v)
-                                 (or (cdr (assoc v *symbol-macros* :test #'eq))
-                                     (and (symbol-package v)
-                                          (cdr (assoc (symbol-name v) *symbol-macros*
-                                                      :key (lambda (k) (if (and (symbolp k) (symbol-package k))
-                                                                           (symbol-name k) nil))
-                                                      :test #'name-key=)))
-                                     v))
+                                 (multiple-value-bind (exp found) (lookup-symbol-macro v)
+                                   (if found exp v)))
                                vars)))
                   (if (some (lambda (v ev) (not (eq v ev))) vars expanded-vars)
                       ;; Has symbol-macros: delegate to psetf with expanded places
@@ -7881,34 +8728,35 @@ defined). Write ~A here, or declare the nickname on the package this form is rea
           (let ((vec-var (gensym "HTVEC"))
                 (idx-var (gensym "HTIDX"))
                 (end-var (gensym "HTEND"))
-                (fn-var (gensym "HTITER")))
+                (k-var (gensym "HTK"))
+                (v-var (gensym "HTV")))
             ;; The entries are copied out first (key, value, key, value, ...), so the body
             ;; may change the table while it iterates.
             `(let* ((,vec-var (hash-table-flat ,ht-expr))
                     (,idx-var 0)
                     (,end-var (length ,vec-var)))
                (declare (type fixnum ,idx-var ,end-var))
-               (flet ((,fn-var ()
-                        (if (< ,idx-var ,end-var)
-                            (let ((k (svref ,vec-var ,idx-var))
-                                  (v (svref ,vec-var (the fixnum (1+ ,idx-var)))))
-                              (setq ,idx-var (the fixnum (+ ,idx-var 2)))
-                              (values t k v))
-                            nil)))
-                 (macrolet ((,name (&rest args)
-                              (cons ',fn-var args)))
-                   ,@body)))))))
+               ;; NAME is a macro (CLHS), so a call is the step itself in place: a call of a
+               ;; local function would return the three values through the values channel, and
+               ;; MULTIPLE-VALUE-BIND can bind them from the branches of this IF with no values at all.
+               (macrolet ((,name ()
+                            '(if (< ,idx-var ,end-var)
+                                 (let ((,k-var (svref ,vec-var ,idx-var))
+                                       (,v-var (svref ,vec-var (the fixnum (1+ ,idx-var)))))
+                                   (setq ,idx-var (the fixnum (+ ,idx-var 2)))
+                                   (values t ,k-var ,v-var))
+                                 nil)))
+                 ,@body))))))
 
-;;; (%loop-hash-walk (vec idx end) ht) body...: binds VEC to the entries of HT (key, value, ...),
-;;; IDX to 0 and END to its length around BODY. LOOP's hash-key / hash-value paths step through them.
-(setf (gethash '%loop-hash-walk *macros*)
+;;; (%loop-hash-walk (WALK) ht) body...: binds WALK to the walk MAPHASH takes (Runtime.HashWalkBegin: a pooled
+;;; snapshot of the entries, no copy made) around BODY and releases it in a cleanup. LOOP's hash-key / hash-value
+;;; paths step it with %HASH-WALK-NEXT.
+(setf (gethash (quote %loop-hash-walk) *macros*)
       (lambda (form)
-        (destructuring-bind ((vec-var idx-var end-var) ht-expr &rest body) (cdr form)
-          `(let* ((,vec-var (hash-table-flat ,ht-expr))
-                  (,idx-var 0)
-                  (,end-var (length ,vec-var)))
-             (declare (type fixnum ,idx-var ,end-var))
-             ,@body))))
+        (destructuring-bind ((walk-var) ht-expr &rest body) (cdr form)
+          `(let ((,walk-var (%hash-walk-begin ,ht-expr)))
+             (unwind-protect (progn ,@body)
+               (%hash-walk-end ,walk-var))))))
 
 ;;; --- psetf ---
 ;;; Parallel setf: evaluates all new values first, then does all assignments.
@@ -8007,12 +8855,12 @@ defined). Write ~A here, or declare the nickname on the package this form is rea
         (let ((syms-expr (cadr form))
               (vals-expr (caddr form))
               (body (cdddr form)))
-          (let ((syms-var (gensym "PSYMS")))
-            `(let ((,syms-var ,syms-expr))
-               (%progv-bind ,syms-var ,vals-expr)
+          (let ((depth-var (gensym "PDEPTH")))
+            ;; %PROGV-BIND answers the depth of the binding stack before the bindings, which %PROGV-UNBIND returns to.
+            `(let ((,depth-var (%progv-bind ,syms-expr ,vals-expr)))
                (unwind-protect
                  (progn ,@body)
-                 (%progv-unbind ,syms-var)))))))
+                 (%progv-unbind ,depth-var)))))))
 
 ;;; MULTIPLE-VALUE-CALL: evaluate fn-form, collect all values from each arg-form,
 ;;; and apply fn to the combined list of values.
@@ -8036,9 +8884,26 @@ defined). Write ~A here, or declare the nickname on the package this form is rea
           ;; Extract :prefix/:per-line-prefix/:suffix from rest-header
           (do ((r rest-header (cddr r)))
               ((null r))
-            (cond ((eq (car r) :prefix) (setf prefix (cadr r)))
-                  ((eq (car r) :per-line-prefix) (setf per-line-prefix (cadr r)))
-                  ((eq (car r) :suffix) (setf suffix (cadr r)))))
+            ;; A keyword given twice: the leftmost value is the one (CLHS 3.4.1.4).
+            (cond ((eq (car r) :prefix) (unless prefix (setf prefix (cadr r))))
+                  ((eq (car r) :per-line-prefix) (unless per-line-prefix (setf per-line-prefix (cadr r))))
+                  ((eq (car r) :suffix) (unless suffix (setf suffix (cadr r))))))
+          ;; The keywords of the header are :PREFIX, :PER-LINE-PREFIX and :SUFFIX, each with a value, and it is an error to
+          ;; give both :PREFIX and :PER-LINE-PREFIX (CLHS): a program error at macroexpansion, as in SBCL.
+          (let ((allow-other (do ((r rest-header (cddr r))) ((null r) nil)
+                               (when (and (eq (car r) :allow-other-keys) (cadr r)) (return t)))))
+            (unless (listp rest-header)
+              (error 'program-error :format-control "PPRINT-LOGICAL-BLOCK: malformed keyword list ~S" :format-arguments (list rest-header)))
+            (when (oddp (length rest-header))
+              (error 'program-error :format-control "PPRINT-LOGICAL-BLOCK: odd number of keyword arguments in ~S" :format-arguments (list rest-header)))
+            (do ((r rest-header (cddr r)))
+                ((null r))
+              (unless (or allow-other (member (car r) '(:prefix :per-line-prefix :suffix :allow-other-keys)))
+                (error 'program-error :format-control "PPRINT-LOGICAL-BLOCK: unknown keyword ~S (allowed: :PREFIX :PER-LINE-PREFIX :SUFFIX)"
+                                      :format-arguments (list (car r)))))
+            (when (and (do ((r rest-header (cddr r))) ((null r) nil) (when (eq (car r) :prefix) (return t)))
+                       (do ((r rest-header (cddr r))) ((null r) nil) (when (eq (car r) :per-line-prefix) (return t))))
+              (error 'program-error :format-control "PPRINT-LOGICAL-BLOCK: :PREFIX and :PER-LINE-PREFIX cannot both be given")))
           ;; CLHS PPRINT-LOGICAL-BLOCK: the stream designator NIL means
           ;; *STANDARD-OUTPUT* and T means *TERMINAL-IO*. Both are constants and
           ;; neither may be bound, so a designator gets a gensym bound to the
@@ -8066,8 +8931,9 @@ defined). Write ~A here, or declare the nickname on the package this form is rea
                      (,list-var ,list-form)
                      (,count-var 0)
                      (.first-pop. t)
-                     (,pfx-var nil))
-                 (declare (ignorable ,count-var .first-pop. ,pfx-var))
+                     (,pfx-var nil)
+                     (.pplb-normal. nil))
+                 (declare (ignorable ,count-var .first-pop. ,pfx-var .pplb-normal.))
                  ;; The prefix expression is evaluated once. CLHS: it must be a string
                  ;; (NIL is a type error here, which ansi-test checks; SBCL accepts NIL).
                  ,@(when (or prefix per-line-prefix)
@@ -8109,7 +8975,7 @@ defined). Write ~A here, or declare the nickname on the package this form is rea
                                         ,(if (or prefix per-line-prefix) `(length ,pfx-var) 0)
                                         ,@(when per-line-prefix (list pfx-var)))
                                       (unwind-protect
-                                        (block ,block-var
+                                        (prog1 (block ,block-var
                                           (macrolet ((pprint-exit-if-list-exhausted ()
                                                        (list 'when (list 'null ',list-var) (list 'return-from ',block-var)))
                                                      (pprint-pop ()
@@ -8150,9 +9016,12 @@ defined). Write ~A here, or declare the nickname on the package this form is rea
                                                                                  (list 'setf ',list-var (list 'cdr ',list-var))
                                                                                  (list 'setf '.first-pop. nil)))))))
                                             ,@body))
+  (setq .pplb-normal. t))
                                         ,@(when suffix
                                             `((%pprint-set-block-suffix ,suffix)))
-                                        (%pprint-end-block))
+                                        (if .pplb-normal.
+                                            (%pprint-end-block)
+                                            (%pprint-end-block-abandoned ,actual-stream)))
                                       ,@(when suffix
                                           `((write-string ,suffix ,actual-stream))))))))))
                      (when .circle-started. (%pprint-circle-end))))
@@ -8191,8 +9060,11 @@ defined). Write ~A here, or declare the nickname on the package this form is rea
                                           ;; The type name prints the way PRIN1/PRINC
                                           ;; would under the current *PRINT-ESCAPE*
                                           ;; (package prefix, |escapes|), as SBCL does.
-                                          (write (type-of ,obj-var) :stream ,stream-var
-                                                 :circle nil :level nil :length nil)
+                                          (let ((.ty. (type-of ,obj-var)))
+                                            (if (symbolp .ty.)
+                                                (write .ty. :stream ,stream-var)
+                                                (write .ty. :stream ,stream-var
+                                                       :circle nil :level nil :length nil)))
                                           t)))
                  ;; Always write a space after type (gives "#<TYPE >" when no body/identity)
                  (when ,type-printed-var (write-char #\Space ,stream-var))
@@ -8309,3 +9181,37 @@ defined). Write ~A here, or declare the nickname on the package this form is rea
                   ;; still closer than a runtime LET: nothing sees a binding
                   ;; that CLtL1 does not put there.
                   body))))))
+
+(defun %mv-split-macro (vars value-form body)
+  "(MULTIPLE-VALUE-BIND VARS (M ARGS...) BODY...) with M a user macro that expands, at this place, into
+   a VALUES form (opticl's PIXEL of an image whose type is declared: (VALUES (AREF I Y X 0) ...)):
+   the bindings of that VALUES by %MV-SPLIT-VALUES, so the values are not captured and read back."
+  (when (and (consp value-form) (symbolp (car value-form)) (car value-form)
+             (consp vars)
+             (not *cross-compiling*)
+             (not (member (car value-form) '(values multiple-value-bind)))
+             (not (special-operator-p (car value-form)))
+             ;; A MACROLET macro counts too (WITH-HASH-TABLE-ITERATOR's NAME is one); a local
+             ;; function of the name does not.
+             (or (not (%op-shadowed-p (car value-form)))
+                 (and (not (local-function-entry (car value-form)))
+                      *lexical-operators* (%lexical-macro-expander (car value-form))))
+             (not (eq (symbol-package (car value-form)) (find-package "COMMON-LISP"))))
+    (let ((expander (find-macro-expander (car value-form))))
+      (when expander
+        (let ((e (ignore-errors (funcall expander value-form))))
+          (cond ((and (consp e) (eq (car e) 'values))
+                 (%mv-split-values vars e body))
+                ;; An expansion that is a branching form with VALUES tails: the branches store the
+                ;; values into temporaries (%MV-SPLIT-BRANCHES), none go through the values channel.
+                ((and (consp e) *lexical-operators* (%lexical-macro-expander (car value-form)))
+                 (%mv-split-branches vars e body))))))))
+
+;;; DEFCLASS expands into DEFMETHOD forms for its readers, writers and accessors, and DEFINE-CONDITION into a DEFCLASS. A program
+;;; that watches *MACROEXPAND-HOOK* (a documentation parser) would see those forms as definitions the user never wrote, so
+;;; the expansions name these two macros instead: they expand exactly as DEFMETHOD and DEFCLASS do, but the hook sees only
+;;; their own names.
+(setf (gethash '%defmethod *macros*)
+      (lambda (form) (funcall (gethash 'defmethod *macros*) (cons 'defmethod (cdr form)))))
+(setf (gethash '%defclass *macros*)
+      (lambda (form) (funcall (gethash 'defclass *macros*) (cons 'defclass (cdr form)))))

@@ -66,6 +66,15 @@ public partial class LispFunction
             if (s_top == null) return UnderKeeperTyped1<A0, R>(fn, a0, code);
             var r = d(fn, a0); System.GC.KeepAlive(fn); return r;
         }
+        return InvokeTypedFramed1<A0, R>(fn, d, n, a0, code);
+    }
+
+    // The framed arm is a method of its own: its frame and argument record would otherwise be
+    // zeroed in the prologue of every call, including the ones that take no frame.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static unsafe R InvokeTypedFramed1<A0, R>(LispFunction fn, System.Func<LispFunction, A0, R> d, string n, A0 a0, int code)
+        where A0 : unmanaged where R : unmanaged
+    {
         TypedFrameArgs ta; ta.R0 = RawBits(a0); ta.R1 = ta.R2 = ta.R3 = 0; ta.Code = code;
         var fr = new Frame(n, 1, &ta); Link(&fr); fr._unit = fn.RetainUnit;
         try { return d(fn, a0); } finally { s_top = fr.Prev; }
@@ -75,7 +84,7 @@ public partial class LispFunction
     static unsafe R UnderKeeperTyped1<A0, R>(LispFunction fn, A0 a0, int code)
         where A0 : unmanaged where R : unmanaged
     {
-        var kf = new Frame(UnitKeeperName); Link(&kf); kf.Depth = 0;
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
         try { return InvokeTyped1<A0, R>(fn, a0, code); } finally { s_top = kf.Prev; }
     }
 
@@ -92,6 +101,15 @@ public partial class LispFunction
             if (s_top == null) return UnderKeeperTyped2<A0, A1, R>(fn, a0, a1, code);
             var r = d(fn, a0, a1); System.GC.KeepAlive(fn); return r;
         }
+        return InvokeTypedFramed2<A0, A1, R>(fn, d, n, a0, a1, code);
+    }
+
+    // The framed arm is a method of its own: its frame and argument record would otherwise be
+    // zeroed in the prologue of every call, including the ones that take no frame.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static unsafe R InvokeTypedFramed2<A0, A1, R>(LispFunction fn, System.Func<LispFunction, A0, A1, R> d, string n, A0 a0, A1 a1, int code)
+        where A0 : unmanaged where A1 : unmanaged where R : unmanaged
+    {
         TypedFrameArgs ta; ta.R0 = RawBits(a0); ta.R1 = RawBits(a1); ta.R2 = ta.R3 = 0; ta.Code = code;
         var fr = new Frame(n, 2, &ta); Link(&fr); fr._unit = fn.RetainUnit;
         try { return d(fn, a0, a1); } finally { s_top = fr.Prev; }
@@ -101,7 +119,7 @@ public partial class LispFunction
     static unsafe R UnderKeeperTyped2<A0, A1, R>(LispFunction fn, A0 a0, A1 a1, int code)
         where A0 : unmanaged where A1 : unmanaged where R : unmanaged
     {
-        var kf = new Frame(UnitKeeperName); Link(&kf); kf.Depth = 0;
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
         try { return InvokeTyped2<A0, A1, R>(fn, a0, a1, code); } finally { s_top = kf.Prev; }
     }
 
@@ -118,6 +136,15 @@ public partial class LispFunction
             if (s_top == null) return UnderKeeperTyped3<A0, A1, A2, R>(fn, a0, a1, a2, code);
             var r = d(fn, a0, a1, a2); System.GC.KeepAlive(fn); return r;
         }
+        return InvokeTypedFramed3<A0, A1, A2, R>(fn, d, n, a0, a1, a2, code);
+    }
+
+    // The framed arm is a method of its own: its frame and argument record would otherwise be
+    // zeroed in the prologue of every call, including the ones that take no frame.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static unsafe R InvokeTypedFramed3<A0, A1, A2, R>(LispFunction fn, System.Func<LispFunction, A0, A1, A2, R> d, string n, A0 a0, A1 a1, A2 a2, int code)
+        where A0 : unmanaged where A1 : unmanaged where A2 : unmanaged where R : unmanaged
+    {
         TypedFrameArgs ta; ta.R0 = RawBits(a0); ta.R1 = RawBits(a1); ta.R2 = RawBits(a2); ta.R3 = 0; ta.Code = code;
         var fr = new Frame(n, 3, &ta); Link(&fr); fr._unit = fn.RetainUnit;
         try { return d(fn, a0, a1, a2); } finally { s_top = fr.Prev; }
@@ -127,7 +154,7 @@ public partial class LispFunction
     static unsafe R UnderKeeperTyped3<A0, A1, A2, R>(LispFunction fn, A0 a0, A1 a1, A2 a2, int code)
         where A0 : unmanaged where A1 : unmanaged where A2 : unmanaged where R : unmanaged
     {
-        var kf = new Frame(UnitKeeperName); Link(&kf); kf.Depth = 0;
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
         try { return InvokeTyped3<A0, A1, A2, R>(fn, a0, a1, a2, code); } finally { s_top = kf.Prev; }
     }
 
@@ -145,6 +172,15 @@ public partial class LispFunction
             if (s_top == null) return UnderKeeperTyped4<A0, A1, A2, A3, R>(fn, a0, a1, a2, a3, code);
             var r = d(fn, a0, a1, a2, a3); System.GC.KeepAlive(fn); return r;
         }
+        return InvokeTypedFramed4<A0, A1, A2, A3, R>(fn, d, n, a0, a1, a2, a3, code);
+    }
+
+    // The framed arm is a method of its own: its frame and argument record would otherwise be
+    // zeroed in the prologue of every call, including the ones that take no frame.
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    static unsafe R InvokeTypedFramed4<A0, A1, A2, A3, R>(LispFunction fn, System.Func<LispFunction, A0, A1, A2, A3, R> d, string n, A0 a0, A1 a1, A2 a2, A3 a3, int code)
+        where A0 : unmanaged where A1 : unmanaged where A2 : unmanaged where A3 : unmanaged where R : unmanaged
+    {
         TypedFrameArgs ta; ta.R0 = RawBits(a0); ta.R1 = RawBits(a1); ta.R2 = RawBits(a2); ta.R3 = RawBits(a3); ta.Code = code;
         var fr = new Frame(n, 4, &ta); Link(&fr); fr._unit = fn.RetainUnit;
         try { return d(fn, a0, a1, a2, a3); } finally { s_top = fr.Prev; }
@@ -154,7 +190,7 @@ public partial class LispFunction
     static unsafe R UnderKeeperTyped4<A0, A1, A2, A3, R>(LispFunction fn, A0 a0, A1 a1, A2 a2, A3 a3, int code)
         where A0 : unmanaged where A1 : unmanaged where A2 : unmanaged where A3 : unmanaged where R : unmanaged
     {
-        var kf = new Frame(UnitKeeperName); Link(&kf); kf.Depth = 0;
+        var kf = new Frame(UnitKeeperName); KeeperFrames++; Link(&kf); kf.Depth = 0;
         try { return InvokeTyped4<A0, A1, A2, A3, R>(fn, a0, a1, a2, a3, code); } finally { s_top = kf.Prev; }
     }
 
@@ -166,17 +202,12 @@ public partial class LispFunction
     // CallTypedN enters it by calli when the function's typed code is the
     // caller's, and otherwise takes InvokeTypedN.
 
-    internal nint _typedEntry;   // read only while _nativeArity is the typed code
+    // _typedEntry and _typedArgSpec live in DirectTable (Function.cs).
 
     public void SetTypedFramedEntry(System.IntPtr entry, int sigCode)
     {
         if (_nativeArity == sigCode) _typedEntry = entry;
     }
-
-    // What the boxed shell checks the first two arguments against, a
-    // TypedArgSpec byte each; 0 when not recorded (an older fasl). A ushort
-    // fits the object's padding; a wider field grows every function.
-    internal ushort _typedArgSpec;
 
     public void SetTypedArgRanges(long lo0, long hi0, long lo1, long hi1,
                                   long lo2, long hi2, long lo3, long hi3)
@@ -301,6 +332,11 @@ public partial class LispFunction
         r = null!;
         return false;
     }
+
+    /// <summary>Whether FN has typed code of the signature code CODE (a typed entry or a typed delegate): the test a FUNCALL does before it takes the
+    /// typed call, so that a closure or a function with no typed entry is called as it always was.</summary>
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public static bool HasTypedEntry(LispFunction fn, int code) => fn._nativeArity == code;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static unsafe R CallTyped1<A0, R>(LispFunction fn, A0 a0, int code)

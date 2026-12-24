@@ -61,7 +61,9 @@ public class LispCondition : LispObject
     public System.Exception? ClrException { get; set; }
     /// <summary>Source position copied from the compiler context when the condition
     /// was signalled, so a handler can ask after the compilation has moved on.</summary>
-    public LispObject? CompilerSource { get; set; }
+    internal object? CompilerSource { get; set; }
+    // Original ERROR arguments for report-time formatting.
+    internal LispObject[]? RawFormatArgs { get; set; }
     public LispCondition(string message) => _message = message;
     public LispCondition(System.Func<string> messageThunk) => _messageThunk = messageThunk;
     public override string ToString() => $"#<{ConditionTypeName}: {Message}>";
@@ -87,9 +89,10 @@ public class LispTypeError : LispError
     public LispObject ExpectedType
     {
         // A datum that is a cons is a list the runtime found to be dotted or otherwise not
-        // proper: it is a LIST, so naming LIST (or SEQUENCE) as the expected type would say
-        // the datum is of the expected type. Nothing is inferred for it.
-        get => _expectedType ??= (Datum is Cons ? null : InferExpectedType(_message)) ?? Nil.Instance;
+        // proper: it is a LIST, so naming LIST, SEQUENCE or CONS as the expected type would
+        // say the datum is of the expected type. Nothing is inferred then; any other type
+        // (CHARACTER, a string designator ...) a cons is plainly not.
+        get => _expectedType ??= (Datum is Cons && InferExpectedType(_message) is Symbol { Name: "LIST" or "SEQUENCE" or "CONS" } ? null : InferExpectedType(_message)) ?? Nil.Instance;
         set => _expectedType = value;
     }
 
@@ -426,24 +429,46 @@ public class HandlerCaseInvocationException : Exception
 
 public class LispRestart : LispObject
 {
+    // What a restart-case clause with no :interactive or :test and no handler function has no use for
+    // is kept out of the object, which is made once per clause on every entry into a RESTART-CASE:
+    // the handler (a restart-case clause is invoked by a tag, so it is null), the :interactive and :test
+    // functions, and the restart-bind flag live in an Extras made when one of them is set.
+    private sealed class Extras
+    {
+        public Func<LispObject[], LispObject>? Handler;
+        public bool IsBind;
+        public LispObject? Interactive, Test;
+    }
+
+    private Extras? _extras;
+    private readonly object? _tag;
+
     public string Name { get; }
-    public Func<LispObject[], LispObject> Handler { get; }
+    public Func<LispObject[], LispObject> Handler => _extras?.Handler!;
     public string? Description { get; }
-    public object Tag { get; }
-    public bool IsBindRestart { get; }
-    public LispObject? InteractiveFunction { get; set; }
+    public object Tag => _tag ?? this;
+    public bool IsBindRestart => _extras?.IsBind ?? false;
+    public LispObject? InteractiveFunction
+    {
+        get => _extras?.Interactive;
+        set { if (value != null || _extras != null) (_extras ??= new Extras()).Interactive = value; }
+    }
     public LispObject? ReportFunction { get; set; }
     public Symbol? NameSymbol { get; set; }
-    public LispObject? TestFunction { get; set; }
+    public LispObject? TestFunction
+    {
+        get => _extras?.Test;
+        set { if (value != null || _extras != null) (_extras ??= new Extras()).Test = value; }
+    }
 
-    public LispRestart(string name, Func<LispObject[], LispObject> handler,
+    public LispRestart(string name, Func<LispObject[], LispObject>? handler,
                        string? description = null, object? tag = null, bool isBindRestart = false)
     {
         Name = name;
-        Handler = handler;
         Description = description;
-        Tag = tag ?? new object();
-        IsBindRestart = isBindRestart;
+        _tag = tag;
+        if (handler != null || isBindRestart)
+            _extras = new Extras { Handler = handler, IsBind = isBindRestart };
     }
 
     /// <summary>What the restart prints as with *print-escape* nil (CLHS
@@ -474,8 +499,8 @@ public class LispRestart : LispObject
 /// </summary>
 public class HandlerBinding
 {
-    public LispObject TypeSpec { get; }
-    public LispFunction? Handler { get; }
+    public LispObject TypeSpec { get; private set; }
+    public LispFunction? Handler { get; private set; }
 
     // A HANDLER-CASE clause instead of a handler function: what its handler did
     // was throw HandlerCaseInvocationException(tag, index, condition), so the
@@ -518,6 +543,16 @@ public class HandlerBinding
     }
 
     internal bool IsHandlerCaseClause => Handler == null;
+
+    // The handler function of an interpreted HANDLER-CASE: SignalToHandlers passes it over
+    // as it does a compiled clause.
+    internal bool ForHandlerCase;
+
+    internal void Set(LispObject typeSpec, LispFunction handler)
+    {
+        TypeSpec = typeSpec;
+        Handler = handler;
+    }
 }
 
 /// <summary>
@@ -527,49 +562,104 @@ public class HandlerBinding
 public static class HandlerClusterStack
 {
     [ThreadStatic]
-    private static List<HandlerBinding[]>? _clusters;
+    private static HandlerBinding[][]? _stack;
+    [ThreadStatic]
+    private static int _count;
 
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     public static void PushCluster(HandlerBinding[] cluster)
     {
-        _clusters ??= new();
-        _clusters.Add(cluster);
+        var s = _stack;
+        int count = _count;
+        if (s == null)
+        {
+            s = new HandlerBinding[4][];
+            _stack = s;
+        }
+        else if (count == s.Length)
+        {
+            Array.Resize(ref s, s.Length * 2);
+            _stack = s;
+        }
+        s[count] = cluster;
+        _count = count + 1;
     }
 
+    /// <summary>Install one handler-bind binding in CLUSTER, reusing its slot's object on re-entry.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    public static void SetBinding(HandlerBinding[] cluster, int index, LispObject typeSpec, LispFunction handler)
+    {
+        var binding = cluster[index];
+        if (binding == null) cluster[index] = new HandlerBinding(typeSpec, handler);
+        else if (!ReferenceEquals(binding.Handler, handler) || !ReferenceEquals(binding.TypeSpec, typeSpec))
+            binding.Set(typeSpec, handler);
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     public static void PopCluster()
     {
-        if (_clusters?.Count > 0)
-            _clusters.RemoveAt(_clusters.Count - 1);
+        int count = _count;
+        if (count > 0)
+        {
+            count--;
+            _stack![count] = null!;
+            _count = count;
+        }
     }
 
     /// <summary>Current cluster-stack depth.</summary>
-    public static int Depth => _clusters?.Count ?? 0;
+    public static int Depth => _count;
 
     /// <summary>The innermost cluster, or null.</summary>
     internal static HandlerBinding[]? Top
-        => _clusters is { Count: > 0 } c ? c[c.Count - 1] : null;
+        => _count > 0 ? _stack![_count - 1] : null;
 
-    /// <summary>Shallow copy of the live cluster stack (bottom->top), or null if
-    /// empty. Used to carry handler-bind clusters across an async await boundary,
-    /// where the continuation runs on a different (ThreadStatic) thread.</summary>
+    /// <summary>Copy of the live cluster stack (bottom->top), or null if empty.
+    /// Used to carry handler-bind clusters across an async await boundary, where
+    /// the continuation runs on a different (ThreadStatic) thread. A handler-bind
+    /// cluster is cloned because the compiled binding array is reused on re-entry.</summary>
     public static List<HandlerBinding[]>? Snapshot()
-        => (_clusters == null || _clusters.Count == 0)
-            ? null : new List<HandlerBinding[]>(_clusters);
+    {
+        if (_count == 0) return null;
+        var copy = new List<HandlerBinding[]>(_count);
+        var stack = _stack!;
+        for (int k = 0; k < _count; k++)
+        {
+            var cluster = stack[k];
+            var handlerCase = false;
+            foreach (var b in cluster) if (b.IsHandlerCaseClause) { handlerCase = true; break; }
+            if (handlerCase)
+            {
+                copy.Add(cluster);
+            }
+            else
+            {
+                var cloned = new HandlerBinding[cluster.Length];
+                for (int i = 0; i < cluster.Length; i++)
+                    cloned[i] = new HandlerBinding(cluster[i].TypeSpec, cluster[i].Handler!);
+                copy.Add(cloned);
+            }
+        }
+        return copy;
+    }
 
     /// <summary>Re-install a snapshot on top of the current stack.</summary>
     public static void Restore(List<HandlerBinding[]>? snapshot)
     {
         if (snapshot == null || snapshot.Count == 0) return;
-        _clusters ??= new();
-        _clusters.AddRange(snapshot);
+        foreach (var cluster in snapshot) PushCluster(cluster);
     }
 
     /// <summary>Pop clusters down to DEPTH (no-op if already at or below it).</summary>
     public static void TruncateTo(int depth)
     {
-        var c = _clusters;
-        if (c == null) return;
         if (depth < 0) depth = 0;
-        while (c.Count > depth) c.RemoveAt(c.Count - 1);
+        var stack = _stack;
+        while (_count > depth)
+        {
+            _count--;
+            if (stack != null) stack[_count] = null!;
+        }
     }
 
     /// <summary>
@@ -588,17 +678,43 @@ public static class HandlerClusterStack
         if (exit != null) throw exit;
     }
 
+    /// <summary>Run the HANDLER-BIND handlers that apply to CONDITION and return, ignoring the
+    /// HANDLER-CASE clauses: for a condition the signaller reports itself afterwards, which only a
+    /// tool watching with HANDLER-BIND should see (COMPILE-FILE's read errors).</summary>
+    internal static void SignalToHandlers(LispCondition condition)
+    {
+        Runtime.CaptureCompilerSource(condition);
+        if (_count == 0) return;
+        var stack = _stack!;
+        for (int i = _count - 1; i >= 0; i--)
+        {
+            var cluster = stack[i];
+            foreach (var binding in cluster)
+            {
+                if (binding.IsHandlerCaseClause || binding.ForHandlerCase) continue;
+                int savedLimit = _typepLimit;
+                _typepLimit = i + 1;
+                bool matches;
+                try { matches = Runtime.IsTruthy(Runtime.Typep(condition, binding.TypeSpec)); }
+                finally { _typepLimit = savedLimit; }
+                if (!matches) continue;
+                RunHandler(i, binding.Handler!, condition);
+                stack = _stack!;
+            }
+        }
+    }
+
     /// <summary>SIGNAL, except that a handler-case clause's transfer is returned
     /// for the caller to throw: each frame the throw crosses costs.</summary>
     internal static HandlerCaseInvocationException? SignalForExit(LispCondition condition)
     {
         Runtime.CaptureCompilerSource(condition);
-        var clusters = _clusters;
-        if (clusters == null) return null;
-        int top = _typepLimit > 0 && _typepLimit - 1 < clusters.Count ? _typepLimit - 1 : clusters.Count;
+        if (_count == 0) return null;
+        var stack = _stack!;
+        int top = _typepLimit > 0 && _typepLimit - 1 < _count ? _typepLimit - 1 : _count;
         for (int i = top - 1; i >= 0; i--)
         {
-            var cluster = clusters[i];
+            var cluster = stack[i];
             foreach (var binding in cluster)
             {
                 // An error raised while testing the binding's type (an unknown type
@@ -615,7 +731,8 @@ public static class HandlerClusterStack
                 if (binding.IsHandlerCaseClause)
                     return new HandlerCaseInvocationException(
                         binding.HcTag ?? cluster, binding.HcClause, condition);
-                RunHandler(clusters, i, binding.Handler!, condition);
+                RunHandler(i, binding.Handler!, condition);
+                stack = _stack!;
             }
         }
         return null;
@@ -623,12 +740,14 @@ public static class HandlerClusterStack
 
     /// <summary>Call a handler-bind handler with its cluster and those above it
     /// removed. Returning normally declines.</summary>
-    private static void RunHandler(List<HandlerBinding[]> clusters, int i,
-                                   LispFunction handler, LispCondition condition)
+    private static void RunHandler(int i, LispFunction handler, LispCondition condition)
     {
-        int n = clusters.Count - i;
-        var saved = clusters.GetRange(i, n);
-        clusters.RemoveRange(i, n);
+        var stack = _stack!;
+        int n = _count - i;
+        var saved = new HandlerBinding[n][];
+        Array.Copy(stack, i, saved, 0, n);
+        for (int k = i; k < _count; k++) stack[k] = null!;
+        _count = i;
         try
         {
             handler.Invoke(condition);
@@ -636,7 +755,7 @@ public static class HandlerClusterStack
         }
         finally
         {
-            clusters.AddRange(saved);
+            for (int j = 0; j < n; j++) PushCluster(saved[j]);
         }
     }
 }
@@ -1238,6 +1357,7 @@ public static class ConditionSystem
             var label = Runtime.IsTruthy(Runtime.Typep(condition, Startup.Sym("STYLE-WARNING")))
                 ? "STYLE-WARNING" : "WARNING";
             var text = $"{label}: {ConditionText.Report(condition)}";
+            if (Runtime.CompilerWarningContext() is { } where) text += where;
             if (DynamicBindings.TryGet(errSym, out var errStream) && errStream is LispOutputStream los)
             {
                 los.Writer.Write(ReplColor.ForStream("WARNING", text, los));

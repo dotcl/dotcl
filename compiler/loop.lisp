@@ -1632,11 +1632,26 @@ collected result will be returned as the value of the LOOP."
       (loop-error "~S is an unknown keyword in FOR or AS clause in LOOP." keyword))
     (apply (car tem) var first-arg data-type (cdr tem))))
 
+;; The number of iterations REPEAT asks for, as a non-negative fixnum: what counting the form
+;; down by 1 until it is negative does (a real X runs floor of X times, a negative one never
+;; runs). A count above a fixnum is the largest fixnum. With the count a fixnum the counter is
+;; a raw int64 and the test needs no generic arithmetic. The check is written out in the
+;; expansion (a helper would be a core function a library cannot copy).
+(defun loop-repeat-count-form (form)
+  (let ((x (gensym "REPEAT")))
+    `(the fixnum
+          (let ((,x ,form))
+            (cond ((typep ,x 'fixnum) (if (minusp ,x) 0 ,x))
+                  ((not (realp ,x)) (error 'type-error :datum ,x :expected-type 'real))
+                  ((<= ,x 0) 0)
+                  ((>= ,x most-positive-fixnum) most-positive-fixnum)
+                  (t (values (floor ,x))))))))
+
 (defun loop-do-repeat ()
   (loop-disallow-conditional :repeat)
   (let ((form (loop-get-form))
-	(type 'real))
-    (let ((var (loop-make-variable (loop-gentemp) form type)))
+	(type 'fixnum))
+    (let ((var (loop-make-variable (loop-gentemp) (loop-repeat-count-form form) type)))
       (push `(when (minusp (decf ,var)) (go end-loop)) *loop-before-loop*)
       (push `(when (minusp (decf ,var)) (go end-loop)) *loop-after-body*)
       ;; FIXME: What should
@@ -2150,8 +2165,6 @@ collected result will be returned as the value of the LOOP."
 	((null prep-phrases) (loop-error "Missing OF or IN in ~S iteration path.")))
   (let ((ht-var (loop-gentemp 'loop-hashtab-))
 	(vec-var (loop-gentemp 'loop-hashtab-vec-))
-	(idx-var (loop-gentemp 'loop-hashtab-idx-))
-	(end-var (loop-gentemp 'loop-hashtab-end-))
 	(dummy-predicate-var nil)
 	(post-steps nil))
     (multiple-value-bind (other-var other-p)
@@ -2175,7 +2188,7 @@ collected result will be returned as the value of the LOOP."
 	(if (eq which 'hash-key)
 	    (setq key-var variable val-var (and other-p other-var))
 	    (setq key-var (and other-p other-var) val-var variable))
-	(push `(%loop-hash-walk (,vec-var ,idx-var ,end-var) ,ht-var) *loop-wrappers*)
+	(push `(%loop-hash-walk (,vec-var) ,ht-var) *loop-wrappers*)
 	(when (consp key-var)
 	  (setq post-steps `(,key-var ,(setq key-var (loop-gentemp 'loop-hash-key-temp-))
 			     ,@post-steps))
@@ -2189,14 +2202,12 @@ collected result will be returned as the value of the LOOP."
 	  ()					;pre-test
 	  ()					;parallel steps
 	  (not
-	   ;; Walk the snapshot vector (key, value, key, value, ...) directly: no
-	   ;; iterator closure and no multiple values per step. KEY-VAR and VAL-VAR are
+	   ;; Walk the entries MAPHASH walks (a pooled snapshot): no iterator closure and no multiple values per step. KEY-VAR and VAL-VAR are
 	   ;; only assigned while there are entries left, as before.
-	   (let ((,temp-predicate-var (< ,idx-var ,end-var)))
+	   (let ((,temp-predicate-var (%hash-walk-next ,vec-var)))
 	     (when ,temp-predicate-var
-	       (setq ,val-var (svref ,vec-var (the fixnum (1+ ,idx-var))))
-	       (setq ,key-var (svref ,vec-var ,idx-var))
-	       (setq ,idx-var (the fixnum (+ ,idx-var 2))))
+	       (setq ,val-var (%hash-walk-value ,vec-var))
+	       (setq ,key-var (%hash-walk-key ,vec-var)))
 	     (setq ,dummy-predicate-var ,temp-predicate-var)))	;post-test
 	  ,post-steps)))))
 
@@ -2775,56 +2786,159 @@ collected result will be returned as the value of the LOOP."
 (defconstant +loop-guard-bound+ (expt 2 61))
 
 (defun %loop-tree-mentions-loop-p (x)
-  (cond ((consp x) (or (%loop-tree-mentions-loop-p (car x)) (%loop-tree-mentions-loop-p (cdr x))))
+  (cond ((and (consp x) (eq (car x) (quote quote))) nil) ; a constant may be circular
+        ((consp x) (or (%loop-tree-mentions-loop-p (car x)) (%loop-tree-mentions-loop-p (cdr x))))
         (t (and (symbolp x) x (string= (symbol-name x) "LOOP")))))
 
 (defun %loop-tree-size (x)
-  (if (consp x) (+ 1 (%loop-tree-size (car x)) (%loop-tree-size (cdr x))) 0))
+  (cond ((not (consp x)) 0)
+        ((eq (car x) (quote quote)) 1) ; a constant may be circular
+        (t (+ 1 (%loop-tree-size (car x)) (%loop-tree-size (cdr x))))))
 
 (defun %loop-kw-p (x name)
   (and (symbolp x) x (string= (symbol-name x) name)))
 
+(defun %loop-parse-for-clause (c)
+  "Parse one FOR/AS arithmetic clause of C, returning (VALUES VAR START LIMIT LIMIT-KW BY-VAR BY-CONST REST)."
+  (when (and (consp c) (or (%loop-kw-p (car c) "FOR") (%loop-kw-p (car c) "AS"))
+             (consp (cdr c)) (symbolp (cadr c)) (cadr c)
+             (consp (cddr c)) (or (%loop-kw-p (caddr c) "FROM") (%loop-kw-p (caddr c) "UPFROM"))
+             (consp (cdddr c))
+             (consp (cddddr c))
+             (or (%loop-kw-p (car (cddddr c)) "TO") (%loop-kw-p (car (cddddr c)) "UPTO")
+                 (%loop-kw-p (car (cddddr c)) "BELOW"))
+             (consp (cdr (cddddr c))))
+    (let* ((var (cadr c))
+           (start (cadddr c))
+           (limit-kw (car (cddddr c)))
+           (limit (cadr (cddddr c)))
+           (rest (cddr (cddddr c)))
+           (by-p (and (consp rest) (%loop-kw-p (car rest) "BY") (consp (cdr rest))))
+           (by (and by-p (cadr rest)))
+           (rest (if by-p (cddr rest) rest)))
+      (values var start limit limit-kw
+              (and by (not (integerp by)) by)
+              (and (integerp by) by)
+              rest))))
+
+(defun %loop-form-mentions-any-p (form syms)
+  (cond ((symbolp form) (member form syms :test #'eq))
+        ((and (consp form) (eq (car form) (quote quote))) nil)
+        ((consp form) (or (%loop-form-mentions-any-p (car form) syms)
+                          (%loop-form-mentions-any-p (cdr form) syms)))
+        (t nil)))
+
+(defun %loop-fixnum-bound-p (form)
+  (or (dotcl.cil-compiler::fixnum-typed-p form)
+      (and (consp form) (eq (car form) 'the) (eq (cadr form) 'fixnum))))
+
+(defun %loop-unmovable-p (form)
+  "T when FORM, a WITH value or a FOR bound, cannot be evaluated ahead of the loop: it can leave
+   through the loop's block, or a macro or symbol macro in it can read a variable the loop binds."
+  (labels ((exits-p (x)
+             (loop
+               (cond ((consp x)
+                      (cond ((eq (car x) 'quote) (return nil))
+                            ((exits-p (car x)) (return t))
+                            (t (setf x (cdr x)))))
+                     (t (return (and x (symbolp x)
+                                     (member (symbol-name x) '("RETURN" "RETURN-FROM" "GO" "LOOP-FINISH")
+                                             :test #'string=)
+                                     t)))))))
+    (or (exits-p form)
+        (dotcl.cil-compiler::%let-subst-hidden-reads-p form))))
+
 (defun %loop-guard-expansion (clauses)
-  "CLAUSES is the loop's body. Return the guarded two-copy expansion, or NIL
-when the loop is not of the form (for VAR from START to/upto/below LIMIT [by STEP] ...)."
-  (let ((c clauses))
-    (when (and (consp c)
-               (or (%loop-kw-p (car c) "FOR") (%loop-kw-p (car c) "AS"))
-               (consp (cdr c)) (symbolp (cadr c)) (cadr c)
-               (consp (cddr c)) (or (%loop-kw-p (caddr c) "FROM") (%loop-kw-p (caddr c) "UPFROM"))
-               (consp (cdddr c))
-               (consp (cddddr c))
-               (or (%loop-kw-p (car (cddddr c)) "TO") (%loop-kw-p (car (cddddr c)) "UPTO")
-                   (%loop-kw-p (car (cddddr c)) "BELOW"))
-               (consp (cdr (cddddr c))))
-      (let* ((var (cadr c))
-             (start (cadddr c))
-             (limit-kw (car (cddddr c)))
-             (limit (cadr (cddddr c)))
-             (rest (cddr (cddddr c)))
-             (by-p (and (consp rest) (%loop-kw-p (car rest) "BY") (consp (cdr rest))))
-             (by (and by-p (cadr rest)))
-             (by-const (and by-p (integerp by) (plusp by)))
-             (by-var (and by-p (not by-const)))
-             (tail (if by-p (cddr rest) rest)))
-        (when (and (not (and (integerp start) (or (not by-p) (integerp by))))
-                   ;; the next token must not join this clause to another with AND
-                   (not (and (consp tail) (%loop-kw-p (car tail) "AND")))
-                   ;; no nested loop (the copies would multiply), and a body small
-                   ;; enough that two copies cost little
-                   (not (%loop-tree-mentions-loop-p tail))
-                   (< (%loop-tree-size tail) 80))
-          (let* ((s (gensym "S")) (l (gensym "L")) (b (gensym "B"))
-                 (hi +loop-guard-bound+) (lo (- +loop-guard-bound+))
-                 (r `(integer ,lo ,hi)) (rb `(integer 1 ,hi))
-                 (fast `(,(car c) ,var of-type fixnum from (the ,r ,s) ,limit-kw (the ,r ,l)
-                         ,@(cond (by-const `(by ,by)) (by-var `(by (the ,rb ,b)))) ,@tail))
-                 (slow `(,(car c) ,var from ,s ,limit-kw ,l
-                         ,@(cond (by-const `(by ,by)) (by-var `(by ,b))) ,@tail)))
-            `(let* ((,s ,start) (,l ,limit) ,@(when by-var `((,b ,by))))
-               (if (and (typep ,s ',r) (typep ,l ',r) ,@(when by-var `((typep ,b ',rb))))
-                   ,(loop-standard-expansion fast nil *loop-ansi-universe*)
-                   ,(loop-standard-expansion slow nil *loop-ansi-universe*)))))))))
+  "CLAUSES is the loop's body. Return the guarded two-copy expansion, or NIL."
+  (let ((withs '()) (fors '()) (c clauses))
+    ;; Simple WITH VAR = FORM clauses are evaluated once before the guarded loops.
+    (loop while (and (consp c) (%loop-kw-p (car c) "WITH"))
+          do (when (or (not (consp (cdr c))) (not (consp (cddr c))) (not (consp (cdddr c)))
+                       (not (%loop-kw-p (caddr c) "="))
+                       (not (symbolp (cadr c))) (not (cadr c)))
+               (return-from %loop-guard-expansion nil))
+             (push (list (cadr c) (cadddr c)) withs)
+             (setq c (cddddr c)))
+    ;; One or more arithmetic FOR/AS clauses.
+    (let ((stop nil))
+      (loop while (and (not stop) (consp c)
+                       (or (%loop-kw-p (car c) "FOR") (%loop-kw-p (car c) "AS")))
+            do (multiple-value-bind (var start limit limit-kw by-var by-const rest)
+                   (%loop-parse-for-clause c)
+                 (if (null var)
+                     (if fors (setq stop t) (return-from %loop-guard-expansion nil))
+                     (progn
+                       (when (and (consp rest) (%loop-kw-p (car rest) "AND"))
+                         (return-from %loop-guard-expansion nil))
+                       (push (list var start limit limit-kw by-var by-const) fors)
+                       (setq c rest))))))
+    (setq withs (nreverse withs) fors (nreverse fors))
+    (when (and fors
+               (some (lambda (spec) (not (integerp (second spec)))) fors)
+               (not (and (consp c) (%loop-kw-p (car c) "AND")))
+               (not (%loop-tree-mentions-loop-p c))
+               (< (%loop-tree-size c) 80)
+               (notany (lambda (w) (%loop-unmovable-p (second w))) withs)
+               (notany (lambda (spec)
+                         (some #'%loop-unmovable-p
+                               (list (second spec) (third spec) (fifth spec))))
+                       fors)
+               (let ((vars (mapcar #'first fors)))
+                 (notany (lambda (spec)
+                           (some (lambda (x) (%loop-form-mentions-any-p x vars))
+                                 (list (second spec) (third spec) (fifth spec))))
+                         fors)))
+      (let* ((hi +loop-guard-bound+) (lo (- +loop-guard-bound+))
+             (r `(integer ,lo ,hi)) (rb `(integer 1 ,hi))
+             (bindings (mapcar (lambda (w) (list (first w) (second w))) withs))
+             (raw-bounds '())
+             (guard-tests '())
+             (fast-fors '()) (slow-fors '()))
+        (dolist (spec fors)
+          (destructuring-bind (var start limit limit-kw by-var by-const) spec
+            (if (and (dotcl.cil-compiler::fixnum-typed-p start)
+                     (dotcl.cil-compiler::fixnum-typed-p limit)
+                     (or (null by-var) (dotcl.cil-compiler::fixnum-typed-p by-var)))
+                ;; Bound here as well, so that every clause's forms keep their order.
+                (flet ((hoist (form)
+                         (if (integerp form)
+                             form
+                             (let ((tmp (gensym "LT")))
+                               (setf bindings (append bindings (list (list tmp form))))
+                               (push tmp raw-bounds)
+                               tmp))))
+                  (let* ((s (hoist start))
+                         (l (hoist limit))
+                         (clause `(for ,var from ,s ,limit-kw ,l
+                                       ,@(cond (by-const `(by ,by-const))
+                                               (by-var `(by ,(hoist by-var)))))))
+                    (push clause fast-fors)
+                    (push clause slow-fors)))
+                (let ((s (gensym "LS")) (l (gensym "LL")) (b (and by-var (gensym "LB"))))
+                  (setf bindings (append bindings (list (list s start) (list l limit))))
+                  (when b (setf bindings (append bindings (list (list b by-var)))))
+                  (when (%loop-fixnum-bound-p start) (push s raw-bounds))
+                  (when (%loop-fixnum-bound-p limit) (push l raw-bounds))
+                  (when (and b (%loop-fixnum-bound-p by-var)) (push b raw-bounds))
+                  (push `(typep ,s ',r) guard-tests)
+                  (push `(typep ,l ',r) guard-tests)
+                  (when b (push `(typep ,b ',rb) guard-tests))
+                  (push `(for ,var
+                           of-type fixnum from (the ,r ,s) ,limit-kw (the ,r ,l)
+                           ,@(cond (by-const `(by ,by-const))
+                                   (b `(by (the ,rb ,b)))))
+                        fast-fors)
+                  (push `(for ,var from ,s ,limit-kw ,l
+                           ,@(cond (by-const `(by ,by-const))
+                                   (b `(by ,b))))
+                        slow-fors)))))
+        (let ((fast-clauses (append (apply #'append (nreverse fast-fors)) c))
+              (slow-clauses (append (apply #'append (nreverse slow-fors)) c)))
+          `(let* ,bindings
+             ,@(when raw-bounds `((declare (type fixnum ,@raw-bounds))))
+             (if (and ,@guard-tests)
+                 ,(loop-standard-expansion fast-clauses nil *loop-ansi-universe*)
+                 ,(loop-standard-expansion slow-clauses nil *loop-ansi-universe*))))))))
 
 ;;; Register LOOP in dotcl's macro table
 (setf (gethash 'loop dotcl.cil-compiler::*macros*)

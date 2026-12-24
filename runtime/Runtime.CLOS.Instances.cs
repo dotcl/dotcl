@@ -294,6 +294,81 @@ public static partial class Runtime
     private static LispObject SharedInitializeCore(LispObject instArg, LispObject slotNames0,
                                                    LispObject[] initargs, int start)
     {
+        // The slot tables of a class redefined meanwhile (see LispClass.FinalizeSeq) can tear this read: an index
+        // error, or another error the half-rewritten tables lead to. Run again once the redefinition is done:
+        // wait until no finalization is running, not for a count of attempts (a redefining thread that is not
+        // scheduled for a while on a loaded machine outlasts any count). An error with the class stable over
+        // the whole attempt is the call's own and propagates.
+        long deadline = 0;
+        int stableTries = 0;
+        for (;;)
+        {
+            var cls = (instArg as LispInstance)?.Class;
+            int seq = cls?.FinalizeSeq ?? 0;
+            var outerClass = SiClass; int outerSeq = SiSeq;
+            SiClass = cls; SiSeq = seq;
+            try { return SharedInitializeCoreBody(instArg, slotNames0, initargs, start); }
+            catch (Exception e) when (cls != null && SharedInitializeRetry(e, cls, seq, ref deadline, ref stableTries))
+            {
+            }
+            finally { SiClass = outerClass; SiSeq = outerSeq; }
+        }
+    }
+
+    /// <summary>The class whose slot tables SHARED-INITIALIZE (running in this thread) reads, and its FinalizeSeq when the
+    /// call began: a slot lookup that fails for a slot definition taken from tables rewritten meanwhile is then a torn
+    /// read, not an error of the program (see TornOrSlotError).</summary>
+    [ThreadStatic] internal static LispClass? SiClass;
+    [ThreadStatic] internal static int SiSeq;
+
+    /// <summary>What a failed lookup of a slot definition in CLS is: a TornClassTableException (a plain exception, which no
+    /// Lisp handler sees, so SharedInitializeCore can run the call again) when CLS was finalized since this thread's
+    /// SHARED-INITIALIZE began; the LISP-level error with MESSAGE otherwise.</summary>
+    internal static Exception TornOrSlotError(LispClass cls, string message)
+        => ReferenceEquals(SiClass, cls) && cls.FinalizeSeq != SiSeq
+            ? new TornClassTableException()
+            : new LispErrorException(new LispError(message));
+
+    /// <summary>Whether SharedInitializeCore runs again after E. During a redefinition (the class's FinalizeSeq odd
+    /// at the start of the attempt, or changed since): any of the errors a torn read leads to, once the
+    /// finalization is over. With the class stable over the attempt: an index error only, a few times (an instance
+    /// made obsolete since the dispatch, which the next attempt brings up to date); anything else is the call's own.
+    /// Never while this thread holds the class's DefLock.</summary>
+    private static bool SharedInitializeRetry(Exception e, LispClass cls, int seq, ref long deadline, ref int stableTries)
+    {
+        if (System.Threading.Monitor.IsEntered(cls.DefLock)) return false;
+        if ((seq & 1) != 0 || cls.FinalizeSeqFence != seq)
+        {
+            if (!(e is IndexOutOfRangeException or NullReferenceException or InvalidCastException or ArgumentException
+                  or KeyNotFoundException or InvalidOperationException or LispErrorException or TornClassTableException))
+                return false;
+            return SharedInitializeRetryWait(cls, ref deadline);
+        }
+        if (e is IndexOutOfRangeException && stableTries++ < 16)
+        {
+            System.Threading.Thread.Yield();
+            return true;
+        }
+        return false;
+    }
+
+    /// <summary>Waits for a running finalization of CLS to end, for at most about 10 s over all the waits of one
+    /// call (DEADLINE, the Stopwatch tick to stop at, 0 before the first); false when that time is used up.</summary>
+    private static bool SharedInitializeRetryWait(LispClass cls, ref long deadline)
+    {
+        long now = System.Diagnostics.Stopwatch.GetTimestamp();
+        if (deadline == 0) deadline = now + 10 * System.Diagnostics.Stopwatch.Frequency;
+        for (int spin = 0; (cls.FinalizeSeq & 1) != 0; spin++)
+        {
+            if (System.Diagnostics.Stopwatch.GetTimestamp() > deadline) return false;
+            if (spin < 50) System.Threading.Thread.Yield(); else System.Threading.Thread.Sleep(1);
+        }
+        return now <= deadline;
+    }
+
+    private static LispObject SharedInitializeCoreBody(LispObject instArg, LispObject slotNames0,
+                                                   LispObject[] initargs, int start)
+    {
         LispObject obj = instArg;
         if (obj is LispInstanceCondition lic) obj = lic.Instance;
         // A class metaobject under a custom metaclass: initialize the metaclass-added
@@ -320,14 +395,15 @@ public static partial class Runtime
                 bool fromInitarg = false;
                 for (int i = start; i + 1 < initargs.Length; i += 2)
                     if (initargs[i] is Symbol k && Array.Exists(es.Initargs, ia => ia.Name == k.Name))
-                    { (klass.EnsureExtraSlots())[sn] = initargs[i + 1]; fromInitarg = true; break; }
+                    { StoreExtraMetaSlot(klass, meta, es, initargs[i + 1]); fromInitarg = true; break; }
                 if (fromInitarg) continue;
                 bool inNames = slotNames0 is T;
                 if (!inNames) for (var c = slotNames0; c is Cons cc; c = cc.Cdr) if (cc.Car is Symbol s2 && s2.Name == sn) { inNames = true; break; }
-                bool bound = klass.ExtraSlots != null && klass.ExtraSlots.TryGetValue(sn, out var ev) && ev != null;
+                bool bound = GetMetaSlot(klass, sn) != null;
                 if (inNames && !bound && es.InitformThunk is { } thunk)
-                    (klass.EnsureExtraSlots())[sn] = MultipleValues.Primary(thunk.Invoke(Array.Empty<LispObject>()));
+                    StoreExtraMetaSlot(klass, meta, es, MultipleValues.Primary(thunk.Invoke(Array.Empty<LispObject>())));
             }
+            PrepareCustomAccessorMethods(klass);
             return klass;
         }
         // A generic function under a user-defined generic function class: the same
@@ -353,7 +429,7 @@ public static partial class Runtime
                 bool fromInitarg = false;
                 for (int i = start; i + 1 < initargs.Length; i += 2)
                     if (initargs[i] is Symbol k && Array.Exists(es.Initargs, ia => ia.Name == k.Name))
-                    { (gfInit.EnsureExtraSlots())[sn] = initargs[i + 1]; fromInitarg = true; break; }
+                    { StoreExtraMetaSlot(gfInit, gfClass, es, initargs[i + 1]); fromInitarg = true; break; }
                 if (fromInitarg) continue;
                 bool inNames = slotNames0 is T;
                 if (!inNames)
@@ -362,8 +438,7 @@ public static partial class Runtime
                 bool bound = gfInit.ExtraSlots != null
                     && gfInit.ExtraSlots.TryGetValue(sn, out var gv0) && gv0 != null;
                 if (inNames && !bound && es.InitformThunk is { } gfThunk)
-                    (gfInit.EnsureExtraSlots())[sn] =
-                        MultipleValues.Primary(gfThunk.Invoke(Array.Empty<LispObject>()));
+                    StoreExtraMetaSlot(gfInit, gfClass, es, MultipleValues.Primary(gfThunk.Invoke(Array.Empty<LispObject>())));
             }
             return gfInit;
         }
@@ -384,7 +459,7 @@ public static partial class Runtime
                 bool fromInitarg = false;
                 for (int i = start; i + 1 < initargs.Length; i += 2)
                     if (initargs[i] is Symbol k && Array.Exists(es.Initargs, ia => ia.Name == k.Name))
-                    { (methInit.EnsureExtraSlots())[sn] = initargs[i + 1]; fromInitarg = true; break; }
+                    { StoreExtraMetaSlot(methInit, methClass, es, initargs[i + 1]); fromInitarg = true; break; }
                 if (fromInitarg) continue;
                 bool inNames = slotNames0 is T;
                 if (!inNames)
@@ -393,8 +468,7 @@ public static partial class Runtime
                 bool bound = methInit.ExtraSlots != null
                     && methInit.ExtraSlots.TryGetValue(sn, out var mv0) && mv0 != null;
                 if (inNames && !bound && es.InitformThunk is { } methThunk)
-                    (methInit.EnsureExtraSlots())[sn] =
-                        MultipleValues.Primary(methThunk.Invoke(Array.Empty<LispObject>()));
+                    StoreExtraMetaSlot(methInit, methClass, es, MultipleValues.Primary(methThunk.Invoke(Array.Empty<LispObject>())));
             }
             return methInit;
         }
@@ -425,7 +499,7 @@ public static partial class Runtime
                     bool fromInitarg = false;
                     for (int i = start; i + 1 < initargs.Length; i += 2)
                         if (initargs[i] is Symbol k && Array.Exists(es.Initargs, ia => ia.Name == k.Name))
-                        { (sdInit.EnsureExtraSlots())[sn] = initargs[i + 1]; fromInitarg = true; break; }
+                        { StoreExtraMetaSlot(sdInit, sdClass, es, initargs[i + 1]); fromInitarg = true; break; }
                     if (fromInitarg) continue;
                     bool inNames = slotNames0 is T;
                     if (!inNames)
@@ -434,8 +508,7 @@ public static partial class Runtime
                     bool bound = sdInit.ExtraSlots != null
                         && sdInit.ExtraSlots.TryGetValue(sn, out var sv0) && sv0 != null;
                     if (inNames && !bound && es.InitformThunk is { } sdThunk)
-                        (sdInit.EnsureExtraSlots())[sn] =
-                            MultipleValues.Primary(sdThunk.Invoke(Array.Empty<LispObject>()));
+                        StoreExtraMetaSlot(sdInit, sdClass, es, MultipleValues.Primary(sdThunk.Invoke(Array.Empty<LispObject>())));
                 }
                 return sdInit;
             }
@@ -458,7 +531,7 @@ public static partial class Runtime
             if (setfSvuc != null)
                 setfSvuc.Invoke(new LispObject[] { val, cls, inst, slot });
             else
-                inst.Slots[idx] = val;
+                TryStoreSlotStable(inst, slot, idx, val);   // the slot gone with a redefinition meanwhile: nothing to store
         }
 
         // Validate initargs: must be even count of key-value pairs with symbol keys
@@ -528,11 +601,45 @@ public static partial class Runtime
             }
         }
 
-        // Step 2: Apply initforms for slots specified by slot-names that are still unbound
+        // Step 2: Apply initforms for slots specified by slot-names that are still unbound.
+        // The cheap tests come first and the boundness test last: with a custom metaclass the
+        // boundness test is a call of SLOT-BOUNDP-USING-CLASS, which a program may define (a lazily
+        // loading slot, say), so it is made only for a slot that has an initform, is named by
+        // SLOT-NAMES and was not just set from an initarg.
         bool allSlots = slotNames is T;
+        if (!allSlots && slotNames is Nil) return instArg; // slot-names NIL: no initforms
         for (int i = 0; i < cls.EffectiveSlots.Length; i++)
         {
             var slotDef = cls.EffectiveSlots[i];
+            if (slotDef.InitformThunk == null) continue; // no initform
+            bool setNow = i < 64
+                ? (slotsSetMask & (1L << i)) != 0
+                : slotsSetWide != null && slotsSetWide.Contains(i);
+            if (setNow) continue; // set from an initarg of this call
+            if (!allSlots)
+            {
+                // slot-names is a list of symbols; check if this slot's name is in it
+                string slotName = slotDef.Name.Name;
+                LispObject cur = slotNames;
+                bool named = false;
+                while (cur is Cons cc)
+                {
+                    string n = cc.Car switch
+                    {
+                        Symbol sym => sym.Name,
+                        _ => cc.Car.ToString()!
+                    };
+                    if (n == slotName
+                        && (!cls.HasSymbolCollision || cc.Car is not Symbol csym
+                            || LispClass.SameSlotName(csym, slotDef.Name)))
+                    {
+                        named = true;
+                        break;
+                    }
+                    cur = cc.Cdr;
+                }
+                if (!named) continue;
+            }
             bool isBound;
             if (slotDef.IsClassAllocation)
             {
@@ -549,46 +656,17 @@ public static partial class Runtime
             }
             else
             {
-                isBound = inst.Slots[i] != null;
+                // By name against the class as it is now: a redefinition since this call began moved the indices,
+                // and a slot it removed has no initform left to run.
+                isBound = SlotBoundStable(inst, slotDef, i) != 0;
             }
             if (isBound) continue;
-            if (slotDef.InitformThunk == null) continue; // no initform
 
-            if (allSlots)
-            {
-                var val = slotDef.InitformThunk!.Invoke();
-                if (slotDef.IsClassAllocation)
-                    FindClassSlotOwner(cls, slotDef.Name.Name).ClassSlotValues[slotDef.Name.Name] = val;
-                else
-                    StoreInstanceSlot(slotDef, i, val);
-            }
-            else if (slotNames is not Nil)
-            {
-                // slot-names is a list of symbols; check if this slot's name is in it
-                string slotName = slotDef.Name.Name;
-                LispObject cur = slotNames;
-                while (cur is Cons cc)
-                {
-                    string n = cc.Car switch
-                    {
-                        Symbol sym => sym.Name,
-                        _ => cc.Car.ToString()!
-                    };
-                    if (n == slotName
-                        && (!cls.HasSymbolCollision || cc.Car is not Symbol csym
-                            || LispClass.SameSlotName(csym, slotDef.Name)))
-                    {
-                        var val = slotDef.InitformThunk!.Invoke();
-                        if (slotDef.IsClassAllocation)
-                            FindClassSlotOwner(cls, slotDef.Name.Name).ClassSlotValues[slotDef.Name.Name] = val;
-                        else
-                            StoreInstanceSlot(slotDef, i, val);
-                        break;
-                    }
-                    cur = cc.Cdr;
-                }
-            }
-            // if slotNames is NIL, skip initforms
+            var val = slotDef.InitformThunk!.Invoke();
+            if (slotDef.IsClassAllocation)
+                FindClassSlotOwner(cls, slotDef.Name.Name).ClassSlotValues[slotDef.Name.Name] = val;
+            else
+                StoreInstanceSlot(slotDef, i, val);
         }
 
         return instArg; // return original instance (possibly wrapped)
@@ -715,6 +793,10 @@ public static partial class Runtime
            && ReferenceEquals(plan.SourceDefaults, cls.DefaultInitargs)
            && cls.HasSimpleInitialization && cls.Metaclass == null ? plan : null;
 
+    /// <summary>How many MAKE-INSTANCE calls with eight or more initargs found their slots by the
+    /// position of the keys (CtorPlan.TryMake). A diagnostic for tests.</summary>
+    public static long CtorKeySequenceHits;
+
     [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     private static LispInstance? MakeFromPlan(CtorPlan plan, LispObject[] initargs)
     {
@@ -732,7 +814,7 @@ public static partial class Runtime
     {
         if (!plan.KeysKnown(initargs)) return null;
         var effective = plan.EffectiveInitargs(initargs);
-        var inst = new LispInstance(plan.Class, plan.Layout);
+        var inst = new LispInstance(plan.Class, plan.Layout, plan.SlotCount);
         RunBeforesFillAfters(plan, inst, effective, initargs.Length);
         return inst;
     }
@@ -746,7 +828,7 @@ public static partial class Runtime
     {
         if (!plan.KeysKnown(initargs)) return null;
         var effective = plan.EffectiveInitargs(initargs);
-        var inst = new LispInstance(plan.Class, plan.Layout);
+        var inst = new LispInstance(plan.Class, plan.Layout, plan.SlotCount);
         var chain = plan.AroundChain ??= BuildAroundChain(plan);
         var args = new LispObject[effective.Length + 1];
         args[0] = inst;
@@ -925,6 +1007,8 @@ public static partial class Runtime
         else
             throw new LispErrorException(new LispTypeError("MAKE-INSTANCE: invalid class specifier", classSpec));
 
+        RunFinalizeHooks(cls);
+
         // A class that has not been finalized because it, or a superclass, is still
         // forward-referenced has no precedence list or slots to build an instance from.
         // (DEFCLASS accepts such a superclass; making an instance is where it is an error.)
@@ -935,6 +1019,32 @@ public static partial class Runtime
 
         if (LivePlan(cls) is { } plan && MakeFromPlan(plan, initargs) is { } made)
             return made;
+
+        // The paths below read several of the class's tables one after another; a class
+        // redefined meanwhile (another thread, a reload) can tear that read into an index
+        // error. Run again once the redefinition is done.
+        for (;;)
+        {
+            int seq = cls.FinalizeSeq;
+            try
+            {
+                var made2 = MakeInstanceOfNoPlan(cls, initargs);
+                // Built while the class was being redefined: its slots may have been laid out by
+                // a half-rewritten table. Build it again.
+                if (cls.FinalizeSeqFence == seq && (seq & 1) == 0) return made2;
+                if (System.Threading.Monitor.IsEntered(cls.DefLock)) return made2;
+                System.Threading.Thread.Yield();
+            }
+            catch (Exception e) when ((e is IndexOutOfRangeException || e is NullReferenceException)
+                && ((seq & 1) != 0 || cls.FinalizeSeq != seq) && !System.Threading.Monitor.IsEntered(cls.DefLock))
+            {
+                System.Threading.Thread.Yield();
+            }
+        }
+    }
+
+    private static LispObject MakeInstanceOfNoPlan(LispClass cls, LispObject[] initargs)
+    {
 
         // A class metaobject class makes a class, not an ordinary instance. Checked
         // before the initarg validation below: :DIRECT-SUPERCLASSES and :DIRECT-SLOTS
@@ -1316,13 +1426,27 @@ public static partial class Runtime
 
     // After ValidateInitargs accepted INITARGS under EPOCH: remember each key's slot.
     // :ALLOW-OTHER-KEYS is never remembered, so a call that passes it keeps validating.
+    // Under the class's DefLock: a plan's slot indices, slot count and layout must all describe
+    // one finalization, and a concurrent redefine-class rewrites them in steps.
     private static void RecordCtorKeys(LispClass cls, LispObject[] initargs, int epoch, LispMethod[] afters,
                                        LispMethod[]? sharedAfters = null, LispMethod[]? befores = null,
                                        LispMethod[]? sharedBefores = null, LispMethod[]? arounds = null,
                                        LispMethod[]? sharedArounds = null)
     {
+        lock (cls.DefLock)
+            RecordCtorKeysLocked(cls, initargs, epoch, afters, sharedAfters, befores, sharedBefores, arounds, sharedArounds);
+    }
+
+    private static void RecordCtorKeysLocked(LispClass cls, LispObject[] initargs, int epoch, LispMethod[] afters,
+                                       LispMethod[]? sharedAfters, LispMethod[]? befores,
+                                       LispMethod[]? sharedBefores, LispMethod[]? arounds,
+                                       LispMethod[]? sharedArounds)
+    {
         var plan = cls.Ctor;
-        if (plan == null || plan.Epoch != epoch)
+        // A plan from before a redefinition describes the old layout; keys recorded into it from the
+        // class's current tables would pair old slot count and layout with new indices.
+        if (plan == null || plan.Epoch != epoch
+            || !ReferenceEquals(plan.Layout, cls.Layout) || plan.SlotCount != cls.EffectiveSlots.Length)
         {
             if (GenericFunction.MethodEpoch != epoch) return;
             // A MAKE-INSTANCE method of the program applies to the class: no fast plan.
@@ -1565,7 +1689,9 @@ public static partial class Runtime
             }
         }
 
-        if (!allowOtherKeys)
+        // MAKE-CONDITION and ERROR / SIGNAL / WARN with a condition class ignore an initarg the class
+        // does not name (SBCL does; CLHS 9.1 gives the condition's initargs no stricter reading).
+        if (!allowOtherKeys && !IsConditionClass(cls))
         {
             var validKeys = cls.CachedValidInitargKeys;
             if (validKeys == null)

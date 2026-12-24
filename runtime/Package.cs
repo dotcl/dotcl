@@ -476,18 +476,39 @@ public class Package : LispObject
         || Name.StartsWith("DOTCL-", StringComparison.Ordinal)
         || Name.StartsWith("DOTCL.", StringComparison.Ordinal);
 
+    /// <summary>Odd while EXPORT, UNEXPORT or SHADOWING-IMPORT is moving a symbol between the tables (it is in both then, or
+    /// switching), and a different even number after each move: a reader that did not find a name looks again when
+    /// a move was going on or finished meanwhile.</summary>
+    private long _moveSeq;
+
+    private void BeginMove() => System.Threading.Interlocked.Increment(ref _moveSeq);
+    private void EndMove() => System.Threading.Interlocked.Increment(ref _moveSeq);
+
     public (Symbol symbol, SymbolStatus status) FindSymbol(string name)
     {
-        if (_externalSymbols.TryGetValue(name, out var sym))
-            return (sym, SymbolStatus.External);
-        if (_internalSymbols.TryGetValue(name, out sym))
-            return (sym, SymbolStatus.Internal);
-        foreach (var pkg in _useSnapshot)
+        var spin = new System.Threading.SpinWait();
+        for (;;)
         {
-            if (pkg._externalSymbols.TryGetValue(name, out sym))
-                return (sym, SymbolStatus.Inherited);
+            long seq = System.Threading.Volatile.Read(ref _moveSeq);
+            if (_externalSymbols.TryGetValue(name, out var sym))
+                return (sym, SymbolStatus.External);
+            if (_internalSymbols.TryGetValue(name, out sym))
+                return (sym, SymbolStatus.Internal);
+            foreach (var pkg in _useSnapshot)
+            {
+                if (pkg._externalSymbols.TryGetValue(name, out sym))
+                    return (sym, SymbolStatus.Inherited);
+            }
+            // Not found. The tables are read one after the other without the lock: a symbol moved from one to the other
+            // between the two reads is in neither as far as this reader saw. If no move was going on or finished since the
+            // first read, the name is not here.
+            // The fence keeps the table reads above from being carried below the second look at the sequence (a
+            // weakly ordered CPU may do so; this is a sequence lock, and its reader needs the load-load barrier).
+            System.Threading.Thread.MemoryBarrier();
+            if ((seq & 1) == 0 && seq == System.Threading.Volatile.Read(ref _moveSeq))
+                return (null!, SymbolStatus.None);
+            spin.SpinOnce();
         }
-        return (null!, SymbolStatus.None);
     }
 
     public (Symbol symbol, bool isNew) Intern(string name)
@@ -532,11 +553,12 @@ public class Package : LispObject
 
             if (status == SymbolStatus.None)
             {
-                // Symbol is not accessible at all - signal package-error
-                var err = new LispError($"EXPORT: symbol {sym.Name} is not accessible in package {Name}");
-                err.ConditionTypeName = "PACKAGE-ERROR";
-                err.PackageRef = new LispString(Name);
-                throw new LispErrorException(err);
+                // CLHS EXPORT: a correctable package-error; CONTINUE imports the symbol, which is
+                // then exported.
+                Runtime.PackageCerror(this, $"Import {sym.Name} into {Name} and go on to export it.",
+                    "EXPORT: symbol ~A is not accessible in package ~A", new LispString(sym.Name), new LispString(Name));
+                Import(sym);
+                (found, status) = FindSymbol(sym.Name);
             }
 
             if (status == SymbolStatus.External && ReferenceEquals(found, sym))
@@ -625,10 +647,18 @@ public class Package : LispObject
                 TouchSymbols();
             }
 
-            _internalSymbols.TryRemove(sym.Name, out _);
-            TouchSymbols();
-            _externalSymbols[sym.Name] = sym;
-            TouchSymbols();
+            // The external table first, then the internal one is emptied: FINDSYMBOL reads the tables without the
+            // lock, external before internal, so at every moment it finds the symbol in one of them. (Removing it
+            // from the internal table first left a moment in which the symbol was in neither.)
+            BeginMove();
+            try
+            {
+                _externalSymbols[sym.Name] = sym;
+                TouchSymbols();
+                _internalSymbols.TryRemove(sym.Name, out _);
+                TouchSymbols();
+            }
+            finally { EndMove(); }
         }
     }
 
@@ -788,10 +818,16 @@ public class Package : LispObject
             // If currently external, move to internal
             if (status == SymbolStatus.External)
             {
-                _externalSymbols.TryRemove(sym.Name, out _);
-                TouchSymbols();
-                _internalSymbols[sym.Name] = sym;
-                TouchSymbols();
+                // Added to the internal table before it leaves the external one (see Export): never in neither.
+                BeginMove();
+                try
+                {
+                    _internalSymbols[sym.Name] = sym;
+                    TouchSymbols();
+                    _externalSymbols.TryRemove(sym.Name, out _);
+                    TouchSymbols();
+                }
+                finally { EndMove(); }
             }
             // If internal or inherited, unexport has no effect (not an error)
         }
@@ -1067,25 +1103,31 @@ public class Package : LispObject
     {
         lock (_pkgLock)
         {
-            bool wasExternal = _externalSymbols.TryRemove(sym.Name, out var oldExt);
-            TouchSymbols();
-            _internalSymbols.TryRemove(sym.Name, out var oldInt);
-            TouchSymbols();
+            _externalSymbols.TryGetValue(sym.Name, out var oldExt);
+            _internalSymbols.TryGetValue(sym.Name, out var oldInt);
+            bool wasExternal = oldExt != null;
+            var old = oldExt ?? oldInt;
+            // A different symbol is inserted as an internal symbol (CLHS SHADOWING-IMPORT); a symbol that is already
+            // present keeps the status it has. The new entry goes in before the old one leaves (FINDSYMBOL reads the
+            // tables without the lock, external before internal), so the name is never found in neither.
+            if (!(wasExternal && ReferenceEquals(old, sym)))
+            {
+                BeginMove();
+                try
+                {
+                    _internalSymbols[sym.Name] = sym;
+                    TouchSymbols();
+                    if (oldExt != null) { _externalSymbols.TryRemove(sym.Name, out _); TouchSymbols(); }
+                }
+                finally { EndMove(); }
+            }
             // The symbol it replaces is uninterned (CLHS SHADOWING-IMPORT), so it
             // loses this package as its home, as UNINTERN does.
-            var old = oldExt ?? oldInt;
             if (old != null && !ReferenceEquals(old, sym))
             {
                 if (old.HomePackage == this) old.HomePackage = null;
                 BumpMappingEpoch();
             }
-            // A different symbol is inserted as an internal symbol (CLHS SHADOWING-IMPORT);
-            // a symbol that is already present keeps the status it has.
-            if (wasExternal && ReferenceEquals(old, sym))
-                _externalSymbols[sym.Name] = sym;
-            else
-                _internalSymbols[sym.Name] = sym;
-            TouchSymbols();
             _shadowingSymbols.Add(sym.Name);
         }
     }
@@ -1101,8 +1143,13 @@ public class Package : LispObject
         // own immutable snapshot, so no per-package lock is needed.
         var snapshot = DistinctPackages();
         foreach (var pkg in snapshot)
-            if (Array.IndexOf(pkg._useSnapshot, this) >= 0)
-                yield return pkg;
+        {
+            // Reference loop instead of Array.IndexOf: the generic IndexOf is far slower
+            // under the wasm interpreter, and this runs once per EXPORT per package.
+            var us = pkg._useSnapshot;
+            for (int i = 0; i < us.Length; i++)
+                if (ReferenceEquals(us[i], this)) { yield return pkg; break; }
+        }
     }
 
     public void Rename(string newName, IEnumerable<string>? newNicknames = null)

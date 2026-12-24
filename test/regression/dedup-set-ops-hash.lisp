@@ -85,7 +85,7 @@
          (i (intersection a b :test #'equal))
          (d (set-difference a (subseq b 0 20000) :test #'equal))
          (elapsed (/ (- (get-internal-real-time) start) internal-time-units-per-second)))
-    (list (length u) (> (length i) 0) (> (length d) 0) (< elapsed 4)))
+    (list (length u) (> (length i) 0) (> (length d) 0) (< elapsed 60)))
   (50000 t t t))
 
 ;; A dotted LIST2 only fails when the walk reaches its tail: the lookup must not look

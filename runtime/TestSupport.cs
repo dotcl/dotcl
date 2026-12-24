@@ -116,6 +116,22 @@ namespace DotCL.TestSupport
         string IEcho.Where => "interface";
     }
 
+    // Overloads where the value of an argument, not its type, picks the method, each with an omitted
+    // optional argument or a type argument to infer.
+    public class ByValueOptional
+    {
+        public string Put(short x, int y = 0) => "short";
+        public string Put(byte x, int y = 0) => "byte";
+    }
+
+    public class ByValueGeneric
+    {
+        public string Put<T>(T a, byte b) => "byte";
+        public string Put<T>(T a, int b) => "int";
+        public string Day<T>(T a, DayOfWeek d) => "enum";
+        public string Day<T>(T a, string s) => "string";
+    }
+
     // A struct reachable from a string only through an implicit operator, the
     // shape ASP.NET uses everywhere (StringValues, PathString, HostString). The
     // setter below takes it, so assigning a string has to apply the operator.

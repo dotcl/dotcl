@@ -3,6 +3,13 @@
 ;;;   (require "dotcl-dap")
 ;;;   (dotcl-dap:start-server :port 4711)
 ;;;
+;;; With :TOKEN, a client must send the same string as arguments.token of its
+;;; attach or launch request before any other request (but initialize and
+;;; disconnect) is served. The custom requests dotcl/eval and dotcl/loadFile
+;;; run Lisp code from an editor on a thread of its own, showing the text,
+;;; the output and the values on the console of the REPL that started the
+;;; server.
+;;;
 ;;; A DAP client attaches over TCP. A function breakpoint, or a condition
 ;;; that would enter the debugger, stops only the thread it happens on; the
 ;;; REPL and every other thread keep running. While a thread is stopped,
@@ -17,14 +24,14 @@
 (defpackage :dotcl-dap
   (:use :cl :dotcl-jsonrpc)
   (:export #:start-server #:stop-server #:server-port #:*server*
-           #:stopped-threads #:*log-stream*))
+           #:stopped-threads #:*log-stream* #:jack-in #:attached-p))
 
 (in-package :dotcl-dap)
 
 ;;; The server and its one session.
 
 (defstruct server socket thread port (session nil) (owner nil)
-  (acceptor nil) (pending '()) (closed nil))
+  (acceptor nil) (pending '()) (closed nil) (token nil) (gate-stream nil))
 
 (defstruct session
   stream
@@ -34,6 +41,11 @@
   (client nil)
   (known nil)
   (watcher nil)
+  (token nil)
+  (attached nil)
+  (backlog (quote ()))
+  (authenticated t)
+  (eval-count 0)
   (package (find-package "CL-USER")))
 
 (defvar *server* nil)
@@ -95,6 +107,8 @@
 (defvar *signal-hook-installed* nil)
 (defvar *previous-break-on-signals* nil)
 (defvar *var-refs* (make-hash-table) "variablesReference -> list of (name . value)")
+(defvar *var-ref-frames* (make-hash-table)
+  "variablesReference of a frame's Locals -> the frame's entry in *FRAMES*")
 
 (defun %new-id ()
   (dotcl-thread:with-lock-held (*state-lock*) (incf *next-id*)))
@@ -183,7 +197,7 @@ a session while it runs, so the server's thread keeps the REPL in view."
 
 (defstruct bp id name symbol original wrapper saved-inlinep spec)
 
-(defstruct frame id name args locals file line)
+(defstruct frame id name args locals file line package)
 
 (defstruct stop
   thread thread-id reason bp condition restarts frames signaled
@@ -209,7 +223,7 @@ a session while it runs, so the server's thread keeps the REPL in view."
             do (push (cons (format nil "ARG~D" i) a) out)))
     (nreverse out)))
 
-(defvar *internal-frames* '("%BP-HIT" "%LINE-HIT" "%STEP-POINT" "%STOP-HERE" "%CAPTURE-FRAMES" "%DEBUGGER-HOOK"))
+(defvar *internal-frames* '("%BP-HIT" "%LINE-HIT" "%STEP-POINT" "%STOP-HERE" "%CAPTURE-FRAMES" "%DEBUGGER-HOOK" "%STEP-RETURN"))
 
 (defun %frame-source (name)
   "The file and line where the function a frame named NAME runs was defined,
@@ -222,11 +236,17 @@ when exactly one recorded definition has that name."
             (when (getf loc :file) (push sym found))))))
     (when (= (length found) 1)
       (let ((loc (dotcl:function-source-location (first found))))
-        (values (getf loc :file) (getf loc :line))))))
+        (values (getf loc :file) (getf loc :line) (symbol-package (first found)))))))
 
 (defun %make-frame (&key name args locals)
-  (multiple-value-bind (file line) (and (stringp name) (%frame-source name))
-    (make-frame :id (%new-id) :name name :args args :locals locals :file file :line line)))
+  (multiple-value-bind (file line package) (and (stringp name) (%frame-source name))
+    (make-frame :id (%new-id) :name name :args args :locals locals :file file :line line
+                :package package)))
+
+(defun %frame-package (frame default)
+  "The package the code of FRAME was written in, so its variables and functions are read the way its source
+reads them; DEFAULT (the session's package) for a frame without one."
+  (or (and frame (frame-package frame)) default))
 
 (defun %capture-frames (&optional skip-until)
   "The calling thread's frames below this package's own, innermost first.
@@ -248,7 +268,7 @@ whose name is in that list."
 ;;; A breakpoint's condition, hit count and log message are judged on the
 ;;; hitting thread, with the variables of the frame it would stop in.
 
-(defstruct hit-spec condition hit-test log-message (hits 0))
+(defstruct hit-spec condition hit-test log-message (hits 0) compiled)
 
 (defun %blank-to-nil (string)
   (and (stringp string)
@@ -327,16 +347,34 @@ stand for braces."
                                           "path" (namestring file))
                            "line" (frame-line frame)))))))
 
+(defun %eval-condition (spec condition frame package)
+  "The value of the condition text CONDITION in FRAME. The condition is
+compiled once per spec into a function of the frame's variable names, so a
+condition that is false costs a call and not a read and a compile on every hit."
+  (let* ((bindings (remove-duplicates (%frame-bindings frame package)
+                                      :key #'car :from-end t))
+         (names (mapcar #'car bindings))
+         (cache (hit-spec-compiled spec)))
+    (unless (and cache (eq (first cache) package) (equal (second cache) names))
+      (let* ((*package* package)
+             (form (let ((*read-eval* nil)) (read-from-string condition)))
+             (fn (eval `(lambda ,names
+                          (declare (ignorable ,@names))
+                          ,form))))
+        (setf cache (list package names fn)
+              (hit-spec-compiled spec) cache)))
+    (apply (third cache) (mapcar #'cdr bindings))))
+
 (defun %bp-stops-p (session spec frame)
   "Whether a hit stops in FRAME: SPEC's condition holds there and its hit
 count matches, and it is not a logpoint (whose message is output instead)."
-  (let ((package (session-package session))
+  (let ((package (%frame-package frame (session-package session)))
         (*in-stop* t))
     (when (null spec) (return-from %bp-stops-p t))
     (let ((condition (hit-spec-condition spec)))
       (when condition
         (handler-case
-            (unless (%eval-in-frame condition frame package)
+            (unless (%eval-condition spec condition frame package)
               (return-from %bp-stops-p nil))
           (error (e)
             (%bp-output session frame
@@ -364,13 +402,16 @@ count matches, and it is not a logpoint (whose message is output instead)."
                                         (ignore-errors
                                          (dotcl:function-lambda-list (bp-original bp)))
                                         args)))
-             (stop (make-stop :thread thread :thread-id (thread-id thread)
-                              :reason "function breakpoint" :bp bp
-                              :frames (cons top (%capture-frames)))))
-        (let ((loc (ignore-errors (dotcl:function-source-location (bp-symbol bp)))))
-          (setf (frame-file top) (getf loc :file) (frame-line top) (getf loc :line)))
+             (loc (ignore-errors (dotcl:function-source-location (bp-symbol bp)))))
+        (setf (frame-file top) (getf loc :file) (frame-line top) (getf loc :line)
+              (frame-package top) (symbol-package (bp-symbol bp)))
+        ;; The backtrace is taken only when the hit stops: a false condition
+        ;; needs the top frame alone.
         (when (%bp-stops-p session (bp-spec bp) top)
-          (%stop-here session stop))))))
+          (%stop-here session
+                      (make-stop :thread thread :thread-id (thread-id thread)
+                                 :reason "function breakpoint" :bp bp
+                                 :frames (cons top (%capture-frames)))))))))
 
 ;;; Conditions: with the "uncaught" filter on, the global *DEBUGGER-HOOK*
 ;;; stops the thread a condition would enter the debugger on. The thread is
@@ -522,16 +563,55 @@ response the client takes the thread to be running."
       (setf (fdefinition sym) (bp-original bp)))
     (apply #'dotcl::%set-proclaimed-inlinep sym (bp-saved-inlinep bp))))
 
+(defun %recompile-from-source (bp)
+  "Define BP's function again from the DEFUN of the file it was loaded from (the file and line the
+definition was recorded with), so that its calls to itself go through the breakpoint. A function loaded
+from a FASL or from a file has no lambda expression to compile again, but it does have that location.
+NIL when done, else a message for the client. The file's DEFUN must have the lambda list of the loaded
+function: a file edited after the load is not silently put in its place."
+  (let* ((sym (bp-symbol bp))
+         (loc (ignore-errors (dotcl:function-source-location sym)))
+         (path (getf loc :file))
+         (line (getf loc :line))
+         (default "calls the function makes to itself do not stop until it is defined again"))
+    (cond ((not (find :dotcl-emit *features*)) default)
+          ((not (and path line (ignore-errors (probe-file path)))) default)
+          (t
+           (let* ((toplevels (ignore-errors (%read-toplevel-forms path)))
+                  (tl (find-if (lambda (tl)
+                                 (let ((f (toplevel-form tl)))
+                                   (and (consp f) (member (first f) '(defun cl:defun))
+                                        (eq (second f) sym)
+                                        (<= (toplevel-start tl) line (toplevel-end tl)))))
+                               toplevels)))
+             (cond
+               ((null tl) default)
+               ((not (equal (mapcar #'princ-to-string
+                                    (ignore-errors (dotcl:function-lambda-list (bp-original bp))))
+                            (mapcar #'princ-to-string (third (toplevel-form tl)))))
+                (format nil "the DEFUN of ~A in ~A has another lambda list than the loaded function (the file changed after it was loaded?); ~A"
+                        sym (file-namestring path) default))
+               (t
+                (handler-case
+                    (let ((*package* (toplevel-package tl))
+                          (form (toplevel-form tl)))
+                      (dotcl:record-definition-sources form path (toplevel-start tl))
+                      (funcall (compile nil `(lambda () ,form)))
+                      nil)
+                  (error (e)
+                    (format nil "recompiling ~A from ~A failed (~A); ~A"
+                            sym (file-namestring path) e default))))))))))
+
 (defun %recompile-self-calls (bp)
-  "Compile BP's function again from its lambda expression, when one is known,
-so that the calls it makes to itself go through the breakpoint. NIL when
-done, else a message for the client."
+  "Compile BP's function again, so that the calls it makes to itself go through the
+breakpoint: from its lambda expression when one is known, else from the DEFUN in the file it was loaded
+from. NIL when done, else a message for the client."
   (multiple-value-bind (expression closure-p)
       (ignore-errors (function-lambda-expression (bp-original bp)))
     (if (and (consp expression) (eq (first expression) 'lambda) (not closure-p))
         (handler-case (progn (compile (bp-symbol bp) expression) nil)
           (error (e) (format nil "recompiling failed (~A); calls the function makes to itself do not stop until it is defined again" e)))
-        "calls the function makes to itself do not stop until it is defined again")))
+        (%recompile-from-source bp))))
 
 (defun %read-name (name package)
   (let ((*package* package) (*read-eval* nil))
@@ -676,19 +756,22 @@ in it and each list's enclosing list. IN-PACKAGE forms are followed."
 (defun %instrumented-stale-p (i)
   "True when the definition I put in was replaced since."
   (let ((sym (instrumented-symbol i)))
-    (if (eq (instrumented-kind i) :method)
-        (not (eq (%instrumented-method i) (instrumented-definition i)))
-        (not (and (fboundp sym)
-                  (eq (%current-definition sym) (instrumented-definition i)))))))
+    (case (instrumented-kind i)
+      (:method (not (eq (%instrumented-method i) (instrumented-definition i))))
+      (:macro (not (eq (macro-function sym) (instrumented-definition i))))
+      (t (not (and (fboundp sym)
+                   (eq (%current-definition sym) (instrumented-definition i))))))))
 
 (defun %restore-instrumented (instrumented)
   (dolist (i instrumented)
     (unless (%instrumented-stale-p i)
-      (if (eq (instrumented-kind i) :method)
-          (let ((generic (instrumented-generic i)))
-            (remove-method generic (instrumented-definition i))
-            (add-method generic (instrumented-original i)))
-          (%set-current-definition (instrumented-symbol i) (instrumented-original i))))))
+      (case (instrumented-kind i)
+        (:method
+         (let ((generic (instrumented-generic i)))
+           (remove-method generic (instrumented-definition i))
+           (add-method generic (instrumented-original i))))
+        (:macro (setf (macro-function (instrumented-symbol i)) (instrumented-original i)))
+        (t (%set-current-definition (instrumented-symbol i) (instrumented-original i)))))))
 
 (defun %clear-line-breakpoints ()
   (let ((entries (dotcl-thread:with-lock-held (*state-lock*)
@@ -722,6 +805,30 @@ in it and each list's enclosing list. IN-PACKAGE forms are followed."
   (or (and name (symbolp name))
       (and (consp name) (eq (first name) 'setf) (symbolp (second name)))))
 
+(defun %body-start (form)
+  "The tail of the definition FORM (a DEFUN, DEFMACRO or DEFMETHOD) after its
+lambda list, declarations and documentation, or NIL when the shape is unknown."
+  (let ((tail (cddr form)))
+    (when (member (first form) '(defmethod cl:defmethod))
+      (loop while (and tail (not (listp (car tail)))) do (pop tail)))
+    (pop tail)
+    tail))
+
+(defun %with-step-return (form path)
+  "FORM with a call to %STEP-RETURN after its body, so that stepping out of the
+definition stops in its caller."
+  (let* ((head (cddr form))
+         (tail (%body-start form)))
+    (loop while (and (cdr tail)
+                     (or (stringp (car tail))
+                         (and (consp (car tail)) (eq (caar tail) 'declare))))
+          do (pop tail))
+    (if (null tail)
+        form
+        (let ((n (- (length head) (length tail))))
+          (append (subseq form 0 (+ 2 n))
+                  (list `(multiple-value-prog1 (progn ,@tail) (%step-return ,path))))))))
+
 (defun %instrument (toplevel bps path)
   "Compile TOPLEVEL's DEFUN or DEFMETHOD again with a stop in front of the
 outermost form starting on each of BPS' lines. Marks the BPS verified when
@@ -734,24 +841,27 @@ compiled."
          (asked (make-hash-table :test 'eq))
          (hit-lines '())
          (methodp (member (first form) '(defmethod cl:defmethod)))
+         (macrop (member (first form) '(defmacro cl:defmacro)))
          (generic nil)
          (methods-before nil))
     (flet ((give-up (message)
              (dolist (b bps) (setf (line-bp-message b) message))
              (return-from %instrument nil)))
-      (unless (and (or (member (first form) '(defun cl:defun)) methodp)
+      (unless (and (or (member (first form) '(defun cl:defun)) methodp macrop)
                    (if methodp (%method-name-p sym) (symbolp sym)))
-        (give-up "only lines inside a DEFUN or DEFMETHOD can have a breakpoint"))
+        (give-up "only lines inside a DEFUN, DEFMACRO or DEFMETHOD can have a breakpoint"))
       (unless (find :dotcl-emit *features*)
         (give-up "this build does not compile code, so it cannot place line breakpoints"))
-      (unless (fboundp sym)
+      (unless (if macrop (macro-function sym) (fboundp sym))
         (give-up (format nil "~S is not defined; load the file first" sym)))
       (when methodp
         (setf generic (fdefinition sym))
         (unless (typep generic 'generic-function)
           (give-up (format nil "~S is not a generic function" sym)))
         (setf methods-before (copy-list (generic-function-methods generic))))
-      (let ((original (unless methodp (%current-definition sym)))
+      (let ((original (cond (methodp nil)
+                            (macrop (macro-function sym))
+                            (t (%current-definition sym))))
             (new-method nil)
             (old-method nil))
         (flet ((prefix (f)
@@ -771,7 +881,7 @@ compiled."
                     (dotcl:*emit-form-prefix* #'prefix)
                     (dotcl:*emit-frame-locals* t))
                 (dotcl:record-definition-sources form path (toplevel-start toplevel))
-                (funcall (compile nil `(lambda () ,form))))
+                (funcall (compile nil `(lambda () ,(%with-step-return form path)))))
             (error (e)
               (give-up (format nil "compiling the definition again failed: ~A" e)))))
         (when methodp
@@ -787,11 +897,16 @@ compiled."
           (if (member (line-bp-line b) hit-lines)
               (setf (line-bp-verified b) t)
               (setf (line-bp-message b) "no form starts on this line")))
-        (if methodp
+        (cond
+          (macrop
+           (make-instrumented :kind :macro :symbol sym :bps bps :original original
+                              :definition (macro-function sym)))
+          (methodp
             (make-instrumented :kind :method :symbol sym :generic generic :bps bps
-                               :original old-method :definition new-method)
+                               :original old-method :definition new-method))
+          (t
             (make-instrumented :kind :function :symbol sym :bps bps :original original
-                               :definition (%current-definition sym)))))))
+                               :definition (%current-definition sym))))))))
 
 (defun %place-line-breakpoints (path bps)
   "Instrument the definitions in the file at PATH that BPS fall in. Returns
@@ -936,6 +1051,22 @@ SourceBreakpoint objects. Returns the LINE-BP structures, one per source."
             (%stop-here session (make-stop :thread thread :thread-id (thread-id thread)
                                            :reason "step" :frames frames))))))))
 
+(defun %step-return (path)
+  "Called as an instrumented definition returns. A thread that is stepping and
+has just left the function it was stepping in stops in the caller, which may be
+code that has no step points of its own."
+  (when *stepping*
+    (let* ((thread (dotcl:current-thread))
+           (step (dotcl-thread:with-lock-held (*state-lock*) (gethash thread *steps*)))
+           (session (%live-session)))
+      (when (and step session (not *in-stop*))
+        (let ((frames (rest (%capture-frames))))
+          (when (and frames (< (length frames) (cdr step)))
+            (%set-step thread nil)
+            (setf (frame-file (first frames)) (or (frame-file (first frames)) path))
+            (%stop-here session (make-stop :thread thread :thread-id (thread-id thread)
+                                           :reason "step" :frames frames))))))))
+
 ;;; Requests.
 
 (defun %find-stop (thread-id)
@@ -965,6 +1096,64 @@ SourceBreakpoint objects. Returns the LINE-BP structures, one per source."
                       (let ((s (%read-name name package))) s))
         when (and sym (symbolp sym) (not (constantp sym)) (not (keywordp sym)))
           collect (cons sym value)))
+
+;;; Completions for the Debug Console: the symbol token that ends at the cursor, completed against the
+;;; frame's variables and the symbols the session's package can see, or against the symbols of the package
+;;; (or the keywords) the token names.
+
+(defun %completion-token (text column)
+  "(values token start end): the symbol token of TEXT that ends at the cursor, COLUMN being 1-based."
+  (let* ((end (min (max 0 (1- (or column (1+ (length text))))) (length text)))
+         (start end))
+    (loop while (and (> start 0)
+                     (not (find (char text (1- start)) '(#\Space #\Tab #\Newline #\Return #\( #\) #\' #\` #\, #\" #\;))))
+          do (decf start))
+    (values (subseq text start end) start end)))
+
+(defun %completion-items (text column frame package)
+  "DAP CompletionItem objects (as plists for the JSON writer) for the cursor at COLUMN of TEXT."
+  (multiple-value-bind (token start end) (%completion-token text column)
+    (let* ((colon (position #\: token))
+           (double (and colon (< (1+ colon) (length token)) (char= (char token (1+ colon)) #\:)))
+           (pkg-name (and colon (plusp colon) (subseq token 0 colon)))
+           (name-start (if colon (+ colon (if double 2 1)) 0))
+           (typed (subseq token name-start))
+           (target (cond ((null colon) package)
+                         ((zerop colon) (find-package "KEYWORD"))
+                         (t (find-package (string-upcase pkg-name)))))
+           (lowercase (notany #'upper-case-p typed))
+           (seen (make-hash-table :test 'equal))
+           (items '()))
+      (flet ((consider (sym)
+               (let ((name (symbol-name sym)))
+                 (when (and (>= (length name) (length typed))
+                            (string-equal typed name :end2 (length typed))
+                            (not (gethash name seen)))
+                   (setf (gethash name seen) t)
+                   (let ((shown (if lowercase (string-downcase name) name)))
+                     (push (list shown
+                                 (concatenate 'string (subseq token 0 name-start) shown)
+                                 (cond ((keywordp sym) "keyword") ((fboundp sym) "function") ((boundp sym) "variable") (t "text")))
+                           items))))))
+        (when (and (null colon) frame (plusp (length typed)))
+          (dolist (b (frame-locals frame))
+            (let ((n (%binding-name b)))
+              (when (and (>= (length n) (length typed)) (string-equal typed n :end2 (length typed))
+                         (not (gethash (string-upcase n) seen)))
+                (setf (gethash (string-upcase n) seen) t)
+                (push (list (if lowercase (string-downcase n) n)
+                            (if lowercase (string-downcase n) n) "variable")
+                      items)))))
+        (when (and target (or (plusp (length typed)) colon))
+          (cond ((and colon (not double) (plusp colon))
+                 (do-external-symbols (sym target) (consider sym)))
+                (t (do-symbols (sym target) (consider sym))))))
+      (map 'vector
+           (lambda (i)
+             (list :obj "label" (first i) "text" (second i) "type" (third i)
+                   "start" start "length" (- end start)))
+           (let ((sorted (sort items #'string< :key #'first)))
+             (subseq sorted 0 (min 200 (length sorted))))))))
 
 (defun %eval-in-frame (expression frame package)
   (let* ((*package* package)
@@ -1004,7 +1193,7 @@ EXPRESSIONS (strings, evaluated on that thread) as the restart's arguments.
 Returns NIL, or a message saying why not."
   (let ((restart (and (integerp index) (>= index 0) (nth index (stop-restarts stop))))
         (top (first (stop-frames stop)))
-        (package (session-package session)))
+        (package (%frame-package (first (stop-frames stop)) (session-package session))))
     (if (null restart)
         (format nil "no restart ~A" index)
         (let ((args (if expressions
@@ -1052,18 +1241,102 @@ when there is exactly one."
                        (remove-if-not #'stop-condition *stops*))))
           (and (= (length stops) 1) (first stops))))))
 
+;;; Editor commands: Lisp code sent from an editor runs on a thread of its own
+;;; (a breakpoint or an error in it stops only that thread), and shows itself
+;;; on the console of the REPL as if typed there.
+
+(defun %token-equal (a b)
+  "True when the strings A and B are equal, compared in time that does not depend on where they differ."
+  (and (stringp a) (stringp b)
+       (let ((diff (logxor (length a) (length b))))
+         (dotimes (i (min (length a) (length b)))
+           (setf diff (logior diff (logxor (char-code (char a i)) (char-code (char b i))))))
+         (zerop diff))))
+
+(defun %package-label (package)
+  "The shortest of PACKAGE's name and nicknames: the prompt's package."
+  (reduce (lambda (a b) (if (< (length b) (length a)) b a))
+          (package-nicknames package) :initial-value (package-name package)))
+
+(defun %console ()
+  (or *start-output* *standard-output*))
+
+(defun %editor-request (session request body)
+  "Run BODY, a function of the console stream, on a new thread and answer REQUEST
+from it: the values (strings) on success, the condition text on an error."
+  (let ((n (incf (session-eval-count session))))
+    (dotcl-thread:make-thread
+     (lambda ()
+       (let* ((out (%console))
+              (result (handler-case (cons :ok (funcall body out))
+                        (error (e)
+                          (let ((text (%condition-text e)))
+                            (ignore-errors
+                             (format out "~&; Error: ~A~%" text)
+                             (finish-output out))
+                            (cons :error text))))))
+         (ignore-errors
+          (if (eq (car result) :ok)
+              (%respond session request
+                        :body (list :obj
+                                    "result" (format nil "~{~A~^, ~}" (cdr result))
+                                    "values" (coerce (cdr result) 'vector)))
+              (%respond session request :success nil :message (cdr result))))))
+     :name (format nil "dap-eval-~D" n))))
+
+(defun %editor-eval (session out text package-name)
+  "Read and evaluate every form of TEXT in PACKAGE-NAME (or the session's package),
+showing the text, the output and the values on OUT. Returns the values of the last
+form, printed. An in-package in TEXT lasts to the end of TEXT."
+  (let* ((*package* (if package-name (find-package package-name) (session-package session)))
+         (*standard-output* out) (*error-output* out) (*trace-output* out)
+         (values '()))
+    (format out "~&~A> ~A~%" (%package-label *package*) text)
+    (finish-output out)
+    (with-input-from-string (in text)
+      (let ((eof (list nil)))
+        (loop for form = (let ((*read-eval* t)) (read in nil eof))
+              until (eq form eof)
+              do (setf values (multiple-value-list (eval form)))
+                 (dolist (v values) (format out "~&~S~%" v)))))
+    (finish-output out)
+    (mapcar #'%print values)))
+
+(defun %editor-load (session out path)
+  (declare (ignore session))
+  (let ((*standard-output* out) (*error-output* out) (*trace-output* out))
+    (format out "~&; loading ~A~%" path)
+    (finish-output out)
+    (let ((result (load path)))
+      (format out "~&~S~%" result)
+      (finish-output out)
+      (list (%print result)))))
+
 (defun handle-request (session request)
   (let ((command (jget request "command"))
         (args (jget request "arguments" '(:obj))))
     (flet ((ok (&rest body) (%respond session request :body (cons :obj body)))
            (fail (message) (%respond session request :success nil :message message)))
       (cond
+        ((and (not (session-authenticated session))
+              (not (member command '("initialize" "attach" "launch" "disconnect")
+                           :test #'string=)))
+         (fail "not authenticated: attach or launch with the token first"))
+        ((and (not (session-authenticated session))
+              (member command '("attach" "launch") :test #'string=)
+              (not (%token-equal (jget args "token") (session-token session))))
+         (%log "authentication failed")
+         (fail "authentication failed")
+         (%close-session session))
         ((string= command "initialize")
          (ok "supportsFunctionBreakpoints" t
              "supportsConditionalBreakpoints" t
              "supportsHitConditionalBreakpoints" t
              "supportsLogPoints" t
-             "supportsConfigurationDoneRequest" t
+             "supportsSetVariable" t
+            "supportsCompletionsRequest" t
+            "completionTriggerCharacters" (vector ":")
+            "supportsConfigurationDoneRequest" t
              "supportsSingleThreadExecutionRequests" t
              "supportsExceptionInfoRequest" t
              "exceptionBreakpointFilters"
@@ -1107,8 +1380,9 @@ when there is exactly one."
                                               (coerce (jget args "arguments" #()) 'list)))
                          "the thread is not stopped")))
            (if why (fail why) (ok))))
-        ((string= command "attach")
+        ((member command '("attach" "launch") :test #'string=)
          (ok)
+         (setf (session-authenticated session) t (session-attached session) t)
          (setf (session-known session) (%visible-threads))
          (%watch-threads session)
          (let ((version (lisp-implementation-version)) (pid (dotcl:getpid)))
@@ -1116,8 +1390,21 @@ when there is exactly one."
            (%event session "output"
                    (list :obj "category" "console"
                          "output" (format nil "Attached to dotcl ~A (pid ~D)~%" version pid)))))
-        ((member command '("launch" "configurationDone") :test #'string=)
+        ((string= command "configurationDone")
          (ok))
+        ((string= command "dotcl/eval")
+         (let ((text (jget args "text")) (name (jget args "package")))
+           (cond ((not (stringp text)) (fail "dotcl/eval needs a string text"))
+                 ((and name (not (stringp name))) (fail "package must be a string"))
+                 ((and name (not (find-package name))) (fail (format nil "no package named ~A" name)))
+                 (t (%editor-request session request
+                                     (lambda (out) (%editor-eval session out text name)))))))
+        ((string= command "dotcl/loadFile")
+         (let ((path (jget args "path")))
+           (cond ((not (stringp path)) (fail "dotcl/loadFile needs a string path"))
+                 ((not (probe-file path)) (fail (format nil "file does not exist: ~A" path)))
+                 (t (%editor-request session request
+                                     (lambda (out) (%editor-load session out path)))))))
         ((string= command "setBreakpoints")
          (let ((path (jget (jget args "source" '(:obj)) "path")))
            (if (null path)
@@ -1170,7 +1457,11 @@ when there is exactly one."
                      (coerce
                       (list*
                        (list :obj "name" "Locals"
-                             "variablesReference" (%var-ref (frame-locals (cdr entry)))
+                             "variablesReference" (let ((ref (%var-ref (frame-locals (cdr entry)))))
+                                                    (when (plusp ref)
+                                                      (dotcl-thread:with-lock-held (*state-lock*)
+                                                        (setf (gethash ref *var-ref-frames*) entry)))
+                                                    ref)
                              "expensive" :false)
                        (when (stop-condition stop)
                          (list (list :obj "name" "Condition"
@@ -1189,6 +1480,39 @@ when there is exactly one."
                                      "expensive" :false))))
                       'vector)))
                (fail "no such frame"))))
+        ((string= command "completions")
+         (let* ((entry (and (jget args "frameId") (%frame (jget args "frameId"))))
+                (items (%completion-items (or (jget args "text") "") (jget args "column")
+                                          (and entry (cdr entry))
+                                          (%frame-package (and entry (cdr entry)) (session-package session)))))
+           (ok "targets" items)))
+        ((string= command "setVariable")
+         (let* ((ref (jget args "variablesReference"))
+                (name (jget args "name"))
+                (expression (jget args "value"))
+                (entry (dotcl-thread:with-lock-held (*state-lock*)
+                         (gethash ref *var-ref-frames*)))
+                (binding (and entry
+                              (find name (dotcl-thread:with-lock-held (*state-lock*)
+                                           (gethash ref *var-refs*))
+                                    :key #'%binding-name :test #'equal))))
+           (cond ((null entry) (fail "only the variables of a frame's Locals can be set"))
+                 ((not (%frame (frame-id (cdr entry))))
+                  (fail "the frame is no longer valid (its thread has resumed)"))
+                 ((null binding) (fail (format nil "no variable named ~A" name)))
+                 (t (let ((result (%call-in-stop
+                                   (car entry)
+                                   (lambda ()
+                                     (%eval-in-frame expression (cdr entry)
+                                                     (%frame-package (cdr entry) (session-package session)))))))
+                      (if (eq (car result) :ok)
+                          (let ((value (cadr result)))
+                            (dotcl-thread:with-lock-held (*state-lock*)
+                              (setf (cdr binding) value))
+                            (ok "value" (%print value)
+                                "type" (%print (type-of value))
+                                "variablesReference" (%var-ref (%children value))))
+                          (fail (cadr result))))))))
         ((string= command "variables")
          (let ((bindings (dotcl-thread:with-lock-held (*state-lock*)
                            (gethash (jget args "variablesReference") *var-refs*))))
@@ -1224,7 +1548,7 @@ when there is exactly one."
         ((string= command "evaluate")
          (let* ((expression (jget args "expression"))
                 (entry (and (jget args "frameId") (%frame (jget args "frameId"))))
-                (package (session-package session))
+                (package (%frame-package (and entry (cdr entry)) (session-package session)))
                 (result (if entry
                             (%call-in-stop (car entry)
                                            (lambda ()
@@ -1267,17 +1591,38 @@ when there is exactly one."
          (setf (session-open session) nil))
         (t (fail (format nil "unsupported request ~A" command)))))))
 
+(defparameter *max-message-length* (* 16 1024 1024)
+  "The largest Content-Length a client may announce. The body is allocated before it is read,
+and a client that has not authenticated yet can announce anything.")
+
+(defun %json-object-p (message)
+  "Whether MESSAGE, a decoded JSON value, is a JSON object (the only shape a DAP message has)."
+  (and (consp message) (eq (car message) :obj)))
+
+(defun %next-message (session)
+  "The next message of SESSION: one a gate already read from this connection, else one read
+now. NIL at the end of the input or when the input is not a message."
+  (let ((replay (dotcl-thread:with-lock-held (*state-lock*) (pop (session-backlog session)))))
+    (or replay
+        (handler-case (read-message (session-stream session) :max-length *max-message-length*)
+          (error () nil)))))
+
 (defun %serve (session)
   (unwind-protect
        (loop while (session-open session)
-             do (let ((message (handler-case (read-message (session-stream session))
-                                 (error () nil))))
+             do (let ((message (%next-message session)))
                   (unless message (return))
+                  ;; Anything but a JSON object (an array, a number, null, a string) is not a
+                  ;; DAP message: the connection is closed, and the server goes on.
+                  (unless (%json-object-p message)
+                    (%log "closing a connection that sent something that is not a JSON object")
+                    (return))
                   (when (equal (jget message "type") "request")
                     (handler-case (handle-request session message)
                       (error (e)
-                        (%respond session message :success nil
-                                                  :message (princ-to-string e)))))))
+                        (ignore-errors
+                         (%respond session message :success nil
+                                                   :message (princ-to-string e))))))))
     (setf (session-open session) nil)
     (%clear-breakpoints)
     (ignore-errors (close (session-stream session)))
@@ -1294,30 +1639,87 @@ when there is exactly one."
     (setf (session-open session) nil)
     (ignore-errors (close (session-stream session)))))
 
+(defparameter *gate-timeout* 10
+  "Seconds a connection may stay silent in the gate before it is closed.")
+
+(defun %gate (server socket stream address port)
+  "Serve a connection that arrived while a session is attached and a token is required, as a
+session that can do nothing: it answers INITIALIZE (so a client that waits for the answer before
+it attaches works as it does on a server without a session), and an attach or launch. With the
+right token the attached session is closed and the connection is queued to take its place (the
+attach request is replayed into the new session); with a wrong one, or when anything else goes
+wrong or the connection stays silent for *GATE-TIMEOUT* seconds, the connection is closed and
+the attached session is left alone. Nothing but initialize is ever handled here."
+  (let ((tmp (make-session :stream stream :token (server-token server) :authenticated nil))
+        (backlog '()) (ok nil))
+    (unwind-protect
+         (handler-case
+             (loop repeat 8
+                   do (let ((message (read-message stream :max-length *max-message-length*)))
+                        (unless (and message (%json-object-p message)) (return))
+                        (let ((command (jget message "command")))
+                          (cond ((not (stringp command)) (return))
+                                ((string= command "initialize")
+                                 (handle-request tmp message))
+                                ((member command '("attach" "launch") :test #'string=)
+                                 (if (%token-equal (jget (jget message "arguments" '(:obj)) "token")
+                                                   (server-token server))
+                                     (setf ok t backlog (list message))
+                                     (%respond tmp message :success nil :message "authentication failed"))
+                                 (return))
+                                (t (%respond tmp message :success nil
+                                                         :message "not authenticated: attach or launch with the token first"))))))
+           (error () nil))
+      (cond ((and ok (not (server-closed server)))
+             (ignore-errors (setf (dotcl-bsd-sockets:sockopt-receive-timeout socket) nil))
+             (let ((session (server-session server)))
+               (when (and session (session-open session))
+                 (%log "client replaced by a new connection")
+                 (%close-session session)))
+             (let ((old (dotcl-thread:with-lock-held (*state-lock*)
+                          (prog1 (server-pending server)
+                            (setf (server-pending server)
+                                  (list (list stream address port backlog tmp)))))))
+               (dolist (entry old) (ignore-errors (close (first entry))))))
+            (t (%log "a connection that did not authenticate was closed")
+               (ignore-errors (close stream)))))))
+
 (defun %accept-loop (server)
-  "Accept connections for as long as the socket is open. A new client replaces
-the one being served: that session is closed here, and the serving thread takes
-the newest connection when the old session has finished."
+  "Accept connections for as long as the socket is open. A new client replaces the one being
+served: that session is closed here, and the serving thread takes the newest connection when the
+old session has finished. When the server has a token, a new connection replaces an attached
+session only after it has authenticated (see %GATE): a connection that has not proven anything
+cannot cut an editor off."
   (loop
-    (multiple-value-bind (stream address port)
+    (multiple-value-bind (stream address port sock)
         (handler-case
             (multiple-value-bind (s address port)
                 (dotcl-bsd-sockets:socket-accept (server-socket server))
               (values (dotcl-bsd-sockets:socket-make-stream
                        s :element-type '(unsigned-byte 8))
-                      address port))
+                      address port s))
           (error () (setf (server-closed server) t) (return)))
-      (let ((old (dotcl-thread:with-lock-held (*state-lock*)
-                   (prog1 (server-pending server)
-                     (setf (server-pending server) (list (list stream address port)))))))
-        (dolist (entry old) (ignore-errors (close (first entry))))
-        (let ((session (server-session server)))
-          (when (and session (session-open session))
-            (%log "client replaced by a new connection")
-            (%close-session session)))))))
+      (let ((session (server-session server)))
+        (if (and (server-token server) session (session-open session))
+            (progn
+              ;; One gate at a time: the newest unauthenticated connection ends the older one.
+              (let ((previous (dotcl-thread:with-lock-held (*state-lock*)
+                                (prog1 (server-gate-stream server)
+                                  (setf (server-gate-stream server) stream)))))
+                (when previous (ignore-errors (close previous))))
+              (ignore-errors (setf (dotcl-bsd-sockets:sockopt-receive-timeout sock) *gate-timeout*))
+              (dotcl-thread:make-thread (lambda () (%gate server sock stream address port))
+                                        :name "dap-gate"))
+            (let ((old (dotcl-thread:with-lock-held (*state-lock*)
+                         (prog1 (server-pending server)
+                           (setf (server-pending server) (list (list stream address port nil nil)))))))
+              (dolist (entry old) (ignore-errors (close (first entry))))
+              (when (and session (session-open session))
+                (%log "client replaced by a new connection")
+                (%close-session session))))))))
 
 (defun %next-connection (server)
-  "The newest accepted connection as (stream address port), waiting for one;
+  "The newest accepted connection as (stream address port backlog), waiting for one;
 NIL once the server is closed."
   (loop
     (let ((entry (dotcl-thread:with-lock-held (*state-lock*)
@@ -1326,13 +1728,15 @@ NIL once the server is closed."
       (when (server-closed server) (return nil))
       (sleep 0.02))))
 
-(defun start-server (&key (host "127.0.0.1") (port 0))
+(defun start-server (&key (host "127.0.0.1") (port 0) token)
   "Listen for a DAP client on HOST:PORT (0 picks a free port) and serve one
 session at a time in a background thread. A client that connects while another
-is attached replaces it. Returns the server; SERVER-PORT tells the port."
+is attached replaces it. With TOKEN (a string), a client must send it as
+arguments.token of its attach or launch request. Returns the server; SERVER-PORT
+tells the port."
   (when *server* (stop-server))
   (let* ((socket (dotcl-socket:make-server-socket host port))
-         (server (make-server :socket socket :port (dotcl-socket:local-port socket))))
+         (server (make-server :socket socket :port (dotcl-socket:local-port socket) :token token)))
     (setf *start-output* *standard-output*)
     (setf (server-owner server) (dotcl:current-thread))
     (let ((acceptor (dotcl-thread:make-thread (lambda () (%accept-loop server))
@@ -1345,8 +1749,12 @@ is attached replaces it. Returns the server; SERVER-PORT tells the port."
              (loop
                (let ((entry (%next-connection server)))
                  (unless entry (return))
-                 (destructuring-bind (stream address port) entry
-                   (let ((session (make-session :stream stream)))
+                 (destructuring-bind (stream address port backlog tmp) entry
+                   (let ((session (make-session :stream stream :backlog backlog
+                                                :seq (if tmp (session-seq tmp) 0)
+                                                :client (and tmp (session-client tmp))
+                                                :token (server-token server)
+                                                :authenticated (null (server-token server)))))
                      (setf (server-session server) session)
                      (%log "client connected from ~A:~D" (%address-text address) port)
                      (%serve session))))))
@@ -1367,5 +1775,115 @@ is attached replaces it. Returns the server; SERVER-PORT tells the port."
       (ignore-errors (close (first entry))))
     (when (eq server *server*) (setf *server* nil))
     t))
+
+;;; Jack-in: start a server for an editor that has started this Lisp in a
+;;; terminal. The editor passes everything in environment variables (a token
+;;; must not be on a command line):
+;;;   DOTCL_DAP_TOKEN      the token a client must send (required, 16 characters or more; JACK-IN
+;;;                        removes it from the environment as soon as it has read it)
+;;;   DOTCL_DAP_PORT_FILE  a file the editor made (mode 0600, in a private
+;;;                        directory); the port is written to it
+;;;   DOTCL_DAP_PROJECT    a directory ASDF searches for systems
+;;;   DOTCL_DAP_REGISTRY   directories (one per line) ASDF searches, with subdirectories
+;;;   DOTCL_DAP_SYSTEMS    systems to load (one per line)
+;;;   DOTCL_DAP_WAIT       when set, load the systems after a client attached
+
+(defun attached-p ()
+  "True when a client has attached to the current server."
+  (let ((s (and *server* (server-session *server*))))
+    (and s (session-open s) (session-attached s) t)))
+
+(defun %env-lines (name)
+  (let ((text (dotcl:getenv name)))
+    (when (and text (plusp (length text)))
+      (loop with start = 0
+            for nl = (position #\Newline text :start start)
+            for line = (string-trim '(#\Return #\Space) (subseq text start nl))
+            when (plusp (length line)) collect line
+            while nl do (setf start (1+ nl))))))
+
+(defun %write-port-file (path port)
+  "Write PORT into the file PATH, which must exist and not be a symbolic link."
+  (when (dotnet:invoke (dotnet:new "System.IO.FileInfo" path) "LinkTarget")
+    (error "the port file is a symbolic link: ~A" path))
+  (unless (probe-file path)
+    (error "the port file does not exist: ~A" path))
+  ;; :OVERWRITE does not truncate, so a longer old content would stay after the port.
+  (dotnet:static "System.IO.File" "WriteAllText" path "")
+  (with-open-file (out path :direction :output :if-exists :overwrite)
+    (format out "~D~%" port)))
+
+(defvar *jack-in-finished* '()
+  "The names of the systems JACK-IN has finished with, loaded or failed (newest first).")
+
+(defun %load-jack-in-systems (names project registry wait timeout)
+  (when names
+    (when wait
+      (loop repeat (* 20 timeout) until (attached-p) do (sleep 0.05)))
+    (let ((out (%console)))
+      (let ((*standard-output* (make-broadcast-stream)) (*error-output* (make-broadcast-stream)))
+        (require "asdf"))
+      (let ((asdf-initialize (find-symbol "INITIALIZE-SOURCE-REGISTRY" "ASDF"))
+            (load-system (find-symbol "LOAD-SYSTEM" "ASDF")))
+        (funcall asdf-initialize
+                 `(:source-registry
+                   ,@(mapcar (lambda (d) `(:tree ,d)) registry)
+                   ,@(when project `((:directory ,project)))
+                   :inherit-configuration))
+        (dolist (name names)
+          (format out "~&; loading system ~A~%" name)
+          (finish-output out)
+          (unwind-protect
+               (handler-case
+                   (let ((*standard-output* out) (*error-output* out))
+                     (handler-bind ((warning #'muffle-warning))
+                       (funcall load-system name)))
+                 (error (e)
+                   (format out "~&; Error loading ~A: ~A~%" name (%condition-text e))
+                   (finish-output out)))
+            (dotcl-thread:with-lock-held (*state-lock*)
+              (push name *jack-in-finished*))))))))
+
+(defparameter *jack-in-min-token-length* 16
+  "The shortest token JACK-IN accepts.")
+
+(defun jack-in (&key (timeout 300))
+  "Start the server for an editor from the environment (see above): a free
+port, the token, the port written to the port file; then load the systems named
+in the environment. Returns the server; the REPL keeps its prompt."
+  (let* ((token (prog1 (dotcl:getenv "DOTCL_DAP_TOKEN")
+                  ;; The token must not stay in the environment: a system that is loaded
+                  ;; starts child processes that would inherit it.
+                  (dotcl:unsetenv "DOTCL_DAP_TOKEN")))
+         (port-file (dotcl:getenv "DOTCL_DAP_PORT_FILE"))
+         (project (let ((p (dotcl:getenv "DOTCL_DAP_PROJECT")))
+                    (and p (plusp (length p)) (namestring (uiop-dir p)))))
+         (registry (mapcar #'uiop-dir (%env-lines "DOTCL_DAP_REGISTRY")))
+         (names (%env-lines "DOTCL_DAP_SYSTEMS"))
+         (wait (let ((w (dotcl:getenv "DOTCL_DAP_WAIT"))) (and w (plusp (length w)))))
+         (server (progn
+                   ;; With no token every local process could run code through dotcl/eval.
+                   (unless (and token (>= (length token) *jack-in-min-token-length*))
+                     (error "jack-in needs DOTCL_DAP_TOKEN with at least ~D characters; not starting a server"
+                            *jack-in-min-token-length*))
+                   (start-server :port 0 :token token))))
+    (when port-file
+      (handler-case (%write-port-file port-file (server-port server))
+        (error (e)
+          (stop-server server)
+          (error e))))
+    (format (%console) "~&; dotcl-dap: listening on port ~D~%" (server-port server))
+    (finish-output (%console))
+    (when names
+      (dotcl-thread:make-thread
+       (lambda () (%load-jack-in-systems names project registry wait timeout))
+       :name "dap-jack-in-load"))
+    server))
+
+(defun uiop-dir (path)
+  "PATH as a directory name ending in a slash."
+  (if (and (plusp (length path)) (char= (char path (1- (length path))) #\/))
+      path
+      (concatenate 'string path "/")))
 
 (provide "dotcl-dap")

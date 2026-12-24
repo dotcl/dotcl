@@ -42,6 +42,47 @@
       (values (car *typep-rewrite-fns*) (cdr *typep-rewrite-fns*))
       nil))
 
+(defun %typep-integer-bounds (spec)
+  "The inclusive bounds (LO HI) of the integer type SPEC, each an integer or *, for a well-formed
+   (INTEGER [lo [hi]]), (UNSIGNED-BYTE [n]), (SIGNED-BYTE n) or (MOD n), else NIL."
+  (setf spec (%integer-spec-inclusive spec))
+  (when (and (consp spec) (listp (cdr spec)) (null (cdr (last (cdr spec)))))
+    (let ((args (cdr spec)))
+      (flet ((int-or-star (a) (or (integerp a) (eq a '*))))
+        (case (car spec)
+          (integer (and (<= (length args) 2) (every #'int-or-star args)
+                        (list (if args (car args) '*) (if (cdr args) (cadr args) '*))))
+          (unsigned-byte (and (<= (length args) 1) (every #'int-or-star args)
+                              (list 0 (if (integerp (car args)) (1- (expt 2 (car args))) '*))))
+          (signed-byte (and (= (length args) 1) (integerp (car args)) (plusp (car args))
+                            (list (- (expt 2 (1- (car args)))) (1- (expt 2 (1- (car args)))))))
+          (mod (and (= (length args) 1) (integerp (car args)) (plusp (car args))
+                    (list 0 (1- (car args)))))
+          (t nil))))))
+
+(defun %typep-integer-partial (v spec)
+  "A test of V against the integer type SPEC that reaches outside int64 (INTEGER 0 *, (INTEGER * 10),
+   (UNSIGNED-BYTE 64)): the range test of the part inside int64 and a test of the bignum arms, or NIL
+   when SPEC is not such a type. A fixnum object is tested by the first arm only."
+  (unless (%typep-int64-range spec)
+    (let ((b (%typep-integer-bounds spec)))
+      (when (and b (not (and (integerp (first b)) (integerp (second b)) (> (first b) (second b)))))
+        (destructuring-bind (lo hi) b
+          (let* ((min -9223372036854775808) (max 9223372036854775807)
+                 (l (if (integerp lo) (max lo min) min))
+                 (h (if (integerp hi) (min hi max) max))
+                 (arms (append
+                        (when (<= l h) (list `(typep ,v '(integer ,l ,h))))
+                        (when (or (eq lo '*) (< lo min))
+                          (list `(and (typep ,v 'bignum) (minusp ,v)
+                                    ,@(when (integerp lo) `((>= ,v ,lo)))
+                                    ,@(when (and (integerp hi) (< hi min)) `((<= ,v ,hi))))))
+                        (when (or (eq hi '*) (> hi max))
+                          (list `(and (typep ,v 'bignum) (plusp ,v)
+                                    ,@(when (integerp hi) `((<= ,v ,hi)))
+                                    ,@(when (and (integerp lo) (> lo max)) `((>= ,v ,lo)))))))))
+            (and arms (if (cdr arms) (cons 'or arms) (car arms)))))))))
+
 (defun %typep-spec-expansion (v spec depth)
   "A form testing V against the constant type SPEC by its parts, or NIL when
    SPEC is best left to TYPEP whole. DEFTYPEs known now are expanded (CLHS
@@ -59,10 +100,21 @@
            (handler-case (funcall (nth-value 1 (%typep-rewrite-fns)) spec) (error () (values nil nil)))
          (and expanded (not (eq e spec))
               (or (%typep-spec-expansion v e (1+ depth))
-                  (and (symbolp e) `(typep ,v ',e))))))
+                  ;; Not taken apart further (an INTEGER range, say): the test of the expansion itself, which
+                  ;; compiles as the same type written out does, not the TYPEP of the DEFTYPE name.
+                  `(typep ,v ',e)))))
       ;; KEYWORD is a plain test; (VECTOR * N) is a vector whose total size is N (the fill
       ;; pointer does not count: CLHS 4.2.3 reads the dimension of the array, not LENGTH).
       ((eq spec 'keyword) `(keywordp ,v))
+      ;; BASE-CHAR is a character below code 128, STANDARD-CHAR the newline and codes 32 to 126:
+      ;; two compares of the code instead of the general type interpreter.
+      ((eq spec 'base-char) `(and (characterp ,v) (< (char-code ,v) 128)))
+      ((eq spec 'standard-char)
+       `(and (characterp ,v) (or (eql (char-code ,v) 10) (<= 32 (char-code ,v) 126))))
+      ;; The bare name UNSIGNED-BYTE is (INTEGER 0 *).
+      ((eq spec 'unsigned-byte) (%typep-integer-partial v '(unsigned-byte)))
+      ((and (consp spec) (member (car spec) '(integer unsigned-byte signed-byte mod))
+            (%typep-integer-partial v spec)))
       ((and (consp spec) (eq (car spec) 'vector) (consp (cdr spec)) (eq (cadr spec) '*)
             (consp (cddr spec)) (typep (caddr spec) '(integer 0 #.most-positive-fixnum))
             (null (cdddr spec)))
@@ -127,7 +179,7 @@
 
 (defun %logbit-rewrite (expr)
   "(LOGBITP k x) with K a literal in 0..61 and X a fixnum, or (LOGTEST m x) / (LOGTEST x m) with M
-   a positive fixnum literal and X a fixnum, as (> (LOGAND ...) 0): native int64 arithmetic and a
+   a positive fixnum literal and X a fixnum, as (> (LOGAND ...) 0), and (LOGTEST a b) of two fixnums as (/= (LOGAND a b) 0): native int64 arithmetic and a
    fused compare, not two boxed arguments and a call. The mask is positive, so the LOGAND is
    never negative. NIL when EXPR is not one of those."
   (when (and (not *cross-compiling*) (consp expr) (consp (cdr expr)) (consp (cddr expr))
@@ -144,8 +196,32 @@
                         `(> (logand ,a ,b) 0))
                        ((and (typep b '(integer 1 #.most-positive-fixnum)) (fixnum-exact-p a))
                         `(> (logand ,a ,b) 0))
+                       ;; two fixnum expressions: the AND is a fixnum, so no boxed argument and no call
+                       ((and (fixnum-exact-p a) (fixnum-exact-p b))
+                        `(/= (logand ,a ,b) 0))
                        (t nil))))
       (t nil))))
+
+(defun %ash-sum-split (args)
+  "(ASH (+ A B) -K) of two variables or literals that are exact fixnums, with K a literal from 1 to 62 and the
+   sum not provably an int64 itself (the midpoint (ash (+ lo hi) -1) of a binary search over bare FIXNUM
+   variables), as the sum of the shifted operands and the carry of their low bits: floor((a+b)/2^k) =
+   (a>>k) + (b>>k) + ((a mod 2^k + b mod 2^k)>>k). Every term is in int64, so the whole stays on the raw
+   int64 path where the sum would take the promoting add (a bignum on overflow). Else NIL."
+  (let ((sum (first args)) (k (second args)))
+    (when (and (integerp k) (<= -62 k -1)
+               (consp sum) (eq (car sum) '+) (= (length sum) 3)
+               (not (local-function-entry '+)) (not (local-function-entry 'ash))
+               (not (local-function-entry 'logand))
+               (not (member 'ash *notinline-functions*)) (not (member '+ *notinline-functions*))
+               (let ((a (cadr sum)) (b (caddr sum)))
+                 (and (or (integerp a) (and (symbolp a) a (not (keywordp a)) (not (eq a t))))
+                      (or (integerp b) (and (symbolp b) b (not (keywordp b)) (not (eq b t))))
+                      (fixnum-exact-p a) (fixnum-exact-p b)
+                      (not (fixnum-exact-p sum)))))
+      (let* ((a (cadr sum)) (b (caddr sum)) (m (1- (ash 1 (- k)))))
+        `(+ (+ (ash ,a ,k) (ash ,b ,k))
+            (ash (+ (logand ,a ,m) (logand ,b ,m)) ,k))))))
 
 (defun %strip-the-fixnum-literal (form)
   "(THE FIXNUM n) / (THE INTEGER n) / (THE (SIGNED-BYTE 64) n) for an integer literal n of that type is n."
@@ -158,10 +234,10 @@
       form))
 
 (defun %member-test-name (form)
-  "EQL, CHAR=, or CHAR-EQUAL when FORM is #'name for one of them (a global function: not shadowed
+  "EQL, EQUAL, CHAR=, or CHAR-EQUAL when FORM is #'name for one of them (a global function: not shadowed
    by a local one), else NIL."
   (and (consp form) (eq (car form) 'function) (consp (cdr form)) (null (cddr form))
-       (member (cadr form) '(eql char= char-equal))
+       (member (cadr form) '(eql equal char= char-equal))
        (not (local-function-entry (cadr form)))
        (not (member (cadr form) *notinline-functions* :test #'equal))
        (cadr form)))
@@ -198,6 +274,30 @@
       ,@(emit-t)
       (:label ,end-label))))
 
+(defun %simple-array-1-element-key (spec)
+  "For SPEC = (SIMPLE-ARRAY et (*)) with et a COMMON-LISP name or (UNSIGNED-BYTE n) /
+   (SIGNED-BYTE n) that arrays are specialized on: the element type name a vector of it reports
+   (what Runtime.SimpleArray1Typep compares), else NIL."
+  (if (and (eq spec 'simple-vector) (not *cross-compiling*))
+      "T"
+  (and (not *cross-compiling*)
+       (consp spec) (eq (car spec) 'simple-array) (consp (cdr spec)) (consp (cddr spec))
+       (null (cdddr spec))
+       (equal (caddr spec) '(*))
+       (let ((et (cadr spec)))
+         (cond ((member et '(double-float cl:double-float)) "DOUBLE-FLOAT")
+               ((member et '(single-float cl:single-float)) "SINGLE-FLOAT")
+               ((eq et 'fixnum) "FIXNUM")
+               ((eq et 'character) "CHARACTER")
+               ((eq et 'bit) "BIT")
+               ((eq et t) "T")
+               ((and (consp et) (member (car et) '(unsigned-byte signed-byte))
+                     (consp (cdr et)) (null (cddr et)) (integerp (cadr et))
+                     (member (cadr et) '(8 16 32)))
+                (format nil "~A-~D" (if (eq (car et) 'unsigned-byte) "UNSIGNED-BYTE" "SIGNED-BYTE")
+                        (cadr et)))
+               (t nil))))))
+
 (defun compile-typep-form (expr)
   "The TYPEP form handler: constant quoted type names with a dedicated runtime
    predicate lower to a unary call; everything else goes through Runtime.Typep."
@@ -215,6 +315,13 @@
          nil))
       ((%typep-constant-rewrite expr)
        (compile-expr (%typep-constant-rewrite expr)))
+      ;; (TYPEP x '(INTEGER lo hi)) and its relatives with bounds inside int64: the fused range
+      ;; test the branch path uses, as T / NIL.
+      ((and (= nargs 2) (not *cross-compiling*)
+            (consp (cadr a)) (eq (car (cadr a)) 'quote) (consp (cdr (cadr a)))
+            (consp (cadr (cadr a)))
+            (%typep-int64-range (cadr (cadr a))))
+       (compile-expr `(if ,expr t nil)))
       (t
        (let ((type-arg (cadr a)))
          (cond
@@ -222,6 +329,13 @@
                  (consp type-arg) (eq (car type-arg) 'quote)
                  (%struct-type-test-type-p (cadr type-arg)))
             (compile-struct-typep-value (car a) (cadr type-arg)))
+           ;; (SIMPLE-ARRAY et (*)) for an element type with storage of its own: one call that
+           ;; compares the vector's element type name, no specifier interpreted at run time.
+           ((and (= nargs 2) (consp type-arg) (eq (car type-arg) 'quote)
+                 (%simple-array-1-element-key (cadr type-arg)))
+            `(,@(compile-value-arg (car a))
+              (:ldstr ,(%simple-array-1-element-key (cadr type-arg)))
+              (:call "Runtime.SimpleArray1Typep")))
            ((and (consp type-arg) (eq (car type-arg) 'quote) (symbolp (cadr type-arg)))
              (let* ((type-name (cadr type-arg))
                     (predicate (cdr (assoc type-name
@@ -231,10 +345,18 @@
                                        (number . "Runtime.Numberp")
                                        (integer . "Runtime.Integerp")
                                        (rational . "Runtime.Rationalp")
+                                       (fixnum . "Runtime.Fixnump")
+                                       (bignum . "Runtime.Bignump")
+                                       (ratio . "Runtime.Ratiop")
+                                       (single-float . "Runtime.SingleFloatp")
+                                       (short-float . "Runtime.SingleFloatp")
+                                       (double-float . "Runtime.DoubleFloatp")
+                                       (long-float . "Runtime.DoubleFloatp")
                                        (float . "Runtime.Floatp")
                                        (complex . "Runtime.Complexp")
                                        (symbol . "Runtime.Symbolp")
                                        (string . "Runtime.Stringp")
+                                       (simple-string . "Runtime.SimpleStringp")
                                        (character . "Runtime.Characterp")
                                        (function . "Runtime.Functionp")
                                        (atom . "Runtime.Atom")
@@ -273,6 +395,11 @@
              (cond ((eq x var) nil)
                    ((atom x) t)
                    ((member (car x) '(quote declare)) t)
+                   ;; A place that is an APPLY form: (setf (apply #'f a VAR) v) is not a call of f with
+                   ;; the arguments spread, whatever the other occurrences of VAR are.
+                   ((and (member (car x) '(setf psetf incf decf push pushnew pop rotatef shiftf remf))
+                         (some (lambda (y) (and (consp y) (eq (car y) 'apply))) (cdr x)))
+                    nil)
                    ((let ((m (%mvc-values-list-pair x var)))
                       (and m (walk (second m)) (walk (third m)))))
                    ((and (eq (car x) 'apply) (consp (cdr x)) (listp (cdr x)) (cddr x)
@@ -308,42 +435,61 @@
 
 (defun %rest-forward-apply (expr)
   "(APPLY F A... REST) with REST the &REST variable of the frame being compiled (see
-   *REST-FORWARD*), as a call taking the arguments from the frame's argument array."
+   *REST-FORWARD*), as a call taking the arguments from the frame's argument array.
+   One to three leading arguments are passed to the runtime entry as they are (ApplyArgs1 /
+   ApplyArgs2 / ApplyArgs3), without an array for them."
   (destructuring-bind (sym key args-idx start) *rest-forward*
     (declare (ignore sym key))
     (let* ((f (second expr))
            (fixed (butlast (cddr expr)))
-           (one (= (length fixed) 1))
+           (nfixed (length fixed))
+           (direct (<= 1 nfixed 3))
            (mode (and (<= 2 (length (cdr expr)) 4) (%call-site-mv-mode (cdr expr))))
-           (tf (gen-local "RFF")) (ta (gen-local "RFA")))
+           (tf (gen-local "RFF")) (ta (gen-local "RFA"))
+           (txs (loop repeat nfixed collect (gen-local "RFX"))))
       `((:declare-local ,tf "LispObject")
         (:declare-local ,ta "LispObject[]")
+        ,@(loop for tx in txs collect `(:declare-local ,tx "LispObject"))
         ,@(let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr f))
         (:stloc ,tf)
-        ,@(cond (one nil)
+        ;; Each leading argument is evaluated into a local before F is put on the stack: its code
+        ;; may leave a BLOCK / loop with a LEAVE, which empties the evaluation stack.
+        ,@(when direct
+            (let ((*in-tail-position* nil) (*in-mv-context* nil))
+              (loop for a in fixed for tx in txs
+                    append `(,@(compile-value-arg a) (:stloc ,tx)))))
+        ,@(cond (direct nil)
                 (fixed (compile-args-array fixed))
                 (t '((:ldnull))))
-        ,@(unless one `((:stloc ,ta)))
+        ,@(unless direct `((:stloc ,ta)))
         (:ldloc ,tf)
-        ,@(if one
-              (let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-value-arg (car fixed)))
+        ,@(if direct
+              (loop for tx in txs collect `(:ldloc ,tx))
               `((:ldloc ,ta)))
         (:ldarg ,args-idx) (:ldc-i4 ,start)
         ,@mode
-        (:call ,(if one
-                    (if mode "Runtime.ApplyArgs1M" "Runtime.ApplyArgs1")
+        (:call ,(if direct
+                    (format nil "Runtime.ApplyArgs~D~A" nfixed (if mode "M" ""))
                     (if mode "Runtime.ApplyArgsM" "Runtime.ApplyArgs")))))))
+
+(defun %aref-raw-index-p (idx)
+  "True when IDX is fixnum-typed or an arithmetic call that may be lowered by COMPILE-INDEX-TO-LONG."
+  (or (fixnum-long-lowerable-p idx)
+      (and (consp idx)
+           (member (car idx) '(+ - * 1+ 1- mod rem)))))
 
 (defun compile-aref-form (expr)
   "The AREF form handler. Numeric/float-backed array locals read the element
-   raw (long / r8) and box once here for the value context; statically
-   fixnum-typed indices ride the *L runtime variants with no index boxing."
+   raw (long / r8) and box once here for the value context; arithmetic
+   subscripts are lowered by COMPILE-INDEX-TO-LONG so fixnums stay unboxed."
+  (let ((s (%aref-of-the-string expr)))
+    (when s (return-from compile-aref-form (compile-expr s))))
   (let* ((args (cdr expr))
          (idxs (cdr args))
          (num-info (numeric-array-aref-info expr))
          (float-kind (numeric-array-aref-float-kind expr))
          (native (and (<= 2 (length args) 4)
-                      (every #'fixnum-long-lowerable-p idxs))))
+                      (every #'%aref-raw-index-p idxs))))
     (cond
       (num-info
        `(,@(compile-numeric-aref-as-long (first args) idxs (car num-info))
@@ -370,46 +516,168 @@
                 (compile-quaternary-call args "Runtime.Aref3D")))
          (t `(,@(compile-args-array args) (:call "Runtime.ArefMulti"))))))))
 
+(defun %sinkable-store-operand-p (o names)
+  "True when O, an array or index operand of a store, can be evaluated after the forms of a wrapper that binds NAMES
+   with the same result: a literal, a plain lexical variable the wrapper does not bind, or a sum or difference of
+   such with a literal (babel's (+ index offset))."
+  (or (integerp o)
+      (and (symbolp o) o (not (constantp o))
+           (simple-expr-p o)
+           (not (special-var-p o))
+           (not (member o names :test #'eq)))
+      (and (consp o) (member (car o) '(+ -)) (= (length o) 3)
+           (symbolp (car o)) (not (local-function-entry (car o)))
+           (%sinkable-store-operand-p (cadr o) names)
+           (%sinkable-store-operand-p (caddr o) names))))
+
+(defun %store-operand-variables (operands)
+  "The variables the sinkable store OPERANDS read."
+  (let ((vars '()))
+    (labels ((walk (o) (cond ((and (symbolp o) o (not (integerp o))) (push o vars))
+                             ((consp o) (mapc #'walk (cdr o))))))
+      (mapc #'walk operands))
+    vars))
+
 (defun %aref-set-let-sunk (expr)
   "(%AREF-SET A I... (LET BINDINGS DECL... FORM... LAST)) as
    (LET BINDINGS DECL... FORM... (%AREF-SET A I... LAST)), when that evaluates
    the same: A and each I are literals or plain lexical variables that the LET
    neither binds nor assigns, and it declares nothing special. The store then
-   sees LAST, whose type the LET's bindings make known. Else NIL."
+   sees LAST, whose type the LET's bindings make known. Else NIL.
+   The same for a value wrapped in PROGN, LOCALLY, MACROLET or SYMBOL-MACROLET
+   (a library's generated code wraps its stored value in a MACROLET of an error
+   handler): the operands are variables, which no macro definition can change, and
+   a SYMBOL-MACROLET must not name one of them."
   (let* ((args (cdr expr))
          (val (car (last args)))
          (operands (butlast args)))
-    (when (and (consp val) (member (car val) '(let let*))
-               (consp (cdr val)) (listp (cadr val))
-               (consp (cddr val)))
-      (let* ((bindings (cadr val))
-             (names (mapcar (lambda (b) (if (consp b) (car b) b)) bindings))
-             (body (cddr val))
-             (decls (loop while (and (consp (car body)) (eq (caar body) 'declare))
-                          collect (pop body))))
+    (when (and (consp val) (symbolp (car val))
+               (not (local-function-entry (car val)))
+               (or (and (member (car val) '(let let* macrolet symbol-macrolet))
+                        (consp (cdr val)) (listp (cadr val))
+                        (consp (cddr val)))
+                   (and (member (car val) '(progn locally)) (consp (cdr val)))))
+      (let* ((wrapper (car val))
+             (plain (member wrapper '(progn locally)))
+             (bindings (if plain nil (cadr val)))
+             (names (if (member wrapper '(let let* symbol-macrolet))
+                        (mapcar (lambda (b) (if (consp b) (car b) b)) bindings)
+                        nil))
+             (body (if plain (cdr val) (cddr val)))
+             (decls (if (eq wrapper 'progn)
+                        nil
+                        (loop while (and (consp (car body)) (eq (caar body) 'declare))
+                              collect (pop body)))))
         (when (and body
-                   (every (lambda (o)
-                            (or (integerp o)
-                                (and (symbolp o) o (not (constantp o))
-                                     (simple-expr-p o)
-                                     (not (special-var-p o))
-                                     (not (member o names :test #'eq)))))
-                          operands)
+                   (every (lambda (o) (%sinkable-store-operand-p o names)) operands)
                    (notany (lambda (d)
                              (some (lambda (s) (and (consp s) (eq (car s) 'special)))
                                    (cdr d)))
                            decls)
-                   (let ((vars (remove-if-not #'symbolp operands)))
+                   (let ((vars (remove-duplicates (%store-operand-variables operands))))
                      (or (null vars)
                          (null (find-mutated-and-captured-vars
                                 (list val) (mapcar #'var-name vars))))))
-          `(,(car val) ,bindings ,@decls ,@(butlast body)
-            (,(car expr) ,@operands ,(car (last body)))))))))
+          (if plain
+              `(,wrapper ,@decls ,@(butlast body)
+                         (,(car expr) ,@operands ,(car (last body))))
+              `(,wrapper ,bindings ,@decls ,@(butlast body)
+                         (,(car expr) ,@operands ,(car (last body))))))))))
+
+(defun %masked-store-parts (val aref-form)
+  "(X . MASK) when VAL is (LOGAND X MASK) or (LDB (BYTE SIZE 0) X) with a literal MASK, AREF-FORM is an element of
+   an integer-backed array whose range holds [0, MASK], and VAL is not already lowered natively; else NIL."
+  (let* ((info (and (consp val) (numeric-array-aref-info aref-form)))
+         (parts (and info
+                     (cond ((and (eq (car val) 'logand) (= (length val) 3) (not (local-function-entry 'logand)))
+                            (cond ((and (integerp (caddr val)) (not (integerp (cadr val)))) (cons (cadr val) (caddr val)))
+                                  ((and (integerp (cadr val)) (not (integerp (caddr val)))) (cons (caddr val) (cadr val)))))
+                           ((and (eq (car val) 'ldb) (= (length val) 3) (not (local-function-entry 'ldb))
+                                 (not (local-function-entry 'byte)))
+                            (let ((spec (%literal-byte-spec (cadr val))))
+                              (and spec (eql (cdr spec) 0) (cons (caddr val) (1- (ash 1 (car spec)))))))))))
+    (and parts
+         (integerp (cdr parts)) (<= 0 (cdr parts)) (< (cdr parts) (ash 1 62))
+         (<= (cadr info) 0) (<= (cdr parts) (cddr info))
+         (not (fixnum-long-lowerable-p val))
+         parts)))
+
+(defvar *push-mask-macros-may-return* nil
+  "True while %PUSH-MASK-INTO is inside a MACROLET whose definitions mention RETURN-FROM or RETURN: a macro of it can
+   return from a block that is inside the wrapper without its name appearing there.")
+
+(defun %push-mask-into (x mask)
+  "X with (LOGAND ... MASK) applied to each value X can produce, when X is built of IF, PROGN, LET, LET*,
+   LOCALLY, MACROLET, SYMBOL-MACROLET and a BLOCK nothing returns from by name; else NIL. The value of the
+   result is (LOGAND X MASK) for every evaluation of X, and each of its tails is a mask of one form."
+  (flet ((tail (form) (or (%push-mask-into form mask) (list 'logand form mask))))
+    (and (consp x) (symbolp (car x))
+         (not (local-function-entry (car x)))
+         (case (car x)
+           (if (and (consp (cdr x)) (consp (cddr x)) (consp (cdddr x)) (null (cddddr x))
+                    (list 'if (cadr x) (tail (caddr x)) (tail (cadddr x)))))
+           (progn (and (consp (cdr x)) (null (cdr (last x)))
+                       `(progn ,@(butlast (cdr x)) ,(tail (car (last x))))))
+           (locally (let* ((body (cdr x))
+                           (decls (loop while (and (consp (car body)) (eq (caar body) 'declare))
+                                        collect (pop body))))
+                      (and body (null (cdr (last x)))
+                           `(locally ,@decls ,@(butlast body) ,(tail (car (last body)))))))
+           ((let let* macrolet symbol-macrolet)
+            (and (consp (cdr x)) (listp (cadr x)) (consp (cddr x)) (null (cdr (last x)))
+                 (let* ((*push-mask-macros-may-return*
+                          (or *push-mask-macros-may-return*
+                              (and (eq (car x) 'macrolet)
+                                   (or (not (eql (%count-symbol 'return-from (cadr x) 20000) 0))
+                                       (not (eql (%count-symbol 'return (cadr x) 20000) 0))))))
+                        (body (cddr x))
+                        (decls (loop while (and (consp (car body)) (eq (caar body) 'declare))
+                                     collect (pop body))))
+                   (and body
+                        `(,(car x) ,(cadr x) ,@decls ,@(butlast body) ,(tail (car (last body))))))))
+           (block (and (consp (cdr x)) (symbolp (cadr x)) (cadr x) (consp (cddr x)) (null (cdr (last x)))
+                       (not *push-mask-macros-may-return*)
+                       (eql (%count-symbol (cadr x) (cddr x) 20000) 0)
+                       (notany (lambda (f) (form-macroexpands-to-return-from-p (cadr x) f 0)) (cddr x))
+                       `(block ,(cadr x) ,@(butlast (cddr x)) ,(tail (car (last x))))))
+           (t nil)))))
+
+(defun %control-chain-has-block-p (x)
+  "True when some tail of X, a form built of IF, PROGN, LET, LET*, LOCALLY, MACROLET and SYMBOL-MACROLET, is a BLOCK:
+   the shape the masked-store path takes as an object and the raw path takes once the mask is on each tail."
+  (and (consp x) (symbolp (car x))
+       (case (car x)
+         (block t)
+         (if (and (consp (cdr x)) (consp (cddr x)) (consp (cdddr x))
+                  (or (%control-chain-has-block-p (caddr x)) (%control-chain-has-block-p (cadddr x)))))
+         (progn (and (consp (cdr x)) (%control-chain-has-block-p (car (last x)))))
+         ((locally let let* macrolet symbol-macrolet)
+          (and (consp (cdr x)) (consp (last x)) (%control-chain-has-block-p (car (last x)))))
+         (t nil))))
+
+(defun %aref-set-mask-pushed (expr)
+  "(%AREF-SET A I... (LOGAND X MASK)) or (... (LDB (BYTE N 0) X)) into an integer array whose elements hold
+   [0, MASK], with X an IF / LET / PROGN / MACROLET / BLOCK form (babel's encoders store the value of such a form
+   through UB-SET, which masks it), as (%AREF-SET A I... X') with the mask applied on each tail of X, so that the
+   store sees a value whose range is the mask's. Else NIL."
+  (let* ((args (cdr expr))
+         (val (car (last args)))
+         (aref-form `(aref ,(first args) ,@(butlast (cdr args))))
+         (parts (and (consp val) (%masked-store-parts val aref-form)))
+         (pushed (and parts (%control-chain-has-block-p (car parts))
+                      (%push-mask-into (car parts) (cdr parts)))))
+    (and pushed `(,(car expr) ,@(butlast args) ,pushed))))
 
 (defun compile-%aref-set-form (expr)
   "The %AREF-SET form handler (the setf expansion of AREF). Mirrors
    COMPILE-AREF-FORM: numeric/float-backed locals store raw with matching
    value types; a mismatched value falls to the general coercing path."
+  (let ((a (and (= (length (cdr expr)) 3) (%aref-of-the-string `(aref ,(second expr) ,(third expr))))))
+    (when a
+      (return-from compile-%aref-set-form
+        (compile-expr `(%char-set ,(second a) ,(third a) ,(fourth expr))))))
+  (let ((pushed (%aref-set-mask-pushed expr)))
+    (when pushed (return-from compile-%aref-set-form (compile-%aref-set-form pushed))))
   (let ((sunk (%aref-set-let-sunk expr)))
     (when sunk
       ;; What the LET was proven to store still holds for its last form.
@@ -423,8 +691,20 @@
          (idxs (butlast (cdr args)))
          ;; A constant folded here, not only inside the typed predicates, so
          ;; the store below also treats it as the literal operand it is.
-         (val (fold-constant-symbol (car (last args))))
+         (val (let ((v (fold-constant-symbol (car (last args)))))
+                ;; A BLOCK stored into an integer array: its value is wanted as a raw int64,
+                ;; where a RETURN-FROM to it can store raw (see %COMPILE-BLOCK-LONG-RETURNS).
+                (if (and (consp v) (eq (car v) 'block) (consp (cdr v)) (symbolp (cadr v)) (cadr v)
+                         (cddr v)
+                         (not (local-function-entry 'block))
+                         (numeric-array-aref-info `(aref ,(first args) ,@idxs)))
+                    (list '%checked-long v)
+                    v)))
          (aref-form `(aref ,(first args) ,@idxs))
+         ;; (SETF (AREF V I) (LOGAND X MASK)) with a literal MASK that the elements can all hold, X anything
+         ;; but a form the raw paths already take: the masked value is computed from X as an object.
+         (val (let ((m (%masked-store-parts val aref-form)))
+                (if m (list '%masked-long (car m) (cdr m)) val)))
          ;; An integer element cannot hold a bignum, so a value whose top-level
          ;; +, -, * is computed with an overflow check is as good as an exact
          ;; one (COMPILE-NUMERIC-AREF-SET lowers it with COMPILE-EXPR-TO-LONG).
@@ -432,7 +712,7 @@
                         (numeric-array-aref-info aref-form)))
          (float-kind (numeric-array-aref-float-kind aref-form))
          (native (and (<= 3 (length args) 5)
-                      (every #'fixnum-long-lowerable-p idxs))))
+                      (every #'%aref-raw-index-p idxs))))
     (cond
       (num-info
        (compile-numeric-aref-set (first args) idxs val (car num-info)))
@@ -451,7 +731,23 @@
                         (= (length (first args)) 2))
                    ;; (SETF (SBIT A I) V): SbitSetL makes the simple-bit-array check
                    ;; itself, in the same call as the store.
-                   (compile-aref-native-index-call (second (first args)) idxs "Runtime.SbitSetL" val))
+                   (cond
+                     ((and (integerp val) (<= 0 val 1) (= (length idxs) 1)
+                           (bit-backing-entry (second (first args))))
+                      (compile-bit-backing-set (bit-backing-entry (second (first args)))
+                                               (second (first args)) (first idxs) val))
+                     (t
+                   (if (and (integerp val) (<= 0 val 1) (simple-expr-p (second (first args)))
+                            (every (function simple-expr-p) idxs))
+                       ;; The value is the literal 0 or 1: it goes in raw, not as a Fixnum object that
+                       ;; SbitSetL would unwrap (a sieve clears a bit per step).
+                       `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil))
+                             (compile-expr (second (first args))))
+                         ,@(loop for idx in idxs append (compile-index-to-long idx))
+                         (:ldc-i8 ,val)
+                         (:call "Runtime.SbitSetLL")
+                         (:call "Fixnum.Make"))
+                       (compile-aref-native-index-call (second (first args)) idxs "Runtime.SbitSetL" val)))))
                   (native
                    (compile-aref-native-index-call (first args) idxs "Runtime.ArefSetL" val))
                   (t (compile-ternary-call args "Runtime.ArefSet"))))
@@ -619,7 +915,24 @@
         ((and (symbolp ty) ty)
          (let ((have (%static-value-type val)))
            (and have (%proven-subtype-p have ty))))
+        ;; A compound type (OR NULL FIXNUM), (MEMBER ...) and the like, and a constant stored: the answer is known now.
+        ((consp ty)
+         (multiple-value-bind (v foundp) (%slot-constant-value val)
+           (and foundp (not (%type-mentions-p ty (quote satisfies))) (ignore-errors (typep v ty)) t)))
         (t nil)))
+
+(defun %type-mentions-p (ty sym)
+  "True when the symbol SYM occurs anywhere in the type specifier TY."
+  (cond ((eq ty sym) t)
+        ((consp ty) (or (%type-mentions-p (car ty) sym) (%type-mentions-p (cdr ty) sym)))
+        (t nil)))
+
+(defun %slot-constant-value (expr)
+  "(values V T) when EXPR is a literal (a number, character, string, keyword, T, NIL or a quoted datum), else (values NIL NIL)."
+  (cond ((and (consp expr) (eq (car expr) 'quote) (consp (cdr expr))) (values (cadr expr) t))
+        ((or (numberp expr) (characterp expr) (stringp expr) (keywordp expr) (eq expr t)) (values expr t))
+        ((null expr) (values nil t))
+        (t (values nil nil))))
 
 (defun %static-value-type (expr)
   "A type symbol EXPR's value is known to be of, because a check already made
@@ -931,6 +1244,20 @@
               ((eq state :rest) (setq rest t) (setq state :after-rest))
               ((eq state :after-rest) (return nil)))))))
 
+(defun %mapcan-singleton-lambda-p (lam)
+  "True when LAM returns a fresh one-element list: its body is one (LIST form) and LIST is
+   the global function, not a local FLET / LABELS / MACROLET binding of that name."
+  (let ((body (cddr lam)))
+    (and (consp body)
+         (not (local-function-entry (quote list)))
+         (not (member (quote list) *macrolet-shadowed*))
+         (null (cdr body))
+         (let ((form (car body)))
+           (and (consp form)
+                (eq (car form) 'list)
+                (consp (cdr form))
+                (null (cddr form)))))))
+
 (defun %map-lambda-expansion (op args)
   "The form (MAPCAR / MAPC / MAPCAN / SOME / EVERY / NOTANY / NOTEVERY OP) with
    arguments ARGS opens into, when the function argument is a literal lambda that
@@ -946,12 +1273,15 @@
                (not (%global-notinline-p op))
                ;; SOME and friends also walk vectors; only one sequence is opened.
                (or (member op '(mapcar mapc mapcan)) (null (cdr lists))))
-      (let ((fn (gensym "MAPFN"))
-            (curs (mapcar (lambda (l) (declare (ignore l)) (gensym "MAPC")) lists)))
+      (let* ((fn (gensym "MAPFN"))
+             (curs (mapcar (lambda (l) (declare (ignore l)) (gensym "MAPC")) lists))
+             (open-op (if (and (eq op 'mapcan) (%mapcan-singleton-lambda-p lam))
+                          'mapcan-singleton
+                          op)))
         `(flet ((,fn ,@(cdr lam)))
            ,@(when (%map-body-exits-p (cddr lam))
                `((declare (inline ,fn))))
-           (%map-open ',op (,fn ,@(mapcar (lambda (c) `(car ,c)) curs)) ,@lists))))))
+           (%map-open ',open-op (,fn ,@(mapcar (lambda (c) `(car ,c)) curs)) ,@lists))))))
 
 (defun %map-nil-lambda-expansion (args)
   "The loop (MAP NIL (LAMBDA (X) ...) SEQ) opens into, as %MAP-LAMBDA-EXPANSION
@@ -1008,6 +1338,30 @@
                      (t (or (walk (car x)) (walk (cdr x)))))))
       (walk body))))
 
+(defun %mapcan-tail-instrs (xkey target)
+  "Instructions storing the tail cons of piece XKEY in TARGET."
+  (let ((notcons (gen-label "MCNC"))
+        (longp (gen-label "MCLONG"))
+        (done (gen-label "MCDONE")))
+    `((:ldloc ,xkey)
+      (:call "Runtime.IsConsObject")
+      (:brfalse ,notcons)
+      (:ldloc ,xkey)
+      (:call "Runtime.Cdr")
+      (:ldsfld "Nil.Instance")
+      (:ceq)
+      (:brfalse ,longp)
+      (:ldloc ,xkey)
+      (:br ,done)
+      (:label ,longp)
+      (:ldloc ,xkey)
+      (:call "Runtime.Last")
+      (:br ,done)
+      (:label ,notcons)
+      (:ldsfld "Nil.Instance")
+      (:label ,done)
+      (:stloc ,target))))
+
 (defun compile-%map-open (expr)
   "Compile (%MAP-OPEN 'OP (FN (CAR C1) ...) LIST1 ...), the loop a mapping call
    with a literal lambda opens into (%MAP-LAMBDA-EXPANSION). C1 ... are the
@@ -1058,56 +1412,90 @@
                (end (gen-label "MAPEND"))
                (body
                  (ecase op
-                   ((mapcar mapcan)
+                   ((mapcar mapcan mapcan-singleton)
                     (let* ((tl (gensym "MAPT"))
                            (tkey (slot tl "LispObject"))
                            (x (gensym "MAPX"))
                            (xkey (slot x "LispObject"))
+                           (nt (gensym "MAPN"))
+                           (ntkey (slot nt "LispObject"))
                            (*cstate* (cstate-with *cstate* +cs-locals+
                                                   (append vars (cstate-locals))))
                            (*in-tail-position* nil)
                            (*in-mv-context* nil))
-                      (declare (ignore xkey))
-                      `(,@(emit-nil) (:stloc ,rkey)
-                        ,@(emit-nil) (:stloc ,tkey)
-                        (:label ,top)
-                        ,@poll
-                        ,@(compile-boolean-branch
-                           (if (eq op 'mapcar)
-                               (if (cdr curs)
-                                   `(or ,@(mapcar (lambda (c) `(atom ,c)) curs))
-                                   `(atom ,(car curs)))
-                               (if (cdr curs)
-                                   `(or ,@(mapcar (lambda (c) `(endp ,c)) curs))
-                                   `(endp ,(car curs))))
-                           end t)
-                        ,@(%compile-statements
-                           (if (eq op 'mapcar)
-                               `((setq ,x (cons ,call nil))
-                                 (if ,tl (rplacd ,tl ,x) (setq ,r ,x))
-                                 (setq ,tl ,x))
-                               `((setq ,x ,call)
-                                 (cond ((null ,x))
-                                       ((null ,r)
-                                        (setq ,r ,x)
-                                        (setq ,tl (and (consp ,x) (last ,x))))
-                                       ((null ,tl)
-                                        (error 'type-error :datum ,r :expected-type 'list))
-                                       (t
-                                        ;; The new tail first: X may be the list
-                                        ;; collected so far.
-                                        (let ((nt (and (consp ,x) (last ,x))))
-                                          (rplacd ,tl ,x)
-                                          (setq ,tl nt)))))))
-                        ,@(%compile-statements
-                           `((setq ,@(mapcan (lambda (c) (list c `(cdr ,c))) curs))))
-                        (:br ,top)
-                        (:label ,end)
-                        ,@(when (and (eq op 'mapcar) (null (cdr curs)))
-                            (%compile-statements
-                             `((when ,(car curs)
-                                 (error 'type-error :datum ,(car curs)
-                                                    :expected-type 'list))))))))
+                      (let* ((skiplabel (gen-label "MCSKIP"))
+                             (havehead (gen-label "MCHEAD"))
+                             (badlabel (gen-label "MCBAD"))
+                             (mapcan-body
+                              (unless (eq op 'mapcan-singleton)
+                               `(,@(%compile-statements `((setq ,x ,call)))
+                                (:ldloc ,xkey)
+                                (:ldsfld "Nil.Instance")
+                                (:ceq)
+                                (:brtrue ,skiplabel)
+                                (:ldloc ,rkey)
+                                (:ldsfld "Nil.Instance")
+                                (:ceq)
+                                (:brfalse ,havehead)
+                                (:ldloc ,xkey)
+                                (:stloc ,rkey)
+                                ,@(%mapcan-tail-instrs xkey tkey)
+                                (:br ,skiplabel)
+                                (:label ,havehead)
+                                (:ldloc ,tkey)
+                                (:ldsfld "Nil.Instance")
+                                (:ceq)
+                                (:brtrue ,badlabel)
+                                ,@(%mapcan-tail-instrs xkey ntkey)
+                                (:ldloc ,tkey)
+                                (:ldloc ,xkey)
+                                (:call "Runtime.Rplacd")
+                                (:pop)
+                                (:ldloc ,ntkey)
+                                (:stloc ,tkey)
+                                (:label ,skiplabel))))
+                             (mapcan-simple-body
+                              (when (eq op 'mapcan-singleton)
+                                (%compile-statements
+                                 `((setq ,x ,call)
+                                   (if ,tl (rplacd ,tl ,x) (setq ,r ,x))
+                                   (setq ,tl ,x))))))
+                        `(,@(emit-nil) (:stloc ,rkey)
+                          ,@(emit-nil) (:stloc ,tkey)
+                          (:label ,top)
+                          ,@poll
+                          ,@(compile-boolean-branch
+                             (if (member op '(mapcar mapcan-singleton))
+                                 (if (cdr curs)
+                                     `(or ,@(mapcar (lambda (c) `(atom ,c)) curs))
+                                     `(atom ,(car curs)))
+                                 (if (cdr curs)
+                                     `(or ,@(mapcar (lambda (c) `(endp ,c)) curs))
+                                     `(endp ,(car curs))))
+                             end t)
+                          ,@(cond
+                              ((eq op 'mapcar)
+                               (%compile-statements
+                                `((setq ,x (cons ,call nil))
+                                  (if ,tl (rplacd ,tl ,x) (setq ,r ,x))
+                                  (setq ,tl ,x))))
+                              ((eq op 'mapcan-singleton) mapcan-simple-body)
+                              (t mapcan-body))
+                          ,@(%compile-statements
+                             `((setq ,@(mapcan (lambda (c) (list c `(cdr ,c))) curs))))
+                          (:br ,top)
+                          ,@(when (eq op 'mapcan)
+                              `((:label ,badlabel)
+                                ,@(%compile-statements
+                                   `((error 'type-error
+                                            :datum ,r :expected-type 'list)))))
+                          (:label ,end)
+                          ,@(when (and (member op '(mapcar mapcan-singleton))
+                                       (null (cdr curs)))
+                              (%compile-statements
+                               `((when ,(car curs)
+                                   (error 'type-error :datum ,(car curs)
+                                                      :expected-type 'list)))))))))
                    (mapc
                     (let ((*cstate* (cstate-with *cstate* +cs-locals+
                                                  (append vars (cstate-locals))))
@@ -1227,6 +1615,70 @@
                           b))
                     bindings)))))
 
+(defun %init-provably-of-type-p (init spec)
+  "True when the initial value form INIT is known to satisfy the declared type SPEC without a
+   test: a constant of that type, or a form the compiler proves a fixnum / double-float / single-float
+   for a declaration of exactly that type."
+  (cond ((and (member spec '(fixnum cl:fixnum)) (fixnum-typed-p init)) t)
+        ((and (member spec '(double-float cl:double-float)) (double-float-typed-p init)) t)
+        ((and (member spec '(single-float cl:single-float)) (single-float-typed-p init)) t)
+        ;; A user type (DEFTYPE, SATISFIES) is tested where the value is used, once: asking it here too
+        ;; would run a predicate with side effects a second time.
+        ((or (null init) (eq init t)) (and (%builtin-type-spec-p spec) (handler-case (typep init spec) (error () nil))))
+        ;; A fresh list or hash table: the form says what it is.
+        ;; (LIST) with no argument is NIL, which is not a CONS.
+        ((and (consp init) (member (car init) '(list cons)) (member spec '(list cl:list))) t)
+        ((and (consp init) (member spec '(cons cl:cons))
+              (or (eq (car init) 'cons) (and (eq (car init) 'list) (consp (cdr init)))))
+         t)
+        ((and (consp init) (eq (car init) 'make-hash-table) (member spec '(hash-table cl:hash-table))) t)
+        ((or (numberp init) (characterp init) (stringp init) (keywordp init)
+             (and (consp init) (eq (car init) 'quote)))
+         (let ((v (if (consp init) (cadr init) init)))
+           (and (%builtin-type-spec-p spec) (handler-case (typep v spec) (error () nil)))))
+        (t nil)))
+
+(defun %declared-bindings-checked-body (bindings body)
+  "BODY of a LET / LET* with, after its declarations, the open-coded check of each declared variable
+   whose initial value is not provably of its declared type (the check a lambda parameter gets on
+   entry), unless the code is at SAFETY 0 or 3 (3 wraps the init instead: %SAFETY3-TYPED-BINDINGS). A
+   variable bound to a literal NIL or 0 is left alone: LOOP and the iteration macros bind their
+   variables to those before the first iteration, whatever their declared type. BODY itself when
+   there is nothing to check."
+  (if (or *cross-compiling* (not (listp bindings)) (member (body-safety body) '(0 3)))
+      body
+      (let* ((cands (loop for b in bindings
+                          when (and (consp b) (symbolp (car b)) (consp (cdr b))
+                                    (not (member (cadr b) '(nil 0))))
+                            collect b))
+             (declared (and cands (arg-type-declared-vars body (mapcar #'car cands))))
+             (names (loop for (v . spec) in declared
+                          for b = (find (var-name v) cands :key (lambda (b) (var-name (car b))) :test #'string=)
+                          unless (and b (%init-provably-of-type-p (cadr b) spec))
+                            collect v)))
+        (if names (insert-simple-decl-checks body names :tco-label nil) body))))
+
+(defun %compile-parse-integer-keywords (args)
+  "Instructions for (PARSE-INTEGER STR k v ...) when every k is one of :START :END :RADIX :JUNK-ALLOWED, each once,
+   written as a keyword; NIL otherwise (an odd tail, another keyword, a repeated keyword, no keyword)."
+  (let ((pairs (cdr args)))
+    (when (and pairs (evenp (length pairs)))
+      (let ((keys (loop for (k nil) on pairs by #'cddr collect k)))
+        (when (and (every (lambda (k) (member k '(:start :end :radix :junk-allowed))) keys)
+                   (= (length keys) (length (remove-duplicates keys))))
+          (let ((ts (gen-local "PIS"))
+                (tmps (loop repeat (length keys) collect (gen-local "PIK"))))
+            `((:declare-local ,ts "LispObject")
+              ,@(loop for tm in tmps collect `(:declare-local ,tm "LispObject"))
+              ,@(let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr (first args))) (:stloc ,ts)
+              ,@(loop for (nil v) on pairs by #'cddr for tm in tmps
+                      append `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil)) (compile-expr v)) (:stloc ,tm)))
+              (:ldloc ,ts)
+              ,@(loop for kw in '(:start :end :radix :junk-allowed)
+                      for p = (position kw keys)
+                      collect (if p `(:ldloc ,(nth p tmps)) '(:ldnull)))
+              (:call "Runtime.ParseIntegerAll"))))))))
+
 (defun %compile-parse-integer-single-keyword (args)
   "Instructions for (PARSE-INTEGER STR :RADIX R) or (PARSE-INTEGER STR :JUNK-ALLOWED J)."
   (when (= (length args) 3)
@@ -1293,6 +1745,14 @@
         (lambda (expr) (declare (ignore expr)) '((:ldsfld "AbsentKey.Instance"))))
   (setf (gethash '%key-absent-p h)
         (lambda (expr) (compile-expr `(if ,expr t nil))))
+  ;; (%RESTORE-BLOCKS (QUOTE ENTRIES) FORM): FORM is compiled with the block-tag entries ENTRIES
+  ;; visible first. A substituted local function whose body RETURNs from a block that the call site
+  ;; hides behind a block of the same name (LOOP's NIL block) means the outer one.
+  (setf (gethash '%restore-blocks h)
+        (lambda (expr)
+          (let ((*cstate* (cstate-with *cstate*
+                            +cs-block-tags+ (append (cadr (cadr expr)) (cstate-block-tags)))))
+            (compile-expr (caddr expr)))))
   ;; (%key-value IN DEFAULT): IN, or DEFAULT when IN is the absent marker. The
   ;; same as (IF (%KEY-ABSENT-P IN) DEFAULT IN), but known to be single-valued,
   ;; so the binding does not pay an UnwrapMv on every call.
@@ -1366,7 +1826,14 @@
                                             (%eq-nonnumber-literal-p (third expr))))
                                    "Runtime.EqRef"
                                    "Runtime.Eq"))))
-  (setf (gethash 'eql h) (lambda (expr) (compile-binary-call (cdr expr) "Runtime.Eql")))
+  (setf (gethash 'eql h)
+        (lambda (expr)
+          (or (and (= (length (cdr expr)) 2)
+                   (or (%char-literal-operand (second expr)) (%char-literal-operand (third expr))
+                       ;; A fixnum literal too: the last arm of (TYPEP x '(MEMBER 1 2)) and of an OR of EQLs.
+                       (%int32-literal-operand (second expr)) (%int32-literal-operand (third expr)))
+                   (%fused-value-form expr))
+              (compile-binary-call (cdr expr) "Runtime.Eql"))))
   (setf (gethash 'equal h) (lambda (expr) (compile-binary-call (cdr expr) "Runtime.Equal")))
   (setf (gethash 'equalp h) (lambda (expr) (compile-binary-call (cdr expr) "Runtime.Equalp" "EQUALP")))
 
@@ -1397,11 +1864,23 @@
       (setf (gethash name h)
             (lambda (expr)
               (case (length (cdr expr))
-                (3 (compile-ternary-call (cdr expr) m3 (symbol-name name)))
+                (3 (or (%fused-value-form expr)
+                       (compile-ternary-call (cdr expr) m3 (symbol-name name))))
                 (2 (if m2
-                       (compile-binary-call (cdr expr) m2 (symbol-name name))
-                       (compile-named-call name (cdr expr))))
+                       (or (%fused-value-form expr)
+                           (compile-binary-call (cdr expr) m2 (symbol-name name)))
+                       (or (%fused-value-form expr)
+                           (compile-named-call name (cdr expr)))))
                 (t (compile-named-call name (cdr expr))))))))
+  ;; CHAR/= CHAR-EQUAL CHAR-NOT-EQUAL of two operands, and EQL against a character literal, as a value
+  ;; (the last form of an OR, a function's result, an argument): the same fused compare the test position
+  ;; makes, with T or NIL after it, not a lookup of the function by symbol and an Invoke.
+  (dolist (name '(char/= char-equal char-not-equal))
+    (let ((name name))
+      (setf (gethash name h)
+            (lambda (expr)
+              (or (and (= (length (cdr expr)) 2) (%fused-value-form expr))
+                  (compile-named-call name (cdr expr)))))))
   ;; (GETF plist indicator [default]): a direct call, not a lookup of the function by symbol
   ;; and an Invoke with the entry's arity at each use.
   (setf (gethash 'getf h)
@@ -1415,7 +1894,7 @@
         (lambda (expr)
           (let ((e (and (= (length expr) 2)
                         (array-backing-entry (list 'aref (second expr) 0)))))
-            (if (%raw-array-entry-p e)
+            (if (and e (eq (%backing-arm-for e) :fast))
                 `((:ldloc ,(third e)) (:ldlen) (:conv-i8) (:call "Fixnum.Make"))
                 (compile-unary-call (cdr expr) "Runtime.Length" "LENGTH")))))
   (setf (gethash 'rplaca h) (lambda (expr) (compile-binary-call (cdr expr) "Runtime.Rplaca" "RPLACA")))
@@ -1427,7 +1906,9 @@
         (lambda (expr)
           (if (= (length (cdr expr)) 1)
               (compile-unary-call (cdr expr) "Runtime.Last" "LAST")
-              (compile-named-call 'last (cdr expr)))))
+              (if (= (length (cdr expr)) 2)
+                  (compile-binary-call (cdr expr) "Runtime.LastN" "LAST")
+                  (compile-named-call 'last (cdr expr))))))
   (setf (gethash 'nconc h)
         (lambda (expr)
           (let ((args (cdr expr)))
@@ -1444,6 +1925,9 @@
               (2 (compile-binary-call args "Runtime.NconcDestructive2" "NCONC"))
               (t (compile-named-call 'nconc args))))))
   (setf (gethash 'copy-list h) (lambda (expr) (compile-unary-call (cdr expr) "Runtime.CopyList" "COPY-LIST")))
+  (setf (gethash 'copy-seq h) (lambda (expr) (compile-unary-call (cdr expr) "Runtime.CopySeq" "COPY-SEQ")))
+  (setf (gethash 'copy-tree h) (lambda (expr) (compile-unary-call (cdr expr) "Runtime.CopyTree" "COPY-TREE")))
+  (setf (gethash 'copy-alist h) (lambda (expr) (compile-unary-call (cdr expr) "Runtime.CopyAlist" "COPY-ALIST")))
   (setf (gethash 'member h)
         (lambda (expr)
           (let ((n-args (length (cdr expr))) (args (cdr expr)))
@@ -1461,6 +1945,7 @@
                (let ((name (%member-test-name (fourth args))))
                  (case name
                    (eql (compile-binary-call (list (first args) (second args)) "Runtime.Member" "MEMBER"))
+                   (equal (compile-binary-call (list (first args) (second args)) "Runtime.MemberEqual" "MEMBER"))
                    (t (compile-ternary-call (list (first args) (second args)
                                                   (if (eq name 'char-equal) t nil))
                                             "Runtime.MemberChar")))))
@@ -1481,6 +1966,10 @@
         ((and (consp form) (eq (car form) 'the)
               (consp (cdr form)) (consp (cddr form)) (null (cdddr form)))
          (%position-literal-string (caddr form)))
+        ((and (symbolp form) form (not (eq form t)) (not (keywordp form))
+              (let ((key (lookup-local form)))
+                (and key (symbolp key) (get key 'literal-string))))
+         (simple (get (lookup-local form) 'literal-string)))
         ((and (symbolp form) form (not (eq form t)) (not (keywordp form))
               (not (local-function-entry form))
               (not (nth-value 1 (lookup-symbol-macro form)))
@@ -1606,6 +2095,48 @@
               (loop for i from start below end do (fill-one i))))
         table))))
 
+(defun %ldb-field-plan (expr)
+  "(%LDB-FIELD X SIZE POS) for EXPR = (LDB (BYTE SIZE POS) X) when X is a variable that is not statically
+   a fixnum or an (unsigned-byte 64) slot, SIZE a literal up to 62 and POS a literal or a variable: the
+   field of a possibly wide integer, read by Runtime.LdbField. NIL otherwise (the typed lanes and the
+   shift-and-mask forms handle the rest)."
+  (and (= (length (cdr expr)) 2)
+       (not (local-function-entry 'ldb))
+       (not (local-function-entry 'byte))
+       (let ((spec (cadr expr)) (x (caddr expr)))
+         (and (consp spec) (eq (car spec) 'byte) (= (length spec) 3)
+              (symbolp x) x (not (eq x t)) (not (keywordp x))
+              (not (nth-value 1 (lookup-symbol-macro x)))
+              (not (fixnum-typed-p x))
+              (not (u64-native-local-p x))
+              (let ((size (fold-constant-symbol (second spec)))
+                    (pos (fold-constant-symbol (third spec))))
+                (and (typep size '(integer 0 62))
+                     (not (eql pos 0))
+                     (or (typep pos '(integer 1 1024))
+                         (and (symbolp pos) pos (not (eq pos t)) (not (keywordp pos))
+                              (not (nth-value 1 (lookup-symbol-macro pos)))))
+                     (list '%ldb-field x size pos)))))))
+
+(defun %ldb-sized-plan (expr)
+  "(%LDB-SIZED SIZE POS X) for EXPR = (LDB (BYTE SIZE POS) X) when SIZE is not a literal (the literal SIZE cases
+   are shifts and masks, or %LDB-FIELD, or the typed lanes): the field read by Runtime.LdbSized without making the byte specifier."
+  (and (= (length (cdr expr)) 2)
+       (not (local-function-entry 'ldb))
+       (not (local-function-entry 'byte))
+       (not (macrolet-shadowed-p 'ldb))
+       (not (macrolet-shadowed-p 'byte))
+       (let ((spec (cadr expr)))
+         (and (consp spec) (eq (car spec) 'byte) (= (length spec) 3)
+              (not (integerp (fold-constant-symbol (second spec))))
+              (let ((s (gensym "SIZE")) (p (gensym "POS")) (v (gensym "X")))
+                `(let* ((,s ,(second spec)) (,p ,(third spec)) (,v ,(caddr expr)))
+                   ;; the guard names the sizes the mask is open-coded for (the shift and the mask
+                   ;; are right for any integer); a wider field goes to Runtime.LdbSized
+                   (if (and (typep ,s '(integer 0 62)) (typep ,p '(integer 0 62)))
+                       (logand (ash ,v (- ,p)) (1- (ash 1 ,s)))
+                       (%ldb-sized ,s ,p ,v))))))))
+
 (defun %compile-literal-position-find (expr op)
   "Instructions for EXPR when it is POSITION / FIND on a literal string, else NIL."
   (unless *cross-compiling*
@@ -1715,8 +2246,8 @@
               ((%subtypep-constant-rewrite expr)
                (compile-expr (%subtypep-constant-rewrite expr)))
               ((= (length args) 3)
-               (compile-binary-call (list (first args) (second args)) "Runtime.SubtypepMv"))
-              (t (compile-binary-call args "Runtime.SubtypepMv"))))))
+               (%tail-mode-call (compile-binary-call (list (first args) (second args)) "Runtime.SubtypepMv")))
+              (t (%tail-mode-call (compile-binary-call args "Runtime.SubtypepMv")))))))
 
   ;; Array ops. When every index is statically fixnum-typed (e.g. an
   ;; Int64-slot loop counter), lower the indices as raw longs and call the
@@ -1730,15 +2261,24 @@
                 (compile-binary-call args "Runtime.Aref")))))
   (setf (gethash 'aref h) #'compile-aref-form)
   (setf (gethash '%aref-set h) #'compile-%aref-set-form)
+  ;; (%CHECKED-LONG X) compiled as a value is X.
+  (setf (gethash '%checked-long h) (lambda (expr) (compile-expr (cadr expr))))
+  (setf (gethash '%masked-long h) (lambda (expr) (compile-expr `(logand ,(cadr expr) ,(caddr expr)))))
   ;; ROW-MAJOR-AREF on a rank-1 array the compiler already knows is
   ;; numeric-backed (a declared local, or a structure accessor whose slot says
   ;; so) is that array's AREF, so it takes AREF's element path. Anything else
   ;; keeps the full call, which handles every rank.
   (setf (gethash 'row-major-aref h)
         (lambda (expr)
-          (if (numeric-array-aref-entry expr)
-              (compile-aref-form (cons 'aref (cdr expr)))
-              (compile-named-call 'row-major-aref (cdr expr)))))
+          (let ((args (cdr expr)))
+            (cond ((numeric-array-aref-entry expr)
+                   (compile-aref-form (cons 'aref (cdr expr))))
+                  ;; Any other array: the direct entry, with a raw subscript when it lowers to one.
+                  ((and (= (length args) 2) (not (local-function-entry 'row-major-aref)))
+                   (if (fixnum-long-lowerable-p (second args))
+                       (compile-aref-native-index-call (first args) (list (second args)) "Runtime.RowMajorArefL")
+                       (compile-binary-call args "Runtime.RowMajorAref")))
+                  (t (compile-named-call 'row-major-aref (cdr expr)))))))
   (setf (gethash '%set-row-major-aref h)
         (lambda (expr)
           (let ((args (cdr expr)))
@@ -1746,7 +2286,9 @@
                      (numeric-array-aref-entry
                       (list 'row-major-aref (first args) (second args))))
                 (compile-%aref-set-form (cons '%aref-set args))
-                (compile-named-call '%set-row-major-aref args)))))
+                (if (and (= (length args) 3) (not (local-function-entry '%set-row-major-aref)))
+                    (compile-ternary-call args "Runtime.RowMajorArefSet")
+                    (compile-named-call '%set-row-major-aref args))))))
   (setf (gethash '%char-set h)
         (lambda (expr)
           (if (and (= (length (cdr expr)) 3) (fixnum-typed-p (third expr)))
@@ -1804,6 +2346,9 @@
   ;; locally: preserves top-level-ness (uses *compile-was-toplevel*)
   (setf (gethash 'locally h)
         (lambda (expr)
+         (block %locally-handler
+          (let ((rebound (%locally-array-rebinding expr)))
+            (when rebound (return-from %locally-handler (compile-expr rebound))))
           (let ((*at-toplevel* *compile-was-toplevel*)
                 ;; (locally (declare (optimize (safety N))) ...) sets the safety of its body.
                 (*function-safety* (or (body-declared-safety (cdr expr)) *function-safety*))
@@ -1812,13 +2357,16 @@
                 ;; for the body (CLHS 3.2.2.1.1).
                 (*notinline-functions* (append (extract-notinline (cdr expr)) *notinline-functions*)))
             (multiple-value-bind (declared-specials real-body) (extract-specials (cdr expr))
+              (when (compiling-at-safety-3-p)
+                (let ((checks (%locally-free-type-checks (cdr expr))))
+                  (when checks (setf real-body (append checks real-body)))))
               (if (null declared-specials)
                   (compile-progn real-body)
                   (let* ((*specials* (append declared-specials *specials*))
                          (*cstate* (cstate-with *cstate* +cs-locals+
                                      (remove-locals-shadowed-by declared-specials
                                                                 (cstate-locals)))))
-                    (compile-progn real-body)))))))
+                    (compile-progn real-body))))))))
 
   ;; handler-case
   (setf (gethash 'handler-case h)
@@ -1904,6 +2452,8 @@
                 (raw-plan (%make-struct-raw-plan expr)))
            (cond
             (raw-plan (%compile-make-struct-raw expr raw-plan))
+            ((null (cddr expr))
+             `(,@(compile-value-arg (cadr expr)) (:call "Runtime.MakeStruct0")))
             ((<= 1 (length (cddr expr)) 4)
              (let ((tmps (loop repeat (length (cddr expr)) collect (gen-local "MKSV"))))
                `((:declare-local ,name-tmp "LispObject")
@@ -2031,13 +2581,25 @@
             (lambda (expr)
               (destructuring-bind (obj idx delta type info) (cdr expr)
                 (flet ((unq (q) (if (and (consp q) (eq (car q) 'quote)) (cadr q) q)))
-                  `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil))
-                        `(,@(compile-value-arg obj)
-                          ,@(compile-value-arg idx)
-                          ,@(compile-value-arg delta)))
-                    ,@(compile-quoted (unq type))
-                    ,@(compile-quoted (unq info))
-                    (:call ,method))))))))
+                  (let ((mask (and (integerp idx) (symbolp (unq type)) (unq type) (%struct-known-mask (unq type)))))
+                    (if (and mask (logtest mask #x60) (fixnum-typed-p delta))
+                        ;; A fixnum delta, the structure's raw slots in its fields: the cell updated in place, no boxes
+                        ;; for the index and the delta (Runtime.StructIncfK).
+                        `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil))
+                              `(,@(compile-value-arg obj)
+                                (:ldc-i4 ,idx)
+                                ,@(compile-as-long delta)))
+                          ,@(compile-quoted (unq type))
+                          (:ldc-i4 ,mask)
+                          ,@(compile-quoted (unq info))
+                          (:call ,(if (string= method "Runtime.StructIncf") "Runtime.StructIncfK" "Runtime.StructDecfK")))
+                        `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil))
+                              `(,@(compile-value-arg obj)
+                                ,@(compile-value-arg idx)
+                                ,@(compile-value-arg delta)))
+                          ,@(compile-quoted (unq type))
+                          ,@(compile-quoted (unq info))
+                          (:call ,method))))))))))
   (setf (gethash '%struct-ref h)
         (lambda (expr)
           (let ((obj (first (cdr expr))) (idx (second (cdr expr))))
@@ -2206,6 +2768,11 @@
           `(,@(compile-value-arg (second expr))
             ,@(compile-value-arg (third expr))
             (:call "Runtime.SetClassDefaultInitargs"))))
+  (setf (gethash '%with-default-initargs h)
+        (lambda (expr)
+          `(,@(compile-value-arg (second expr))
+            ,@(compile-value-arg (third expr))
+            (:call "Runtime.WithDefaultInitargs"))))
   (setf (gethash 'find-class h)
         (lambda (expr)
           (if (null (cddr expr))
@@ -2213,17 +2780,30 @@
               (compile-named-call 'find-class (cdr expr)))))
   (setf (gethash '%find-class-or-nil h) (lambda (expr) (compile-unary-call (cdr expr) "Runtime.FindClassOrNil")))
   (setf (gethash 'class-of h) (lambda (expr) (compile-unary-call (cdr expr) "Runtime.ClassOf")))
+  (setf (gethash 'find-class h)
+        (lambda (expr)
+          (if (= (length (cdr expr)) 1)
+              (compile-unary-call (cdr expr) "Runtime.FindClassDirect")
+              (compile-named-call (car expr) (cdr expr)))))
+  (setf (gethash 'class-name h)
+        (lambda (expr)
+          (if (= (length (cdr expr)) 1)
+              (compile-unary-call (cdr expr) "Runtime.ClassNameFast")
+              (compile-named-call (car expr) (cdr expr)))))
   (setf (gethash 'boundp h) (lambda (expr) (compile-unary-call (cdr expr) "Runtime.Boundp")))
   ;; (parse-integer s) with no keywords and the :START/:END shape are direct calls;
   ;; any other keyword list takes the ordinary call.
   (setf (gethash 'parse-integer h)
         (lambda (expr)
-          (or (%compile-parse-integer-start-end (cdr expr))
-              (%compile-parse-integer-start-end-junk (cdr expr))
-              (%compile-parse-integer-single-keyword (cdr expr))
-              (if (= (length (cdr expr)) 1)
-                  (compile-unary-call (cdr expr) "Runtime.ParseInteger1")
-                  (compile-named-call (car expr) (cdr expr))))))
+          (let ((code (or (%compile-parse-integer-start-end (cdr expr))
+                         (%compile-parse-integer-start-end-junk (cdr expr))
+                         (%compile-parse-integer-single-keyword (cdr expr))
+                         (%compile-parse-integer-keywords (cdr expr))
+                         (and (= (length (cdr expr)) 1)
+                              (compile-unary-call (cdr expr) "Runtime.ParseInteger1")))))
+            (if code
+                (%tail-mode-call code)
+                (compile-named-call (car expr) (cdr expr))))))
   (setf (gethash 'fboundp h) (lambda (expr) (compile-unary-call (cdr expr) "Runtime.FboundpDirect")))
   (setf (gethash 'symbol-plist h) (lambda (expr) (compile-unary-call (cdr expr) "Runtime.SymbolPlistDirect")))
   (setf (gethash 'symbol-function h) (lambda (expr) (compile-unary-call (cdr expr) "Runtime.SymbolFunction")))
@@ -2242,7 +2822,23 @@
                   (:slot-value-ic ,(symbol-name (cadr name))
                                   ,(%package-physical-name (symbol-package (cadr name)))))
                 (compile-binary-call (cdr expr) "Runtime.SlotValue")))))
-  (setf (gethash 'slot-boundp h) (lambda (expr) (compile-binary-call (cdr expr) "Runtime.SlotBoundp")))
+  (setf (gethash 'slot-exists-p h)
+        (lambda (expr)
+          (if (= (length (cdr expr)) 2)
+              (compile-binary-call (cdr expr) "Runtime.SlotExistsForm")
+              (compile-named-call (car expr) (cdr expr)))))
+  (setf (gethash 'slot-boundp h)
+        (lambda (expr)
+          (let ((name (caddr expr)))
+            (if (and (not *cross-compiling*)
+                     (= (length expr) 3)
+                     (consp name) (eq (car name) 'quote) (consp (cdr name)) (null (cddr name))
+                     (symbolp (cadr name)) (symbol-package (cadr name)))
+                `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil))
+                      (compile-expr (cadr expr)))
+                  (:slot-boundp-ic ,(symbol-name (cadr name))
+                                   ,(%package-physical-name (symbol-package (cadr name)))))
+                (compile-binary-call (cdr expr) "Runtime.SlotBoundp")))))
   (setf (gethash '%set-slot-value h)
         (lambda (expr)
           ;; Pre-evaluate obj/slot/value into temps so the stack is empty while
@@ -2252,10 +2848,21 @@
           ;; (loop ... being each hash-value ...)) or a handler-case value).
           (let* ((da (compile-direct-call-args (cdr expr)))
                  (temps (car da))
-                 (eval-instrs (cdr da)))
-            `(,@eval-instrs
-              ,@(loop for tmp in temps append `((:ldloc ,tmp)))
-              (:call "Runtime.SetSlotValue")))))
+                 (eval-instrs (cdr da))
+                 (name (caddr expr)))
+            (if (and (not *cross-compiling*)
+                     (= (length expr) 4)
+                     (consp name) (eq (car name) 'quote) (consp (cdr name)) (null (cddr name))
+                     (symbolp (cadr name)) (symbol-package (cadr name)))
+                ;; (setf (slot-value obj 'name) v): the per-site cache of SLOT-VALUE-IC, written through.
+                `(,@eval-instrs
+                  (:ldloc ,(first temps))
+                  (:ldloc ,(third temps))
+                  (:slot-value-set-ic ,(symbol-name (cadr name))
+                                      ,(%package-physical-name (symbol-package (cadr name)))))
+                `(,@eval-instrs
+                  ,@(loop for tmp in temps append `((:ldloc ,tmp)))
+                  (:call "Runtime.SetSlotValue"))))))
   (setf (gethash '%allocate-instance h) (lambda (expr) (compile-unary-call (cdr expr) "Runtime.MakeInstanceRaw")))
   (setf (gethash '%slot-exists-p h) (lambda (expr) (compile-binary-call (cdr expr) "Runtime.SlotExists")))
   (setf (gethash '%change-class h) (lambda (expr) `(,@(compile-args-array (cdr expr)) (:call "Runtime.ChangeClass"))))
@@ -2287,7 +2894,8 @@
           ;; No arguments means "the same arguments", which the loose entry can
           ;; pass along without materialising them into an array.
           (if (cdr expr)
-              `(,@(compile-args-array (cdr expr)) (:call "Runtime.CallNextMethod"))
+              `(,@(compile-args-array (cdr expr))
+                (:call ,(if (compiling-at-safety-3-p) "Runtime.CallNextMethod" "Runtime.CallNextMethodUnchecked")))
               (quote ((:call "Runtime.CallNextMethodLoose"))))))
   (setf (gethash 'next-method-p h)
         (lambda (expr)
@@ -2299,7 +2907,8 @@
   ;; defmethod-body capture intrinsics: return THIS invocation's cnm/nmp closures
   ;; from thread-local storage. Used in place of (symbol-function 'call-next-method).
   (setf (gethash '%captured-call-next-method h)
-        (lambda (expr) (declare (ignore expr)) '((:call "Runtime.CapturedCnm"))))
+        (lambda (expr) (declare (ignore expr))
+          `((:call ,(if (compiling-at-safety-3-p) "Runtime.CapturedCnm" "Runtime.CapturedCnmUnchecked")))))
   (setf (gethash '%captured-next-method-p h)
         (lambda (expr) (declare (ignore expr)) '((:call "Runtime.CapturedNmp"))))
   (setf (gethash '%make-instance-with-initargs h)
@@ -2315,10 +2924,10 @@
           (let ((class-tmp (gen-local "MI-CLASS"))
                 (args-tmp (gen-local "MI-ARGS"))
                 (initargs (cddr expr)))
-            (if (and (member (length initargs) '(2 4 6))
+            (if (and (evenp (length initargs)) (<= (length initargs) 24)
                      (loop for (k nil) on initargs by #'cddr
                            always (and (keywordp k) k)))
-                ;; One to three literal keywords: the pairs travel as arguments, no
+                ;; Up to twelve literal keywords (or none): the pairs travel as arguments, no
                 ;; argument array (the runtime falls back to the array path itself).
                 (let* ((n (/ (length initargs) 2))
                        (vals (loop for (nil v) on initargs by #'cddr collect v))
@@ -2383,6 +2992,15 @@
               `(,@(compile-value-arg (cadr expr)) ,@(emit-fixnum 0) (:call "Runtime.LessThan"))
               (compile-named-call 'minusp (cdr expr)))))
   (setf (gethash '%integer-evenp h) (lambda (expr) (compile-unary-call (cdr expr) "Runtime.IntegerEvenp")))
+  ;; Destructuring &KEY: the lookup of a key and the check of the keyword argument list, as direct calls.
+  (setf (gethash '%db-key-tail h) (lambda (expr) (compile-binary-call (cdr expr) "Runtime.DbKeyFind")))
+  (setf (gethash '%db-key-ok h) (lambda (expr) (compile-ternary-call (cdr expr) "Runtime.DbKeyOk")))
+  (setf (gethash '%db-key-check h)
+        (lambda (expr)
+          (flet ((simple-p (x) (or (symbolp x) (and (consp x) (eq (car x) 'quote)))))
+            (if (and (= (length (cdr expr)) 3) (every #'simple-p (cdr expr)))
+                (compile-expr `(if (%db-key-ok ,@(cdr expr)) nil (%db-key-slow ,@(cdr expr))))
+                (compile-named-call '%db-key-check (cdr expr))))))
   (setf (gethash 'evenp h)
         (lambda (expr)
           (if (= (length (cdr expr)) 1)
@@ -2442,7 +3060,10 @@
                             (fixnum-typed-p (first args))
                             (fixnum-typed-p (second args)))
                        (compile-fixmod args op))
+                      ((and (= (length args) 2) (%mod-of-int-tree-p expr))
+                       `(,@(compile-as-long expr) (:call "Fixnum.Make")))
                       ((and (eq op 'mod) (= (length args) 2) (try-compile-u64 expr)))
+                      ((and (= (length args) 2) (try-compile-spec-mod-object expr)))
                       (t (compile-binary-call args generic))))))))
   (dolist (op-method '((floor . "Runtime.FloorOp") (truncate . "Runtime.TruncateOp")
                         (ceiling . "Runtime.CeilingOp") (round . "Runtime.RoundOp")))
@@ -2454,20 +3075,39 @@
                             (float-round-int-range expr))
                        `(,@(compile-as-long expr) (:call "Fixnum.Make")))
                       ((and (not *in-mv-context*) (not *in-tail-position*)
+                            (consp (cdr args)) (null (cddr args))
+                            (eq (%float-round-arg-kind op args) :double))
+                       `(,@(compile-as-double (first args))
+                         ,@(compile-as-double (second args))
+                         (:call ,(ecase op
+                                   (floor "Runtime.FloorQuotientD")
+                                   (truncate "Runtime.TruncateQuotientD")
+                                   (ceiling "Runtime.CeilingQuotientD")
+                                   (round "Runtime.RoundQuotientD")))))
+                      ((and (not *in-mv-context*) (not *in-tail-position*)
+                            (null (cdr args))
                             (%float-round-arg-kind op args))
                        (let ((kind (%float-round-arg-kind op args)))
                          `(,@(compile-float-round-raw op (car args) kind)
                            (:call ,(if (eq kind :single)
                                        "Runtime.FloatIntegerS" "Runtime.FloatIntegerD")))))
+                      ;; The tail of a body whose caller passed a value mode: the quotient (or both values) as
+                      ;; the mode asks, with no MvReturn.
+                      ((and *in-tail-position* (%mv-mode-local) (member (length args) '(1 2)))
+                       `(,@(compile-value-args (if (= (length args) 1) (list (car args) 1) args))
+                         ,@(%mv-mode-push)
+                         (:call ,(concatenate 'string method "Mode"))))
                       ((= (length args) 1) (compile-binary-call (list (car args) 1) method))
                       ;; One value wanted of two fixnums: the quotient in int64,
                       ;; without building the second value.
-                      ((and (= (length args) 2) (member op '(floor truncate))
+                      ((and (= (length args) 2) (member op '(floor truncate ceiling round))
                             (not *in-mv-context*) (not *in-tail-position*)
                             (fixnum-exact-p (first args)) (fixnum-exact-p (second args)))
                        `(,@(compile-long-binop-spilled (first args) (second args))
-                         (:call ,(if (eq op 'floor) "Runtime.FloorFixnumBoxed"
-                                     "Runtime.TruncateFixnumBoxed"))))
+                         (:call ,(ecase op (floor "Runtime.FloorFixnumBoxed") (truncate "Runtime.TruncateFixnumBoxed")
+                                   (ceiling "Runtime.CeilingFixnumBoxed") (round "Runtime.RoundFixnumBoxed")))))
+                      ((and (= (length args) 2) (not *in-mv-context*) (not *in-tail-position*)
+                            (try-compile-spec-quotient-object expr)))
                       ((= (length args) 2) (compile-binary-call args method))
                       (t (compile-named-call op args))))))))
   (dolist (op '(ffloor ftruncate fceiling fround))
@@ -2688,7 +3328,8 @@
           (let ((args (mapcar #'%strip-the-fixnum-literal (cdr expr))))
             (setf expr (cons (car expr) args))
             (if (= (length args) 2)
-                (or (compile-ash-fast args)
+                (or (let ((split (%ash-sum-split args))) (and split (compile-expr split)))
+                    (compile-ash-fast args)
                     (and (not (integerp (second args))) (fixnum-typed-p expr)
                          `(,@(compile-as-long expr) (:call "Fixnum.Make")))
                     (try-compile-u64 expr)
@@ -2698,9 +3339,31 @@
   ;; Open-code it instead of calling LDB, which conses the byte specifier and
   ;; calls BYTE-SIZE / BYTE-POSITION at run time. The rewritten form goes back
   ;; through COMPILE-EXPR, so LOGAND / ASH get their own fast paths.
+  (setf (gethash '%ldb-field h)
+        ;; (%LDB-FIELD X SIZE POS): the field of an integer for SIZE up to 62, read without building the
+        ;; shifted and masked integers of the definition (Runtime.LdbField). X and POS are variables or
+        ;; a literal POS, so the order they are read in does not matter.
+        (lambda (expr)
+          (let ((*in-tail-position* nil) (*in-mv-context* nil))
+            `(,@(compile-value-arg (second expr))
+              (:ldc-i4 ,(third expr))
+              ,@(compile-value-arg (fourth expr))
+              (:call "Runtime.LdbField")))))
+  (setf (gethash '%ldb-sized h)
+        ;; (%LDB-SIZED SIZE POS X): (LDB (BYTE SIZE POS) X) where SIZE or POS is not a literal; read in the order the
+        ;; definition evaluates them, with no byte specifier made (Runtime.LdbSized).
+        (lambda (expr)
+          (let ((*in-tail-position* nil) (*in-mv-context* nil))
+            `(,@(compile-value-arg (second expr))
+              ,@(compile-value-arg (third expr))
+              ,@(compile-value-arg (fourth expr))
+              (:call "Runtime.LdbSized")))))
   (setf (gethash 'ldb h)
         (lambda (expr)
-          (let ((spec (and (= (length (cdr expr)) 2) (%literal-byte-spec (cadr expr)))))
+          (let ((spec (and (= (length (cdr expr)) 2) (%literal-byte-spec (cadr expr))))
+                (field (%ldb-field-plan expr)))
+            (if field (compile-expr field)
+            (if (and (not spec) (%ldb-sized-plan expr)) (compile-expr (%ldb-sized-plan expr))
             (if (and spec (not (local-function-entry 'byte)))
                 (let* ((size (car spec)) (pos (cdr spec))
                        (mask (1- (ash 1 size)))
@@ -2715,7 +3378,7 @@
                          (t `(logand (ash ,x ,(- pos)) ,mask)))))
                 (if (= (length (cdr expr)) 2)
                     (compile-binary-call (cdr expr) "Runtime.Ldb")
-                    (compile-named-call 'ldb (cdr expr)))))))
+                    (compile-named-call 'ldb (cdr expr)))))))))
   ;; A byte specifier is a cons (SIZE . POSITION), as BYTE builds it.
   (setf (gethash 'byte h)
         (lambda (expr)
@@ -2824,8 +3487,12 @@
                        (:call "Runtime.CheckInteger1")))
                   ;; Asked of the whole form, not the operands: (logand X M)
                   ;; with a non-negative M is exact even when X is not.
-                  (2 (cond ((fixnum-typed-p expr)
+                  (2 (cond ((%rotate-byte-32-long-p expr)
+                            `(,@(compile-as-long expr) (:call "Fixnum.Make")))
+                           ((fixnum-typed-p expr)
                             (compile-fixbit-binop args cil-op))
+                           ((let ((c (try-compile-spec-ash-mask expr)))
+                              (and c (append c (list (list :call "Fixnum.Make"))))))
                            ((try-compile-u64 expr))
                            (t (compile-binary-call args method2))))
                   (t (if (or (<= (length args) 8) (%nary-fixnum-foldable-p op args))
@@ -2887,6 +3554,22 @@
                   (compile-static-program-error "internal FORMAT inline path: wrong argument count"))
                 `(,@(compile-value-args args)
                   (:call ,method)))))))
+  ;; One- and two-argument calls of the commonest string functions: the entry is called directly, with no
+  ;; function lookup, mode handling or values reset (they answer one value). Not when the call is declared NOTINLINE.
+  (dolist (spec '((string= 2 "Runtime.StringEq2") (string-equal 2 "Runtime.StringEqual2")
+                  (string-upcase 1 "Runtime.StringUpcase1") (string-downcase 1 "Runtime.StringDowncase1")
+                  (princ-to-string 1 "Runtime.PrincToString") (sxhash 1 "Runtime.Sxhash")))
+    (let ((name (first spec)) (nargs (second spec)) (method (third spec)))
+      (setf (gethash name h)
+            (lambda (expr)
+              (let ((args (cdr expr)))
+                (if (and (= (length args) nargs)
+                         (not (member name *notinline-functions*))
+                         (not (%global-notinline-p name)))
+                    (if (= nargs 1)
+                        (compile-unary-call args method)
+                        (compile-binary-call args method))
+                    (compile-named-call name args)))))))
   (setf (gethash 'write-to-string h)
         (lambda (expr)
           (let ((args (cdr expr)))
@@ -2946,10 +3629,10 @@
           (let ((nargs (length (cdr expr))))
             (cond
               ((= nargs 4) (compile-named-call 'read-line (cdr expr)))
-              ((= nargs 0) `(,@(compile-value-args (list '*standard-input* t nil)) (:call "Runtime.ReadLineMv")))
-              ((= nargs 1) `(,@(compile-value-args (list (cadr expr) t nil)) (:call "Runtime.ReadLineMv")))
-              ((= nargs 2) `(,@(compile-value-args (list (cadr expr) (caddr expr) nil)) (:call "Runtime.ReadLineMv")))
-              ((= nargs 3) `(,@(compile-value-args (list (cadr expr) (caddr expr) (cadddr expr))) (:call "Runtime.ReadLineMv")))
+              ((= nargs 0) (%tail-mode-call `(,@(compile-value-args (list '*standard-input* t nil)) (:call "Runtime.ReadLineMv"))))
+              ((= nargs 1) (%tail-mode-call `(,@(compile-value-args (list (cadr expr) t nil)) (:call "Runtime.ReadLineMv"))))
+              ((= nargs 2) (%tail-mode-call `(,@(compile-value-args (list (cadr expr) (caddr expr) nil)) (:call "Runtime.ReadLineMv"))))
+              ((= nargs 3) (%tail-mode-call `(,@(compile-value-args (list (cadr expr) (caddr expr) (cadddr expr))) (:call "Runtime.ReadLineMv"))))
               (t (compile-static-program-error (format nil "READ-LINE: wrong number of arguments: ~a (expected 0-4)" nargs)))))))
   (setf (gethash 'read-char h)
         (lambda (expr)
@@ -3071,6 +3754,12 @@
           (if (null (cdr expr))
               '((:call "Runtime.MakeStringOutputStream"))
               (compile-named-call 'make-string-output-stream (cdr expr)))))
+  ;; (close stream) with no keyword: the one-argument entry, no argument array and no keyword scan.
+  (setf (gethash 'close h)
+        (lambda (expr)
+          (if (= (length (cdr expr)) 1)
+              (compile-unary-call (cdr expr) "Runtime.CloseStream1")
+              (compile-named-call 'close (cdr expr)))))
   (setf (gethash 'get-output-stream-string h) (lambda (expr) (compile-unary-call (cdr expr) "Runtime.GetOutputStreamString")))
   (setf (gethash 'make-string-input-stream h) (lambda (expr) `(,@(compile-args-array (cdr expr)) (:call "Runtime.MakeStringInputStream"))))
   (setf (gethash 'make-pathname h) (lambda (expr) `(,@(compile-args-array (cdr expr)) (:call "Runtime.MakePathname"))))
@@ -3089,7 +3778,12 @@
               ((= nargs 1) `(,@(compile-value-args (list (cadr expr) t nil)) (:call "Runtime.ReadFromStream")))
               ((= nargs 3) `(,@(compile-value-args (list (cadr expr) (caddr expr) (cadddr expr))) (:call "Runtime.ReadFromStream")))
               (t `(,@(compile-value-args (list (cadr expr) (caddr expr) nil)) (:call "Runtime.ReadFromStream")))))))
-  (setf (gethash 'read-from-string h) (lambda (expr) `(,@(compile-args-array (cdr expr)) (:call "Runtime.ReadFromString"))))
+  ;; (read-from-string s) with one argument: a direct call, no argument array.
+  (setf (gethash 'read-from-string h)
+        (lambda (expr)
+          (if (= (length (cdr expr)) 1)
+              (%tail-mode-call (compile-unary-call (cdr expr) "Runtime.ReadFromString1"))
+              `(,@(compile-args-array (cdr expr)) (:call "Runtime.ReadFromString")))))
   (setf (gethash 'read-preserving-whitespace h)
         (lambda (expr)
           (let ((nargs (length (cdr expr))))
@@ -3192,10 +3886,10 @@
   (setf (gethash 'find-symbol h)
         (lambda (expr)
           (case (length (cdr expr))
-            (1 `(,@(compile-value-arg (cadr expr))
-                 (:call "Runtime.FindSymbol1")))
-            (2 `(,@(compile-value-args (cdr expr))
-                 (:call "Runtime.FindSymbol2")))
+            (1 (%tail-mode-call `(,@(compile-value-arg (cadr expr))
+                                (:call "Runtime.FindSymbol1"))))
+            (2 (%tail-mode-call `(,@(compile-value-args (cdr expr))
+                                (:call "Runtime.FindSymbol2"))))
             (t `(,@(compile-args-array (cdr expr))
                  (:call "Runtime.FindSymbolMv"))))))
   (setf (gethash 'unintern h) (lambda (expr) `(,@(compile-args-array (cdr expr)) (:call "Runtime.UninternSymbol"))))
@@ -3208,10 +3902,24 @@
   (setf (gethash 'rename-package h) (lambda (expr) `(,@(compile-args-array (cdr expr)) (:call "Runtime.RenamePackage"))))
 
   ;; Sequence ops
-  (setf (gethash 'elt h) (lambda (expr) (compile-binary-call (cdr expr) "Runtime.Elt")))
+  (setf (gethash 'elt h)
+        (lambda (expr)
+          (let ((a (%elt-as-aref expr)))
+            (cond (a (compile-aref-form a))
+                  ;; A subscript known to be a fixnum goes in raw, as for SCHAR (no Fixnum made for it).
+                  ((and (= (length (cdr expr)) 2) (fixnum-typed-p (third expr))
+                        (not (local-function-entry (quote elt))))
+                   (%elt-long-call (second expr) (third expr)))
+                  (t (compile-binary-call (cdr expr) "Runtime.Elt"))))))
   (setf (gethash 'subseq h) (lambda (expr) (compile-subseq (cdr expr))))
   (setf (gethash 'make-array h) (lambda (expr) (compile-make-array (cdr expr))))
   (setf (gethash 'replace h) (lambda (expr) (compile-replace (cdr expr))))
+  (setf (gethash 'reduce h)
+        (lambda (expr)
+          (let ((inline (%reduce-inline-form (cdr expr))))
+            (if inline
+                (compile-expr inline)
+                (compile-named-call 'reduce (cdr expr))))))
   (setf (gethash 'concatenate h) (lambda (expr) (compile-concatenate (cdr expr))))
   (setf (gethash 'sort h)
         (lambda (expr)
@@ -3448,6 +4156,11 @@
              `(,@(compile-as-long (cadr expr))
                (:ldc-i8 1) (:add)
                (:call "Fixnum.Make")))
+            ;; An operand that is already a raw int64 (a FIXNUM-declared parameter, a proven slot): the promoting add, as
+            ;; (+ x 1) takes, not a box of the operand for the generic INCREMENT to take apart again.
+            ((and (= (length (cdr expr)) 1)
+                  (fixnum-binop-native-p '+ (list (cadr expr) 1)))
+             (compile-fixnum-binop (list (cadr expr) 1) :add))
             ((= (length (cdr expr)) 1)
              (compile-unary-call (cdr expr) "Runtime.Increment" "1+"))
             (t (compile-named-call '1+ (cdr expr))))))
@@ -3460,9 +4173,27 @@
              `(,@(compile-as-long (cadr expr))
                (:ldc-i8 1) (:sub)
                (:call "Fixnum.Make")))
+            ((and (= (length (cdr expr)) 1)
+                  (fixnum-binop-native-p '- (list (cadr expr) 1)))
+             (compile-fixnum-binop (list (cadr expr) 1) :sub))
             ((= (length (cdr expr)) 1)
              (compile-unary-call (cdr expr) "Runtime.Decrement" "1-"))
             (t (compile-named-call '1- (cdr expr))))))
+  ;; (%narrow-int-range VAR LO HI STATEMENT...): the body of a counting loop (see %NARROW-INDUCTION-FORMS),
+  ;; compiled with VAR known to be in LO..HI, a narrower range than its declaration.
+  (setf (gethash '%narrow-int-range h)
+        (lambda (expr)
+          (destructuring-bind (var lo hi &rest statements) (cdr expr)
+            (let* ((key (and (symbolp var) (lookup-local var)))
+                   (*cstate* (if key
+                                 (cstate-with *cstate*
+                                   +cs-small-int-locals+
+                                   (acons key (cons lo hi) (cstate-small-int-locals)))
+                                 *cstate*)))
+              ;; Statements of a tagbody: each is compiled for effect, as COMPILE-TAGBODY does.
+              `(,@(let ((*in-tail-position* nil) (*in-mv-context* nil))
+                    (loop for s in statements append (compile-and-pop s)))
+                ,@(emit-nil))))))
   ;; %dotimes-1+: increment emitted by the dotimes expansion for a
   ;; fixnum-declared counter. The macro asserts (from loop structure: the
   ;; increment site is only reached while counter < limit <= int64-max) that
@@ -3484,6 +4215,8 @@
   ;; %require-real: its argument, checked to be a real number (see DOTIMES).
   (setf (gethash '%require-real h)
         (lambda (expr) (compile-unary-call (cdr expr) "Runtime.RequireReal" "%REQUIRE-REAL")))
+  (setf (gethash '%make-string-chars h)
+        (lambda (expr) (compile-binary-call (cdr expr) "Runtime.MakeStringChars")))
   (setf (gethash '%dotimes-limit h)
         (lambda (expr)
           `(,@(compile-value-arg (cadr expr))
@@ -3522,32 +4255,37 @@
                      (format nil "LET: the variable ~S is bound twice" dup)))
                 (or (try-compile-sign-wrap expr)
                     (let* ((*let-subst-size-memo* (or *let-subst-size-memo* (list nil)))
-                           (bindings (%safety3-typed-bindings (cadr expr) (cddr expr)))
-                           (form (or (let-scalar-replace-struct bindings (cddr expr))
-                                     (let-substitute-single-reads bindings (cddr expr)))))
+                           (bindings (%declared-special-bindings
+                                      (%safety3-typed-bindings (cadr expr) (cddr expr))))
+                           (body (%declared-bindings-checked-body bindings (cddr expr)))
+                           (form (or (let-scalar-replace-struct bindings body)
+                                     (let-substitute-single-reads bindings body))))
                       (if form
                           (compile-expr form)
-                          (compile-let bindings (cddr expr) nil))))))))
+                          (compile-let bindings body nil))))))))
   (setf (gethash 'let* h)
         (lambda (expr)
           (let ((bad (%malformed-let-binding (cadr expr))))
             (if bad
                 (compile-static-program-error (format nil "LET*: malformed binding ~S" bad))
                 (let* ((*let-subst-size-memo* (or *let-subst-size-memo* (list nil)))
-                       (bindings (%safety3-typed-bindings (cadr expr) (cddr expr)))
+                       (bindings (%declared-special-bindings
+                                  (%safety3-typed-bindings (cadr expr) (cddr expr))))
+                       (body (%declared-bindings-checked-body bindings (cddr expr)))
                        (form (and (consp bindings) (null (cdr bindings))
-                                  (or (let-scalar-replace-struct bindings (cddr expr))
-                                      (let-substitute-single-reads bindings (cddr expr))))))
+                                  (or (let-scalar-replace-struct bindings body)
+                                      (let-substitute-single-reads bindings body)))))
                   (if form
                       (compile-expr form)
-                      (compile-let-star bindings (cddr expr))))))))
+                      (compile-let-star bindings body)))))))
   (setf (gethash 'setq h)
         (lambda (expr)
           (let ((pairs (cdr expr)))
             (if (null pairs)
                 (emit-nil)
                 (if (<= (length pairs) 2)
-                    (compile-setq (first pairs) (second pairs))
+                    (compile-setq (first pairs)
+                                  (%declared-special-value (first pairs) (second pairs)))
                     (let ((forms '()))
                       (loop while pairs
                             do (push `(setq ,(pop pairs) ,(pop pairs)) forms))
@@ -3656,7 +4394,13 @@
             (warn-invalid-constant-type-spec (cadr expr))
             (cond
               ((and (fixnum-typed-p expr)
-                    (checked-long-arith-p form)
+                    (or (checked-long-arith-p form)
+                        ;; At SAFETY 0 the THE is trusted: (the fixnum (+ a b c)) is exact whatever the partial sums do, so
+                        ;; the sum of three or more fixnum operands is computed by wrapping adds, the way two are.
+                        (and (compiling-at-safety-0-p)
+                             (consp form) (member (car form) (quote (+ - *))) (> (length form) 3)
+                             (not (local-function-entry (car form)))
+                             (fixnum-wrap-typed-p form)))
                     (not (fixnum-arith-unboxed-safe-p form))
                     ;; FLOOR/TRUNCATE also answer a remainder; the native lane has only the quotient.
                     (or (not (member (car (fold-nary-arith form)) '(floor truncate)))
@@ -3694,14 +4438,14 @@
               ;; the type THE asserts. Only there: at the default safety THE is trusted, so no
               ;; code is added to anything compiled without an explicit (SAFETY 3).
               ((and (compiling-at-safety-3-p)
-                    (not (member (cadr expr) '(t *)))
-                    (not (and (consp (cadr expr)) (eq (car (cadr expr)) 'values)))
-                    (not (and (atom form) (not (symbolp form)))))
+                    (not (member (cadr expr) '(t *))))
                (let ((vals (gensym "THEVALS")))
                  (compile-expr
                   `(let ((,vals (multiple-value-list ,form)))
-                     (unless (typep (car ,vals) ',(cadr expr))
-                       (error 'type-error :datum (car ,vals) :expected-type ',(cadr expr)))
+                     ,@(if (and (consp (cadr expr)) (eq (car (cadr expr)) 'values))
+                           (%the-values-checks vals (cdr (cadr expr)))
+                           `((unless (typep (car ,vals) ',(%the-check-type (cadr expr)))
+                               (error 'type-error :datum (car ,vals) :expected-type ',(cadr expr)))))
                      (values-list ,vals)))))
               (t (let ((*mv-expect-args* (%mv-expect-for expr form)))
                    (compile-expr form)))))))
@@ -3788,3 +4532,99 @@
         (lambda (expr) (compile-multiple-value-prog1 (cadr expr) (cddr expr))))
 
   nil) ; end compile-form handler registration
+
+(defun %locally-array-rebinding (expr)
+  "(LOCALLY (DECLARE (TYPE (SIMPLE-ARRAY ...) V)) BODY...) for a local V the body neither assigns nor
+   closes over: the same form as (LET ((V V)) (DECLARE (TYPE ... V)) (LOCALLY REST-DECLS BODY...)), so the
+   array type is a declaration of a binding and the compiler reads the elements through the raw paths of
+   a declared array local (a LOCALLY declaration alone does not register one). NIL when there is nothing
+   to rebind."
+  (let ((decls '()) (rest (cdr expr)) (rebind '()) (kept '()))
+    (loop while (and rest (consp (car rest)) (eq (caar rest) 'declare))
+          do (push (pop rest) decls))
+    (setf decls (nreverse decls))
+    (when (and decls (not *cross-compiling*))
+      (dolist (d decls)
+        (let ((keep '()))
+          (dolist (spec (cdr d))
+            (let ((vars (and (consp spec) (eq (car spec) 'type) (consp (cdr spec)) (cddr spec)))
+                  (ty (and (consp spec) (eq (car spec) 'type) (consp (cdr spec)) (%typexpand-for-range (cadr spec)))))
+              (if (and vars ty (consp ty) (eq (car ty) 'simple-array)
+                       (every (lambda (v) (and (symbolp v) v (not (member v *specials*)) (not (special-var-p v))
+                                               (lookup-local v) (not (boxed-var-p v))))
+                              vars))
+                  (dolist (v vars) (push (cons v (cadr spec)) rebind))
+                  (push spec keep))))
+          (when keep (push (cons 'declare (nreverse keep)) kept))))
+      (when rebind
+        (setf rebind (nreverse rebind))
+        (multiple-value-bind (mutated captured)
+            (find-mutated-and-captured-vars rest (mapcar (lambda (b) (var-name (car b))) rebind))
+          (unless (or mutated captured)
+            `(let ,(mapcar (lambda (b) (list (car b) (car b))) rebind)
+               (declare ,@(mapcar (lambda (b) `(type ,(cdr b) ,(car b))) rebind))
+               (locally ,@(nreverse kept) ,@rest))))))))
+
+(defun %reduce-inline-form (args)
+  "(REDUCE #'(LAMBDA (A B) BODY...) SEQ :INITIAL-VALUE INIT) as a loop over SEQ when it is a vector, with the
+   lambda applied in place: the accumulator is a local the compiler can type, and no function is called per
+   element. A sequence that is not a vector takes the call. NIL for any other form of the call."
+  (let ((fn (first args)))
+    (when (and (= (length args) 4)
+               (not (local-function-entry 'reduce))
+               (not *cross-compiling*)
+               (consp fn) (eq (car fn) 'function)
+               (consp (cdr fn)) (null (cddr fn))
+               (consp (cadr fn)) (eq (car (cadr fn)) 'lambda)
+               (consp (cddr args)) (eq (third args) :initial-value)
+               (let ((ll (cadr (cadr fn))))
+                 (and (= (length ll) 2) (every (lambda (p) (and (symbolp p) p (not (member p lambda-list-keywords))
+                                                                 (not (keywordp p))))
+                                               ll)
+                      (not (eq (first ll) (second ll)))
+                      (not (global-special-p (first ll))) (not (global-special-p (second ll)))))
+               (%form-size-within-p (cddr (cadr fn)) 200)
+               (not (%tree-mentions-p (cddr (cadr fn)) (list (quote lambda) (quote function) (quote flet) (quote labels) (quote macrolet) (quote symbol-macrolet) (quote loop) (quote handler-bind) (quote handler-case) (quote return-from) (quote return) (quote go) (quote tagbody) (quote block))))
+               ;; A user macro or a symbol macro can hide a RETURN, which the loop's NIL block
+               ;; would catch, or a closure, which would see the accumulator of later steps.
+               (not (%let-subst-hidden-reads-p (cons (quote progn) (cddr (cadr fn)))))
+               ;; A SPECIAL parameter is bound dynamically for each call.
+               (notany (lambda (f)
+                         (and (consp f) (eq (car f) (quote declare))
+                              (some (lambda (s) (and (consp s) (eq (car s) (quote special)))) (cdr f))))
+                       (cddr (cadr fn))))
+      (let* ((seq (gensym "RSEQ")) (i (gensym "RI"))
+             (acc (first (cadr (cadr fn))))
+             (elt (second (cadr (cadr fn))))
+             (init (gensym "RINIT"))
+             ;; The declared types of the parameters are checked at each step, as a call
+             ;; checks them. A documentation string does not belong in the LET below.
+             (body (insert-simple-decl-checks
+                    (loop for (f . more) on (cddr (cadr fn))
+                          unless (and (stringp f) more) collect f)
+                    (list acc elt) :tco-label nil)))
+        ;; The accumulator is the lambda's own first parameter, a variable of the loop: its type is then
+        ;; worked out from the assignments, as for a hand-written loop.
+        `(let* ((,seq ,(second args)) (,init ,(fourth args)))
+           (if (vectorp ,seq)
+               (let ((,acc ,init))
+                 (dotimes (,i (length ,seq) ,acc)
+                   (setq ,acc (let ((,elt (aref ,seq ,i)))
+                               ,@body))))
+               (funcall (function reduce) ,fn ,seq :initial-value ,init)))))))
+
+;;; The AMOP accessor generic functions (SLOT-DEFINITION-NAME, CLASS-SLOTS, ...): a call with one argument
+;;; goes to Runtime.ProtocolCall1, which runs the default method's function directly while the generic
+;;; function holds only that method. The runtime lists the functions (nothing is registered when the
+;;; compiler runs without it, as in the cross-compile).
+(let* ((pkg (find-package "DOTCL"))
+       (names-fn (and pkg (find-symbol "%PROTOCOL-FAST-NAMES" pkg)))
+       (h *compile-form-handlers*))
+  (when (and names-fn (fboundp names-fn))
+    (dolist (entry (funcall names-fn nil))
+      (let ((id (cdr entry)))
+        (setf (gethash (car entry) h)
+              (lambda (expr)
+                (if (= (length (cdr expr)) 1)
+                    (compile-binary-call (list id (cadr expr)) "Runtime.ProtocolCall1")
+                    (compile-named-call (car expr) (cdr expr)))))))))

@@ -344,7 +344,12 @@ needs it to choose between 0.0.0.0 and ::."
   "Wait for a connection on listening SOCKET. Returns the connected socket,
 the peer's address and the peer's port."
   (%with-socket-errors (socket)
-    (let* ((h (dotnet:invoke (socket-handle socket) "Accept"))
+    (let* ((h (progn
+                   ;; Wait in slices that run what INTERRUPT-THREAD queued, so DESTROY-THREAD
+                   ;; reaches a thread waiting for a connection; Accept itself cannot be woken.
+                   (dotnet:static "DotCL.InterruptibleSocketStream" "WaitReadable"
+                                  (socket-handle socket))
+                   (dotnet:invoke (socket-handle socket) "Accept")))
            (s (make-instance (class-of socket) :handle h :type :stream)))
       (multiple-value-bind (address port) (socket-peername s)
         (values s address port)))))
@@ -504,14 +509,27 @@ number of octets received, and the sender's address and port."
               (dotnet:invoke (socket-handle socket) (concatenate 'string "get_" property)))))
     (if (plusp ms) (/ ms 1000) nil)))
 
+(defun %peer-gone-p (socket)
+  "True when SOCKET is readable (data, end of stream or a reset) or in error: the state of a connection whose peer closed or reset it. A live idle connection is neither."
+  (ignore-errors
+   (let ((h (socket-handle socket)))
+     (or (dotnet:invoke h "Poll" 0 (dotnet:static "System.Net.Sockets.SelectMode" "SelectRead"))
+         (dotnet:invoke h "Poll" 0 (dotnet:static "System.Net.Sockets.SelectMode" "SelectError"))))))
+
 (defun %set-timeout (socket property seconds)
-  (%with-socket-errors (socket)
-    (dotnet:invoke (socket-handle socket) (concatenate 'string "set_" property)
-                   ;; 0 means no timeout to .NET, so never round a small one down to it
-                   (if (and seconds (plusp seconds))
-                       (max 1 (round (* 1000 seconds)))
-                       0))
-    seconds))
+  (handler-case
+      (%with-socket-errors (socket)
+        (dotnet:invoke (socket-handle socket) (concatenate 'string "set_" property)
+                       ;; 0 means no timeout to .NET, so never round a small one down to it
+                       (if (and seconds (plusp seconds))
+                           (max 1 (round (* 1000 seconds)))
+                           0))
+        seconds)
+    ;; BSD kernels refuse setsockopt on a connection the peer has already reset
+    ;; (EINVAL). An acceptor setting timeouts on a fresh connection must not die of
+    ;; that: the first read or write on the socket reports the reset, per connection.
+    (invalid-argument-error (e)
+      (if (%peer-gone-p socket) seconds (error e)))))
 
 (defun sockopt-receive-timeout (socket)
   "Seconds a blocking receive (including a read on the socket's stream) waits
@@ -615,10 +633,10 @@ sockets are skipped."
       (%with-socket-errors ()
         (dolist (s sockets)
           (dotnet:invoke read-list "Add" (socket-handle s)))
-        ;; Select takes microseconds; a negative value waits forever. It
-        ;; leaves only the readable sockets in the list.
-        (dotnet:static "System.Net.Sockets.Socket" "Select"
-                       read-list nil nil
+        ;; A negative value waits forever. The wait is made in slices that run what INTERRUPT-THREAD queued,
+        ;; so DESTROY-THREAD reaches a thread waiting here. It leaves only the readable sockets in the list.
+        (dotnet:static "DotCL.InterruptibleSocketStream" "SelectReadable"
+                       read-list
                        (cond (buffered 0)
                              (timeout (max 0 (round (* timeout 1000000))))
                              (t -1)))

@@ -116,6 +116,22 @@
    (it asked about declarations, or was uncacheable): the walk no longer runs them,
    so such a macro runs once more at most, not once per enclosing walk.")
 
+(defvar *walk-memo* (make-hash-table :test #'eq :weakness :key :synchronized t)
+  "Analysis-only expansions of &ENVIRONMENT macros that asked about declarations: form -> list of
+   (SCOPE SYMBOL-MACROS FRAMES EXPANSION . HITS), reused by a later walk of the same form where the
+   scope and the declaration frames are the same, so the macro runs once per place, not once per walk.")
+
+(defun %walk-memo-get (form)
+  (dolist (e (gethash form *walk-memo*))
+    (when (and (eq (first e) *macroexpand-scope*)
+               (eq (second e) *symbol-macros*)
+               (%decl-frames-equal (third e) *lexical-decl-frames*))
+      (return (cons (fourth e) (cdddr (cdr e)))))))
+
+(defun %walk-memo-put (form exp hits)
+  (push (list* *macroexpand-scope* *symbol-macros* (copy-list *lexical-decl-frames*) exp hits)
+        (gethash form *walk-memo*)))
+
 (defun %walker-macroexpand-env (form expander bound)
   "Like %WALKER-MACROEXPAND, for a global macro that takes &ENVIRONMENT. The
    expander is given the walk's own macro environment (*SYMBOL-MACROS*,
@@ -132,20 +148,39 @@
     ;; A form whose expansion could not be used is not expanded again by each
     ;; enclosing walk: the macro would run once per walk and once more in code
     ;; generation.
-    (if (or (not (eq (gethash (car form) *macro-takes-environment*) :walkable))
+    (let ((memo (and *fmc-frames-trusted* (%walk-memo-get form))))
+      (when memo
+        (return-from %walker-macroexpand-env (values (car memo) (cdr memo) t))))
+    (if (or (not (or (eq (gethash (car form) *macro-takes-environment*) :walkable)
+                     (and *fmc-frames-trusted* (gethash (car form) *macro-takes-environment*))))
             (eq (gethash expander *macro-expander-takes-environment*) t)
             (gethash expander *env-macro-walk-unusable*)
-            (and cache (cdr cache) (gethash form (cdr cache))))
+            (and cache (cdr cache)
+                 (let ((v (gethash form (cdr cache))))
+                   (and v (or (not (eq v :untrusted)) (not *fmc-frames-trusted*))))))
         (values nil nil)
         (multiple-value-bind (exp hits) (%walker-macroexpand form expander bound)
-          (cond ((or *expansion-uncacheable* *expansion-unreusable*)
-                 (setf (gethash expander *env-macro-walk-unusable*) t)
+          (when (and exp *expansion-unreusable* (not *expansion-uncacheable*) *fmc-frames-trusted*)
+            (%walk-memo-put form exp hits))
+          (cond ((or *expansion-uncacheable*
+                     (and *expansion-unreusable* (not *fmc-frames-trusted*)))
+                 ;; Unusable for good only when the expansion depended on more than the
+                 ;; environment; one that only asked about declarations may be good where
+                 ;; the walk's frames are code generation's.
+                 (when *expansion-uncacheable*
+                   (setf (gethash expander *env-macro-walk-unusable*) t))
                  (when cache
                    (setf (gethash form (or (cdr cache)
                                            (setf (cdr cache) (make-hash-table :test #'eq))))
-                         t))
+                         (if *expansion-uncacheable* t :untrusted)))
                  (values nil nil))
-                (t (values exp hits)))))))
+                (t
+                 (when (and *expansion-unreusable* (%check-walk-frames-p))
+                   (setf (gethash form *walk-frames-record*) (copy-list *lexical-decl-frames*)))
+                 ;; Third value: made for this analysis only. Code generation expands again
+                 ;; with its own frames, and what the analysis concluded must not outlive
+                 ;; these frames (the caller marks the summary uncacheable).
+                 (values exp hits *expansion-unreusable*)))))))
 
 (defun %walk-macrolet-lexical-operators (defs)
   "*LEXICAL-OPERATORS* with the MACROLET definitions DEFS bound, for a walk."
@@ -552,7 +587,7 @@
                          (dolist (form lbody)
                            (push (cons form (cons body-bound mdepth)) worklist))))))
                     ;; CLOS primitives: analyze sub-expressions normally
-                    ((and (symbolp head) (member head '(%make-class %make-slot-def %register-class %set-class-default-initargs
+                    ((and (symbolp head) (member head '(%make-class %make-slot-def %register-class %set-class-default-initargs %with-default-initargs
                                                         find-class %find-class-or-nil class-of class-name
                                                         slot-value slot-boundp %set-slot-value
                                                         %allocate-instance %slot-exists-p
@@ -756,7 +791,9 @@
     (case (car kind-value)
       (:symbol-macros (setf *symbol-macros* v))
       (:mscope (setf *macroexpand-scope* v))
-      (:lexops (setf *lexical-operators* v)))))
+      (:lexops (setf *lexical-operators* v))
+      (:decl-frames (setf *lexical-decl-frames* v))
+      (:trust (setf *fmc-frames-trusted* v)))))
 
 (defvar *transparent-env-macros*
   '((("BOOLEAN-IF" "SERAPEUM/TYPES") . 0)
@@ -930,6 +967,8 @@
         (*lexical-operators* *lexical-operators*)
         (*macroexpand-scope* *macroexpand-scope*)
         (*symbol-macros* *symbol-macros*)
+        (*lexical-decl-frames* *lexical-decl-frames*)
+        (*fmc-frames-trusted* *fmc-frames-trusted*)
         (mut '())
         (rin '())
         (rout '())
@@ -970,12 +1009,14 @@
                ;; safe: it can only box a variable that did not need it.
                (expand (form expander in-lambda mdepth)
                  `(let ((env-macro (%global-macro-takes-environment-p (car ,form) ,expander)))
-                    (multiple-value-bind (exp hits)
+                    (multiple-value-bind (exp hits analysis-only)
                         (if env-macro
                             (or (let ((tr (%fmc-transparent-env-form ,form)))
                                   (and tr (values tr nil)))
                                 (%walker-macroexpand-env ,form ,expander :none))
                             (%walker-macroexpand ,form ,expander :none))
+                      (when (and exp analysis-only)
+                        (setf *expansion-uncacheable* t))
                       (cond
                         ((and env-macro (null exp))
                          (setf *fmc-environment-unknown* t
@@ -1115,8 +1156,30 @@
                             (walk arg in-lambda mdepth))))
                        ;; --- structure ---
                        ((and (symbolp head) (eq head 'quote)) nil)
+                       ;; A DEFUN inside a binding form closes over it: the body is inside a closure,
+                       ;; and so are the initializer forms of the lambda list (a default that assigns
+                       ;; a variable of the enclosing LET, as the slot initforms of a DEFSTRUCT do in
+                       ;; its constructor, must make that variable a shared one).
+                       ((and (symbolp head) (eq head 'defun) (listp (caddr e)))
+                        (let ((steps '()))
+                          ;; Code generation has the function's own frame here, which this walk does
+                          ;; not enter: no environment macro inside is trusted.
+                          (push (%fmc-set-step :trust nil) steps)
+                          (do ((pl (caddr e) (cdr pl)))
+                              ((not (consp pl)))
+                            (let ((p (car pl)))
+                              (when (and (consp p) (cadr p))
+                                (push (cons (cadr p) t) steps))))
+                          (let ((own (%fmc-lambda-list-vars (caddr e))))
+                            (dolist (form (cdddr e))
+                              (push (list* form t own) steps)))
+                          (push (%fmc-set-step :trust *fmc-frames-trusted*) steps)
+                          (run (nreverse steps) 0 t)))
                        ((and (symbolp head) (eq head 'defun))
-                        (run (mapcar (lambda (f) (cons f t)) (reverse (cdddr e))) mdepth nil))
+                        (run (append (list (%fmc-set-step :trust nil))
+                                     (mapcar (lambda (f) (cons f t)) (reverse (cdddr e)))
+                                     (list (%fmc-set-step :trust *fmc-frames-trusted*)))
+                             mdepth nil))
                        ;; A nested lambda: all of it is inside a closure.
                        ;; Only the initializer forms of the lambda list, as for
                        ;; FLET: walking the list itself as a form expands
@@ -1124,14 +1187,25 @@
                        ;; firing that macro's compile-time side effects.
                        ((and (symbolp head) (eq head 'lambda) (listp (cadr e)))
                         (let ((steps '()))
+                          ;; An initializer sees the lambda's declarations and the parameters before
+                          ;; it, at code generation; the frames are those of the outside here, so an
+                          ;; environment macro in one is not trusted (it may assign an outer variable
+                          ;; in the expansion that is compiled and not in the one made here).
+                          (push (%fmc-set-step :trust nil) steps)
                           (do ((pl (cadr e) (cdr pl)))
                               ((not (consp pl)))
                             (let ((p (car pl)))
                               (when (and (consp p) (cadr p))
                                 (push (cons (cadr p) t) steps))))
+                          (push (%fmc-set-step :trust *fmc-frames-trusted*) steps)
+                          ;; The body sees the lambda's frame, as at code generation.
+                          (push (%fmc-set-step :decl-frames
+                                               (%push-decl-frame :lambda (cadr e) (cddr e)))
+                                steps)
                           (let ((own (%fmc-lambda-list-vars (cadr e))))
                             (dolist (form (cddr e))
                               (push (list* form t own) steps)))
+                          (push (%fmc-set-step :decl-frames *lexical-decl-frames*) steps)
                           (run (nreverse steps) 0 t)))
                        ((and (or (eq head 'let) (eq head 'let*)) (listp (cadr e)))
                         (let ((bindings (cadr e))
@@ -1147,6 +1221,8 @@
                           ;; then the body with the bound names unshadowed.
                           (when shadowed
                             (push (%fmc-set-step :symbol-macros *symbol-macros*) steps))
+                          (push (%fmc-set-step :decl-frames *lexical-decl-frames*) steps)
+                          (push (%fmc-set-step :trust *fmc-frames-trusted*) steps)
                           (let ((own '()))
                             (do-list-safe (b bindings)
                               (let ((name (if (consp b) (car b) b)))
@@ -1159,14 +1235,39 @@
                                    (remove-if (lambda (sm) (member (car sm) shadowed :test #'eq))
                                               *symbol-macros*))
                                   steps))
-                          (dolist (b bindings)
-                            (when (and (consp b) (cadr b))
-                              (push (cons (cadr b) in-lambda) steps)))
+                          ;; The body sees the frame of the LET or LET*.
+                          (push (%fmc-set-step :decl-frames
+                                               (%push-decl-frame
+                                                :let (mapcar (lambda (b) (if (consp b) b (list b)))
+                                                             bindings)
+                                                (cddr e)))
+                                steps)
+                          (push (%fmc-set-step :trust *fmc-frames-trusted*)
+                                steps)
+                          ;; An init of a LET* after the first is compiled where the earlier
+                          ;; variables, and what is declared about them, may be visible already.
+                          ;; The frames here do not say so: no environment macro in one is trusted.
+                          ;; (Pushed in reverse: the walk goes from the last init to the first.)
+                          (let ((later nil))
+                            (dolist (b bindings)
+                              (when (and (consp b) (cadr b))
+                                (push (cons (cadr b) in-lambda) steps))
+                              (when (and (eq head 'let*) (not later))
+                                (push (%fmc-set-step :trust *fmc-frames-trusted*) steps)
+                                (setf later t)))
+                            (when later
+                              (push (%fmc-set-step :trust nil) steps)))
                           (run steps mdepth nil)))
                        ((and (symbolp head) (or (eq head 'flet) (eq head 'labels)) (listp (cadr e)))
-                        (let ((shadows (%flet-macro-shadows (cadr e)))
-                              (steps '())
-                              (enter nil))
+                        (let* ((shadows (%flet-macro-shadows (cadr e)))
+                               (steps '())
+                               (enter nil)
+                               (outer *lexical-decl-frames*)
+                               (flet-frames (%push-decl-frame :flet (cadr e) (cddr e))))
+                          ;; Frames as at code generation: the body sees the FLET frame, the
+                          ;; definitions of a LABELS see it too, those of an FLET do not; each
+                          ;; definition's body sees its own lambda frame.
+                          (push (%fmc-set-step :decl-frames outer) steps)
                           ;; Names that hide a macro are in scope for the body,
                           ;; and for LABELS also for the definitions: as in the
                           ;; free-variable walk.
@@ -1180,20 +1281,40 @@
                               ;; not the list itself: a parameter whose name is
                               ;; a macro must not be expanded. A CONSP loop: the
                               ;; position is not guaranteed to be a proper list.
+                              ;; An &AUX one is compiled without the declarations, so no
+                              ;; environment macro in an initializer is trusted. (Pushed in reverse.)
+                              (push (%fmc-set-step :trust *fmc-frames-trusted*) steps)
                               (do ((pl (cadr fdef) (cdr pl)))
                                   ((not (consp pl)))
                                 (let ((p (car pl)))
                                   (when (and (consp p) (cadr p))
                                     (push (cons (cadr p) t) steps))))
+                              (push (%fmc-set-step :trust nil) steps)
                               (let ((own (%fmc-lambda-list-vars (cadr fdef))))
                                 (dolist (form (cddr fdef))
-                                  (push (list* form t own) steps))))
+                                  (push (list* form t own) steps)))
+                              (push (%fmc-set-step
+                                     :decl-frames
+                                     (cons (list* :lambda (cadr fdef) (cddr fdef))
+                                           (if (eq head 'labels) flet-frames outer)))
+                                    steps))
                             (when (and shadows (eq head 'flet)) (enter))
                             (dolist (form (cddr e))
-                              (push (cons form in-lambda) steps)))
+                              (push (cons form in-lambda) steps))
+                            (push (%fmc-set-step :decl-frames flet-frames) steps))
                           (when enter
                             (setf *macroexpand-scope* (cons (cadr e) *macroexpand-scope*)
                                   *lexical-operators* (%flet-lexical-operators shadows)))
+                          (run steps mdepth nil)))
+                       ;; LOCALLY: the body sees its declarations.
+                       ((and (symbolp head) (eq head 'locally))
+                        (let ((steps (list (%fmc-set-step
+                                            :decl-frames
+                                            (%push-decl-frame :locally nil (cdr e))))))
+                          (dolist (form (cdr e))
+                            (setf steps (append steps (list (cons form in-lambda)))))
+                          (setf steps (append steps (list (%fmc-set-step
+                                                           :decl-frames *lexical-decl-frames*))))
                           (run steps mdepth nil)))
                        ((and (symbolp head) (eq head 'handler-case))
                         (let ((steps '()))
@@ -1202,6 +1323,8 @@
                           (dolist (clause (cddr e))
                             (dolist (form (cddr clause))
                               (push (cons form t) steps)))
+                          (push (%fmc-set-step :trust nil) steps)
+                          (setf steps (append steps (list (%fmc-set-step :trust *fmc-frames-trusted*))))
                           (run steps mdepth nil)))
                        ((and (symbolp head) (eq head 'handler-bind))
                         (let ((steps '()))
@@ -1210,6 +1333,8 @@
                               (push (cons (cadr binding) t) steps)))
                           (dolist (form (cddr e))
                             (push (cons form in-lambda) steps))
+                          (push (%fmc-set-step :trust nil) steps)
+                          (setf steps (append steps (list (%fmc-set-step :trust *fmc-frames-trusted*))))
                           (run steps mdepth nil)))
                        ((and (symbolp head) (eq head 'restart-case))
                         (let ((steps '()))
@@ -1218,6 +1343,8 @@
                           (dolist (clause (cddr e))
                             (dolist (form (cddr clause))
                               (push (cons form t) steps)))
+                          (push (%fmc-set-step :trust nil) steps)
+                          (setf steps (append steps (list (%fmc-set-step :trust *fmc-frames-trusted*))))
                           (run steps mdepth nil)))
                        ((and (symbolp head) (eq head 'macrolet))
                         (let ((macro-defs (cadr e))
@@ -1228,6 +1355,8 @@
                           (setf *lexical-operators* (%walk-macrolet-lexical-operators macro-defs))
                           (dolist (form (cddr e))
                             (push (cons form in-lambda) steps))
+                          (push (%fmc-set-step :trust nil) steps)
+                          (setf steps (append steps (list (%fmc-set-step :trust *fmc-frames-trusted*))))
                           (run steps mdepth nil)))
                        ((and (symbolp head) (eq head 'symbol-macrolet))
                         (let ((steps (list (%fmc-set-step :mscope *macroexpand-scope*)
@@ -1238,6 +1367,8 @@
                                         *symbol-macros*))
                           (dolist (form (cddr e))
                             (push (cons form in-lambda) steps))
+                          (push (%fmc-set-step :trust nil) steps)
+                          (setf steps (append steps (list (%fmc-set-step :trust *fmc-frames-trusted*))))
                           (run steps mdepth nil)))
                        (t
                         (let ((expanded nil)
@@ -1265,12 +1396,17 @@
                              (ref head in-lambda)
                              (do-list-safe (sub (cdr e))
                                (walk sub in-lambda mdepth)))
+                            ;; ((lambda (a b) body) x y) that code generation binds as a LET (%LAMBDA-CALL-AS-LET) is a
+                            ;; binding form here too: its body is no closure, so what it assigns or reads is not captured.
+                            ((and (consp head) (eq (car head) (quote lambda))
+                                  (%lambda-call-as-let head (cdr e)))
+                             (walk (%lambda-call-as-let head (cdr e)) in-lambda mdepth))
                             (t
                              (do-list-safe (sub e)
                                (walk sub in-lambda mdepth))))))))))))))
       (cons (%fmc-dedupe mut) (cons (%fmc-dedupe rin) (%fmc-dedupe rout))))))
 
-(defun find-mutated-and-captured-vars (body var-names)
+(defun/pass find-mutated-and-captured-vars "analysis:mutation" (body var-names)
   "Returns (values MUTATED CAPTURED): the names in VAR-NAMES (variable-name
    strings) that BODY assigns, and those it references from inside a closure."
   (let ((*bmr-cache* (or *bmr-cache* (make-hash-table :test #'eq)))
@@ -1904,6 +2040,8 @@
     ("Runtime.ParseIntegerStartEndJunk" . "Runtime.ParseIntegerStartEndJunkPrimary")
     ("Runtime.ParseInteger1" . "Runtime.ParseInteger1Primary")
     ("Runtime.ParseIntegerRadix" . "Runtime.ParseIntegerRadixPrimary")
+    ("Runtime.ReadFromString1" . "Runtime.ReadFromString1Primary")
+    ("Runtime.ParseIntegerAll" . "Runtime.ParseIntegerAllPrimary")
     ("Runtime.ParseIntegerJunkAllowed" . "Runtime.ParseIntegerJunkAllowedPrimary"))
   "Runtime entries that return two values, paired with an entry that returns only
    the primary. The peephole (P12) swaps in the second when the call is followed
@@ -1935,6 +2073,8 @@
     ("Runtime.ReadLineMv"   . "Runtime.ReadLine")
     ("Runtime.SubtypepMv"   . "Runtime.SubtypepPair")
     ("Runtime.ParseIntegerStartEnd" . "Runtime.ParseIntegerStartEndPair")
+    ("Runtime.ReadFromString1" . "Runtime.ReadFromString1Pair")
+    ("Runtime.ParseIntegerAll" . "Runtime.ParseIntegerAllPair")
     ("Runtime.ParseIntegerStartEndJunk" . "Runtime.ParseIntegerStartEndJunkPair"))
   "The same entries as +MV-PRIMARY-TWINS+, paired with an entry that publishes
    both values in the thread state and returns the primary without an MvReturn.
@@ -2146,10 +2286,17 @@
                     (consp out) (equal (car out) '(:conv-u8)))
                (setf changed t)
                (setf cur (cddr cur)))
+              ;; P16b: a character made and dropped: LISPCHAR.MAKE is pure, so only its operand
+              ;; remains to be popped (the value of a character store in statement position).
+              ((and (consp i1) (eq (car i1) :call) (equal (cadr i1) "LispChar.Make")
+                    (consp i2) (eq (car i2) :pop))
+               (setf changed t)
+               (push (list :pop) out)
+               (setf cur (cddr cur)))
               ;; P17: the value of a character store is a character, never a
               ;; multiple-value return, so unwrapping it does nothing.
               ((and (consp i1) (eq (car i1) :call)
-                    (member (cadr i1) '("Runtime.CharSetL" "Runtime.CharSetCodeL") :test #'equal)
+                    (member (cadr i1) '("Runtime.CharSetL" "Runtime.CharSetCodeL" "Runtime.CharSetCodeObjL" "LispChar.Make") :test #'equal)
                     (consp i2) (eq (car i2) :call) (equal (cadr i2) "Runtime.UnwrapMv"))
                (setf changed t)
                (push i1 out)
@@ -2159,6 +2306,11 @@
                     (consp i2) (eq (car i2) :pop))
                (setf changed t)
                (push (list :call "Runtime.CharSetCodeVoidL") out)
+               (setf cur (cddr cur)))
+              ((and (consp i1) (eq (car i1) :call) (equal (cadr i1) "Runtime.CharSetCodeObjL")
+                    (consp i2) (eq (car i2) :pop))
+               (setf changed t)
+               (push (list :call "Runtime.CharSetCodeObjVoidL") out)
                (setf cur (cddr cur)))
               ;; P15: a checked fixnum add of a constant that is not negative
               ;; needs one compare for its overflow test instead of the
@@ -2248,7 +2400,11 @@
               ;; every such call. The table is the whole list of pairs; a name
               ;; that is not in it is left alone.
               ((and (consp i1) (eq (car i1) :call)
-                    (consp i2) (eq (car i2) :call) (equal (cadr i2) "Runtime.UnwrapMv")
+                    (consp i2) (eq (car i2) :call)
+                    ;; PRIMARYALONE is UNWRAPMV followed by the collapse to one value, which
+                    ;; (values (gethash ..)) and a returned LET variable end in.
+                    (or (equal (cadr i2) "Runtime.UnwrapMv")
+                        (equal (cadr i2) "MultipleValues.PrimaryAlone"))
                     (assoc (cadr i1) +mv-primary-twins+ :test #'equal))
                (setf changed t)
                (push (list :call (cdr (assoc (cadr i1) +mv-primary-twins+ :test #'equal)))
@@ -2536,14 +2692,15 @@
   ;; its lifetime, which a method-wide PDB LocalVariable name can't represent).
   ;; The classic "debug builds don't reuse slots" tradeoff. Peephole still runs.
   (%forget-instr-memos)
-  (%poll-save-raw-floats
-   (%thread-binding-stack
-    (peephole-optimize
-     (%fold-constant-fixnum-locals
-     (%hoist-loop-mv-resets
-      (if *emit-source-lines*
-          (elide-unused-rest-list instrs)
-          (%merge-disjoint-locals (elide-unused-rest-list instrs)))))))))
+  (let* ((a (with-pass "pass:elide-rest" (elide-unused-rest-list instrs)))
+         (b (if *emit-source-lines*
+                a
+                (with-pass "pass:merge-locals" (%merge-disjoint-locals a))))
+         (c (with-pass "pass:hoist-mv-resets" (%hoist-loop-mv-resets b)))
+         (d (with-pass "pass:fold-fixnum-locals" (%fold-constant-fixnum-locals c)))
+         (e (with-pass "pass:peephole" (peephole-optimize d)))
+         (f (with-pass "pass:thread-binding" (%thread-binding-stack e))))
+    (with-pass "pass:poll-floats" (%poll-save-raw-floats f))))
 
 (defconstant +max-special-group+ 8
   "Most special bindings one grouped runtime push takes.")
@@ -2608,12 +2765,26 @@
   "Read or SETQ of a variable some compiled body binds: through the stack in a
    new local, fetched at the first such access. Returns the new instructions
    and the local, or NIL when there is no such access."
-  (let (p1 p2 p3 out st)
+  (let ((p1 nil) (p2 nil) (p3 nil) (out nil) (st nil)
+        (unknown 0))
+    ;; Reads of variables no body compiled so far binds: a body with two or
+    ;; more of them (a binder may be compiled later, as in a library whose
+    ;; readers precede its binders) takes the stack once for all its reads; a
+    ;; single read keeps the inline path.
+    (let (q1 q2)
+      (dolist (i instrs)
+        (when (and (consp i) (eq (car i) :call)
+                   (equal (cadr i) "DynamicBindings.Get")
+                   (equal q1 '(:castclass "Symbol"))
+                   (not (gethash q2 *bound-special-loads*)))
+          (incf unknown))
+        (setq q2 q1 q1 i)))
     (dolist (i instrs)
       (let ((lazy (and (consp i) (eq (car i) :call)
                        (cond ((and (equal (cadr i) "DynamicBindings.Get")
                                    (equal p1 '(:castclass "Symbol"))
-                                   (gethash p2 *bound-special-loads*))
+                                   (or (>= unknown 2)
+                                       (gethash p2 *bound-special-loads*)))
                               "DynamicBindings.GetLazy")
                              ((and (equal (cadr i) "DynamicBindings.SetChecked")
                                    (consp p1) (eq (car p1) :ldloc)
@@ -2683,7 +2854,7 @@
     :bne-un :bge-un :bgt-un :ble-un :blt-un))
 
 (defparameter +mv-quiet-ops+
-  '(:label :ldloc :stloc :ldarg :starg :ldc-i4 :ldc-i8 :ldc-r8 :ldsfld
+  '(:label :ldloc :stloc :ldarg :starg :ldc-i4 :ldc-i8 :ldc-r8 :ldsfld :ldfld :stfld
     :load-const :load-const-cached :load-sym :load-sym-keyword :load-sym-pkg
     :ldnull :pop :dup :ceq :clt :cgt :add :sub :and :or :xor :declare-local
     :unbox-fixnum :castclass :isinst :line :nop
@@ -2701,9 +2872,10 @@
     "Runtime.ArefSetNumD" "Runtime.DoubleBits" "Runtime.AtF64" "Runtime.SetAtF64"
     "Runtime.DataF64" "Runtime.BackingF64"
     "Runtime.Car" "Runtime.Cdr" "Runtime.Primary" "Runtime.UnwrapMv"
-    "Fixnum.Make" "Runtime.AddFixnumChecked" "Runtime.IsTrueEq" "Runtime.IsTrueEql"
+    "Fixnum.Make" "Runtime.AddFixnumChecked" "Runtime.AddFixnumCheckedNonNeg"
+    "Runtime.CharAtL" "Runtime.CharSetL" "Runtime.ArefNumL" "LispChar.Make" "Runtime.IsTrueEq" "Runtime.IsTrueEql"
     "Runtime.IsTrueConsp" "Runtime.IsTrueAtom" "Runtime.IsTrueListp"
-    "Runtime.IsTrueSymbolp" "Runtime.Endp" "Runtime.IsTrueEndp" "Runtime.IsNotNil"
+    "Runtime.IsTrueSymbolp" "Runtime.Endp" "Runtime.IsTrueEndp" "Runtime.IsTrueHashWalkNext" "Runtime.IsNotNil"
     "Runtime.IsNilObj" "Runtime.IsConsObject" "Runtime.IsAtomObject" "Runtime.IsListObject"
     "FloatLane.AddD" "FloatLane.SubtractD"
     "FloatLane.MultiplyD" "FloatLane.DivideD"
@@ -3212,6 +3384,22 @@
         ((and (consp x) (eq (car x) 'quote) (consp (cdr x)) (null (cddr x))) (values t (cadr x)))
         (t (values nil nil))))
 
+(defvar *uv-dead* nil
+  "True while the walk is in code a constant test leaves unreachable ((OR T X), (IF NIL X Y)): SBCL does
+   not compile it, so it gives no warning about a literal argument there.")
+
+(defun %uv-constant-truth (form)
+  "For a literal FORM or (NULL / NOT literal): :TRUE or :FALSE by its value; else NIL."
+  (multiple-value-bind (lit value) (%uv-literal-arg-p form)
+    (cond (lit (if value :true :false))
+          ((and (consp form) (member (car form) '(null not)) (consp (cdr form)) (null (cddr form))
+                (not (%lexical-function-p (car form))))
+           (case (%uv-constant-truth (cadr form)) (:true :false) (:false :true) (t nil)))
+          (t nil))))
+
+(defun %uv-walk-dead (forms env)
+  (let ((*uv-dead* t)) (%uv-walk-list forms env)))
+
 (defun %uv-note-constant-args (name form)
   "Warn when a literal argument of the COMMON-LISP function NAME cannot be of the type that
    argument must have, as SBCL's \"Constant 5 conflicts with its asserted type LIST\"."
@@ -3219,6 +3407,7 @@
                     (consp form) (%proper-list-p (cdr form))
                     (gethash name *cl-function-arg-types*))))
     (when (and types
+               (not *uv-dead*)
                (not (%lexical-function-p name))
                (not (member name *uv-local-functions* :test #'eq))
                (not (find-macro-expander name))
@@ -3598,6 +3787,20 @@
             (dolist (v (cadr form))
               (when (symbolp v) (%uv-note v env 0))))
           (%uv-walk-list (cddr form) env))
+         ((and (member head '(or and)) (not (%lexical-function-p head)))
+          (let ((dead nil))
+            (dolist (a (cdr form))
+              (if dead (%uv-walk-dead (list a) env) (%uv-walk a env))
+              (when (eq (%uv-constant-truth a) (if (eq head 'or) :true :false)) (setf dead t)))))
+         ((and (eq head 'if) (consp (cdr form)) (not (%lexical-function-p head)))
+          (let ((truth (%uv-constant-truth (cadr form))))
+            (%uv-walk (cadr form) env)
+            (if (eq truth :false) (%uv-walk-dead (list (caddr form)) env) (%uv-walk-list (list (caddr form)) env))
+            (if (eq truth :true) (%uv-walk-dead (cdddr form) env) (%uv-walk-list (cdddr form) env))))
+         ((and (member head '(when unless)) (consp (cdr form)) (not (%lexical-function-p head)))
+          (let ((truth (%uv-constant-truth (cadr form))))
+            (%uv-walk (cadr form) env)
+            (if (eq truth (if (eq head 'when) :false :true)) (%uv-walk-dead (cddr form) env) (%uv-walk-list (cddr form) env))))
          ((eq head 'let) (%uv-let form env nil))
          ((eq head 'let*) (%uv-let form env t))
          ((eq head 'flet) (%uv-flet form env nil))
@@ -3717,7 +3920,8 @@
    slots rather than allocation, and top-level forms rarely reach its threshold."
   (let ((*cstate* (cstate-with *cstate*
                                +cs-locals+ '() +cs-block-tags+ '() +cs-go-tags+ '()
-                               +cs-boxed-vars+ '() +cs-local-functions+ '()))
+                               +cs-boxed-vars+ '() +cs-local-functions+ '()
+                               +cs-catch-tags+ '()))
         (*var-counter* 0)
         (*label-counter* 0)
         (*compiler-name-syms* (or *compiler-name-syms* (list nil)))
@@ -3809,7 +4013,8 @@
    EVAL's assembler runs in sequence."
   (let ((*cstate* (cstate-with *cstate*
                                +cs-locals+ '() +cs-block-tags+ '() +cs-go-tags+ '()
-                               +cs-boxed-vars+ '() +cs-local-functions+ '()))
+                               +cs-boxed-vars+ '() +cs-local-functions+ '()
+                               +cs-catch-tags+ '()))
         (*var-counter* 0)
         (*label-counter* 0)
         (*compiler-name-syms* (or *compiler-name-syms* (list nil)))

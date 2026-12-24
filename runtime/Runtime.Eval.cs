@@ -512,7 +512,6 @@ public static partial class Runtime
             return _function.TryGetTarget(out var f) && ReferenceEquals(f, current.FunctionBinding);
         }
     }
-    sealed class MiniExpansionBox { public volatile MiniExpansion? Entry; }
 
     // What a remembered expansion of a form with operator SYM was made from.
     readonly struct MiniExpansionTokens
@@ -613,6 +612,156 @@ public static partial class Runtime
         return set;
     }
 
-    static readonly ConditionalWeakTable<Cons, MiniExpansionBox> _miniExpansions = new();
-    static readonly ConditionalWeakTable<LispObject, StrongBox<LispObject?>> _miniMemo = new();
+    // What the evaluator works out once per list or form: the expansion of a macro form (%MINI-MACROEXPAND-1-CACHED),
+    // and the shape of a lambda list, the analysis of a lambda form, the rewrite of a HANDLER-CASE (%MINI-MEMO /
+    // %SET-MINI-MEMO). Not ConditionalWeakTables: the values hold the forms that are the keys of other entries, and a
+    // collection of a table of such entries promotes them one link per pass over all the dependent handles, so a
+    // forced GC late in a long interpreter run took seconds (3.5 s per GC; the full-tier interpreter run of the
+    // regression suite hung for an hour on it). A two-way table of fixed size keeps what was recently used, strongly;
+    // an entry pushed out is worked out again.
+    private sealed class MiniTable<TVal> where TVal : class
+    {
+        private sealed class Entry
+        {
+            internal readonly LispObject Key; internal readonly TVal Value;
+            internal Entry(LispObject key, TVal value) { Key = key; Value = value; }
+        }
+        internal const int Sets = 8192;
+        private readonly Entry?[] _ways = new Entry?[Sets * 2];
+        internal TVal? Get(LispObject key)
+        {
+            int i = (RuntimeHelpers.GetHashCode(key) & (Sets - 1)) * 2;
+            var e = System.Threading.Volatile.Read(ref _ways[i]);
+            if (e != null && ReferenceEquals(e.Key, key)) return e.Value;
+            e = System.Threading.Volatile.Read(ref _ways[i + 1]);
+            return e != null && ReferenceEquals(e.Key, key) ? e.Value : null;
+        }
+        // Lock-free: an entry is an immutable pair swapped in whole; racing writers at worst lose an entry.
+        internal void Set(LispObject key, TVal value)
+        {
+            int i = (RuntimeHelpers.GetHashCode(key) & (Sets - 1)) * 2;
+            var e0 = System.Threading.Volatile.Read(ref _ways[i]);
+            var ne = new Entry(key, value);
+            if (e0 == null || ReferenceEquals(e0.Key, key)) { System.Threading.Volatile.Write(ref _ways[i], ne); return; }
+            var e1 = System.Threading.Volatile.Read(ref _ways[i + 1]);
+            if (e1 != null && ReferenceEquals(e1.Key, key)) { System.Threading.Volatile.Write(ref _ways[i + 1], ne); return; }
+            // The newest entry takes the first way; the one it displaces moves to the second.
+            System.Threading.Volatile.Write(ref _ways[i + 1], e0);
+            System.Threading.Volatile.Write(ref _ways[i], ne);
+        }
+        internal int Count()
+        {
+            int n = 0;
+            for (int i = 0; i < _ways.Length; i++) if (System.Threading.Volatile.Read(ref _ways[i]) != null) n++;
+            return n;
+        }
+    }
+    private static readonly MiniTable<MiniExpansion> _miniExpansions = new();
+    private static readonly MiniTable<LispObject> _miniMemo = new();
+
+    // Two things must not be worked out a second time, since that would run the program's code again and hand back
+    // another object: the value of a LOAD-TIME-VALUE form, and an expansion that holds such a form (a new expansion
+    // is a new form, with no value yet). Both are kept for as long as their form lives. The other expansions stay in
+    // the fixed table: an expansion holds the forms that are keys of other entries (see MiniTable).
+    static readonly ConditionalWeakTable<LispObject, LispObject> _miniLoadTimeValues = new();
+    static readonly ConditionalWeakTable<LispObject, MiniExpansion> _miniLtvExpansions = new();
+
+    internal static LispObject MiniLoadTimeValue(LispObject form)
+        => _miniLoadTimeValues.TryGetValue(form, out var kept) ? kept : Nil.Instance;
+
+    internal static LispObject SetMiniLoadTimeValue(LispObject form, LispObject kept)
+    {
+        lock (_miniLoadTimeValues)
+        {
+            _miniLoadTimeValues.Remove(form);
+            _miniLoadTimeValues.Add(form, kept);
+        }
+        return kept;
+    }
+
+    private static MiniExpansion? MiniExpansionGet(Cons form)
+        => _miniExpansions.Get(form) ?? (_miniLtvExpansions.TryGetValue(form, out var kept) ? kept : null);
+
+    private static void MiniExpansionSet(Cons form, MiniExpansion entry)
+    {
+        if (!HoldsLoadTimeValue(entry.Expansion)) { _miniExpansions.Set(form, entry); return; }
+        lock (_miniLtvExpansions)
+        {
+            _miniLtvExpansions.Remove(form);
+            _miniLtvExpansions.Add(form, entry);
+        }
+    }
+
+    // True when FORM holds a LOAD-TIME-VALUE form outside quoted data. An expansion may share its parts and may be
+    // circular, so every cons is looked at once, with a stack of its own.
+    private static bool HoldsLoadTimeValue(LispObject form)
+    {
+        if (form is not Cons first) return false;
+        var quote = Startup.Sym("QUOTE");
+        var loadTimeValue = Startup.Sym("LOAD-TIME-VALUE");
+        var seen = new HashSet<Cons>(ReferenceEqualityComparer.Instance);
+        var pending = new Stack<Cons>();
+        pending.Push(first);
+        while (pending.Count > 0)
+        {
+            var c = pending.Pop();
+            if (!seen.Add(c) || ReferenceEquals(c.Car, quote)) continue;
+            if (ReferenceEquals(c.Car, loadTimeValue)) return true;
+            if (c.Cdr is Cons d) pending.Push(d);
+            if (c.Car is Cons a) pending.Push(a);
+        }
+        return false;
+    }
+    /// <summary>How many entries the evaluator's memo of lists and forms holds now (at most twice 8192).</summary>
+    public static int MiniMemoCount() => _miniMemo.Count();
+    internal static LispObject? MiniMemoGet(LispObject key) => _miniMemo.Get(key);
+    internal static void MiniMemoSet(LispObject key, LispObject value) => _miniMemo.Set(key, value);
+    // The forms the tree-walk evaluator has already checked the shape of and found sound
+    // (%MINI-FORM-OK-P / %SET-MINI-FORM-OK), each with the shallow copy of its elements the
+    // check was made on, so the caller can tell that the form was not changed in place since.
+    // Keyed weakly by the form, read on every interpreted compound form from any thread
+    // without a lock. A table of its own: %MINI-MEMO's key for a form is taken by other uses.
+    static readonly ConditionalWeakTable<LispObject, StrongBox<LispObject?>> _miniFormOk = new();
+    // Whether the evaluator has met this form before (%MINI-FORM-SEEN-P): T the second time it is
+    // asked about the same form, NIL the first. A form evaluated once (a REPL line, a form built
+    // and evaluated by a program) is not worth an entry in the tables above, which cost more to
+    // make than one evaluation saves; a form met again is. A direct-mapped table of recent forms,
+    // no allocation: a form pushed out by another is simply met "for the first time" again.
+    // Racing threads at worst answer NIL once too often.
+    static readonly object?[] _miniSeen = new object?[8192];
+    internal static LispObject MiniFormSeenP(LispObject form)
+    {
+        int h = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(form) & 8191;
+        if (ReferenceEquals(_miniSeen[h], form)) return T.Instance;
+        _miniSeen[h] = form;
+        return Nil.Instance;
+    }
+    // What the evaluator remembers about a form is kept with a fingerprint of the form's elements
+    // (a fixnum made from the identity of each element, in order, and of the tail), not a copy of
+    // the list: it is used only while the fingerprint of the form is the one it was made with, so a
+    // form changed in place is told from the one memoized. A copy made every memoized list live twice
+    // and made every full collection of a long run several times slower.
+    internal static LispObject MiniFingerprint(LispObject list)
+    {
+        ulong h = 0x9E3779B97F4A7C15UL;
+        LispObject c = list;
+        while (c is Cons cell)
+        {
+            h = (h ^ (ulong)(uint)System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(cell.Car)) * 0xBF58476D1CE4E5B9UL;
+            h ^= h >> 29;
+            c = cell.Cdr;
+        }
+        h = (h ^ (ulong)(uint)System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(c)) * 0x94D049BB133111EBUL;
+        h ^= h >> 31;
+        return Fixnum.Make((long)(h >> 3));
+    }
+    internal static LispObject MiniFingerprintP(LispObject snapshot, LispObject list)
+        => snapshot is Fixnum f && f.Value == ((Fixnum)MiniFingerprint(list)).Value ? T.Instance : Nil.Instance;
+    internal static LispObject MiniFormOkP(LispObject form)
+        => _miniFormOk.TryGetValue(form, out var box) && box.Value != null ? box.Value : Nil.Instance;
+    internal static LispObject SetMiniFormOk(LispObject form, LispObject snapshot)
+    {
+        _miniFormOk.GetValue(form, _ => new StrongBox<LispObject?>()).Value = snapshot;
+        return snapshot;
+    }
 }

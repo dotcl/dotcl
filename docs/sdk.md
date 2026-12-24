@@ -20,10 +20,10 @@ dependencies bundled beside it, and a manifest the host loads at startup.
 
 The SDK form is the whole project file. The version after the slash is the
 dotcl release to build against, the same number as the `DotCL.Runtime`
-package; 0.1.29 below is an example, not a requirement:
+package; the number below is an example, not a requirement:
 
 ```xml
-<Project Sdk="DotCL.Sdk/0.1.29">
+<Project Sdk="DotCL.Sdk/0.1.39">
   <PropertyGroup>
     <DotclProjectAsd>$(MSBuildProjectDirectory)/app.asd</DotclProjectAsd>
   </PropertyGroup>

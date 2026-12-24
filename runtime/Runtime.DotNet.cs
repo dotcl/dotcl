@@ -73,6 +73,15 @@ public static partial class Runtime
     public static LispObject DotNetToLisp(object? value)
     {
         if (value == null) return Nil.Instance;
+        // A reference type is a string, a Lisp object, or a wrapped .NET object: no walk through the numeric cases.
+        if (!value.GetType().IsValueType)
+        {
+            if (value is string str0) return new LispString(str0);
+            // A void* / T* result reaches us boxed by reflection: it is the address, as an integer.
+            if (value is System.Reflection.Pointer ptr0) return AddressOfPointer(ptr0);
+            if (value is LispObject lisp0) return lisp0;
+            return new LispDotNetObject(value);
+        }
         return value switch
         {
             int i => Fixnum.Make(i),
@@ -423,10 +432,7 @@ public static partial class Runtime
         // raw .NET -> program-error; append the .NET type + StackTrace only under
         // dotcl:*debug-stacktrace* so ordinary error reports stay clean. Preserve
         // the CLR type so dotnet:exception-type / dotnet:handler-bind can dispatch.
-        return new LispProgramError(
-            Startup.DebugStacktrace && !string.IsNullOrEmpty(ex.StackTrace)
-                ? ex.Message + "\n[.NET " + ex.GetType().Name + "]\n" + ex.StackTrace
-                : ex.Message)
+        return new LispProgramError(ClrExceptionText(ex))
         { ClrExceptionType = ex.GetType(), ClrException = ex };
     }
 
@@ -831,6 +837,8 @@ public static partial class Runtime
         if (targetType == typeof(sbyte)) return unchecked((sbyte)IntegerFits(v, sbyte.MinValue, byte.MaxValue, targetType, arg));
         if (targetType == typeof(nint)) return unchecked((nint)IntegerFits(v, NIntMin, NIntMax, targetType, arg));
         if (targetType == typeof(nuint)) return (nuint)IntegerFits(v, 0, NUIntMax, targetType, arg);
+        // A void* / T* parameter (NativeMemory.Free): the address, boxed the way reflection passes a pointer.
+        if (targetType.IsPointer) return PointerFromAddress(unchecked((nint)IntegerFits(v, NIntMin, NIntMax, targetType, arg)), targetType);
 #if NET7_0_OR_GREATER
         if (targetType == typeof(Int128)) return (Int128)v;
         if (targetType == typeof(UInt128)) return (UInt128)IntegerFits(v, 0, long.MaxValue, targetType, arg);
@@ -895,13 +903,19 @@ public static partial class Runtime
         return v;
     }
 
+    private static unsafe object PointerFromAddress(nint address, Type pointerType)
+        => System.Reflection.Pointer.Box((void*)address, pointerType);
+
+    private static unsafe LispObject AddressOfPointer(System.Reflection.Pointer p)
+        => Fixnum.Make((long)(nint)System.Reflection.Pointer.Unbox(p));
+
     private static bool IntegerToFixedWidthOwns(Type t) =>
         t == typeof(int) || t == typeof(long) || t == typeof(uint) || t == typeof(ulong)
         || t == typeof(short) || t == typeof(ushort) || t == typeof(byte) || t == typeof(sbyte)
 #if NET7_0_OR_GREATER
         || t == typeof(Int128) || t == typeof(UInt128)
 #endif
-        || t == typeof(nint) || t == typeof(nuint);
+        || t == typeof(nint) || t == typeof(nuint) || t.IsPointer;
 
     // --- NIL for a parameter that cannot be null -----------------------------------------
     // A numeric, character or enum parameter has no null. NIL used to reach it as
@@ -920,8 +934,8 @@ public static partial class Runtime
 
     // (type, member, arity, which arguments are NIL, kind) -> the value type to report, or null when the call is
     // fine: the overloads are looked at once per shape, not per call.
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(Type, string, int, ulong, int), Type?>
-        _nilValueTypeVerdicts = new();
+    private static System.Collections.Concurrent.ConcurrentDictionary<(Type, string, int, ulong, int), Type?>? _lz__nilValueTypeVerdicts;
+    private static System.Collections.Concurrent.ConcurrentDictionary<(Type, string, int, ulong, int), Type?> _nilValueTypeVerdicts => System.Threading.Volatile.Read(ref _lz__nilValueTypeVerdicts) ?? System.Threading.Interlocked.CompareExchange(ref _lz__nilValueTypeVerdicts, new(), null) ?? _lz__nilValueTypeVerdicts!;
 
     private static void RejectNilForValueTypes(Type type, string name, LispObject[] lispArgs,
         bool isStatic, bool constructor = false, bool setter = false)
@@ -1083,7 +1097,10 @@ public static partial class Runtime
             if (targetType == typeof(decimal)) return (decimal)fx.Value;
             if (targetType == typeof(System.Numerics.BigInteger))
                 return new System.Numerics.BigInteger(fx.Value);
-            if (targetType == typeof(object)) return fx.Value;
+            // A boxed int when it fits, as C# boxes an int literal and as LispToDotNetGeneric does: an object[] for
+            // MethodBase.Invoke(null, new object[] { 3, 9 }) must hold Int32 for an (int, int) method.
+            if (targetType == typeof(object))
+                return fx.Value >= int.MinValue && fx.Value <= int.MaxValue ? (object)(int)fx.Value : fx.Value;
         }
 
         // DoubleFloat -> double/float/Half. Narrowing to float/Half rounds to nearest
@@ -1199,10 +1216,10 @@ public static partial class Runtime
             switch (arg)
             {
                 case Fixnum efx: return Enum.ToObject(targetType, efx.Value);
-                case LispString els: return Enum.Parse(targetType, els.Value, ignoreCase: true);
+                case LispString els: return EnumFromName(targetType, els.Value, arg);
                 case LispVector ecv when ecv.IsCharVector:
-                    return Enum.Parse(targetType, ecv.ToCharString(), ignoreCase: true);
-                case Symbol esym: return Enum.Parse(targetType, esym.Name, ignoreCase: true);
+                    return EnumFromName(targetType, ecv.ToCharString(), arg);
+                case Symbol esym: return EnumFromName(targetType, esym.Name, arg);
             }
         }
 
@@ -1579,7 +1596,11 @@ public static partial class Runtime
         _registeredNativePaths = new(StringComparer.OrdinalIgnoreCase);
 
     /// <summary>Register managed assembly simple-name -> absolute .dll path (dotcl:register-assembly-path).</summary>
-    internal static void RegisterAssemblyPath(string name, string path) => _registeredAssemblyPaths[name] = path;
+    internal static void RegisterAssemblyPath(string name, string path)
+    {
+        _registeredAssemblyPaths[name] = path;
+        _typeMissEpoch++;
+    }
     /// <summary>Register native library name -> absolute path (dotcl:register-native-path).</summary>
     internal static void RegisterNativePath(string name, string path) => _registeredNativePaths[name] = path;
     /// <summary>Look up a registered managed assembly path by simple name, or null.</summary>
@@ -1601,6 +1622,14 @@ public static partial class Runtime
     private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, Type>
         _typeCache = new(StringComparer.Ordinal);
     private static volatile bool _typeCacheDirty;
+    // Names whose assembly-dependent search (loaded assemblies, namespace-prefix loads, facades)
+    // found nothing, with the epoch of the assembly set they were searched against. A repeated
+    // miss (a speculative lookup such as "System.Collections.Generic.List" before its arity
+    // suffix is added) used to repeat the whole search, which includes failing Assembly.Load
+    // calls: about 0.5 ms each, once per request in a hunchentoot server.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, int>
+        _typeMissCache = new(StringComparer.Ordinal);
+    private static volatile int _typeMissEpoch;
     // Whether the base-dir probe has already run since the last invalidation.
     // Bounds probing to once per assembly-set change: a name that stays
     // unresolved does not re-scan the directory on every miss.
@@ -1620,6 +1649,7 @@ public static partial class Runtime
         if (!_inTypeResolve)
         {
             _typeCacheDirty = true;
+            _typeMissEpoch++;
             // The set of nameable types moved too; TypeNameIndex rebuilds on the
             // next completion rather than here, so a load stays cheap.
             _assemblySetEpoch++;
@@ -1632,6 +1662,7 @@ public static partial class Runtime
     {
         _typeCache.Clear();
         _probedSinceDirty = false;
+        _typeMissEpoch++;
         _assemblySetEpoch++;
     }
 
@@ -1699,16 +1730,29 @@ public static partial class Runtime
         // (what the framework resolver would bind), newest first, releases before
         // prereleases of the same number.
         int runtimeMajor = Environment.Version.Major;
+        // Only the version directories that hold the file are ordered. The common
+        // miss (a name that is no framework assembly) then neither sorts nor
+        // instantiates the LINQ ordering code at startup.
         foreach (var fwDir in System.IO.Directory.GetDirectories(sharedDir))
-        foreach (var verDir in System.IO.Directory.GetDirectories(fwDir)
-                                    .Select(d => (dir: d, ver: ParseFrameworkVersion(d)))
-                                    .OrderByDescending(x => x.ver.version.Major == runtimeMajor)
-                                    .ThenByDescending(x => x.ver.version)
-                                    .ThenBy(x => x.ver.prerelease)
-                                    .Select(x => x.dir))
         {
-            var dll = System.IO.Path.Combine(verDir, assemblyName + ".dll");
-            if (System.IO.File.Exists(dll)) return dll;
+            string? only = null;
+            List<string>? several = null;
+            foreach (var verDir in System.IO.Directory.GetDirectories(fwDir))
+            {
+                if (!System.IO.File.Exists(System.IO.Path.Combine(verDir, assemblyName + ".dll"))) continue;
+                if (only == null) only = verDir;
+                else (several ??= new List<string> { only }).Add(verDir);
+            }
+            if (only == null) continue;
+            var best = several == null
+                ? only
+                : several.Select(d => (dir: d, ver: ParseFrameworkVersion(d)))
+                         .OrderByDescending(x => x.ver.version.Major == runtimeMajor)
+                         .ThenByDescending(x => x.ver.version)
+                         .ThenBy(x => x.ver.prerelease)
+                         .Select(x => x.dir)
+                         .First();
+            return System.IO.Path.Combine(best, assemblyName + ".dll");
         }
         return null;
     }
@@ -1811,6 +1855,7 @@ public static partial class Runtime
                 // app base dir but not yet loaded. Probe once, then retry.
                 _probedSinceDirty = true;
                 ProbeLoadBaseDir();
+                _typeMissEpoch++;   // the probe loaded assemblies without marking the cache dirty
                 t = SearchDotNetType(typeName, out cacheable);
             }
             if (t != null && cacheable) _typeCache[typeName] = t;
@@ -1855,6 +1900,11 @@ public static partial class Runtime
         int commaIdx = typeName.IndexOf(',');
         if (commaIdx > 0) bareTypeName = typeName[..commaIdx].Trim();
 
+        // The part of the search that depends only on the loaded assemblies: skipped when the
+        // same name already missed against this epoch of the assembly set.
+        int missEpoch = _typeMissEpoch;
+        if (!(_typeMissCache.TryGetValue(typeName, out var knownMissEpoch) && knownMissEpoch == missEpoch))
+        {
         foreach (var asm in AppDomain.CurrentDomain.GetAssemblies())
         {
             type = asm.GetType(bareTypeName);
@@ -1936,6 +1986,9 @@ public static partial class Runtime
             }
             catch { }
         }
+            _typeMissCache[typeName] = missEpoch;
+        }
+
 
         // Fallback: case-insensitive lookup in dynamically-defined types (e.g. Lisp symbol
         // 'Animal uppercased to "ANIMAL" by reader, but dynamic type is named "Animal").
@@ -2258,6 +2311,21 @@ public static partial class Runtime
     /// <summary>Best-fit conversion when target parameter type is unknown
     /// (InvokeMember path). Default Binder picks the overload from these
     /// runtime types.</summary>
+    /// <summary>The enum value NAME of TARGETTYPE (case-insensitive, flag combinations allowed). A name that is
+    /// not one is a TYPE-ERROR that names the type and lists its members, not the CLR's "Requested value 'x' was
+    /// not found."</summary>
+    private static object EnumFromName(Type targetType, string name, LispObject datum)
+    {
+        try { return Enum.Parse(targetType, name, ignoreCase: true); }
+        catch (ArgumentException)
+        {
+            var names = Enum.GetNames(targetType);
+            throw new LispErrorException(new LispTypeError(
+                $"Cannot convert \"{name}\" to the .NET enum {targetType.Name}; its members are "
+                + string.Join(", ", names.Take(12)) + (names.Length > 12 ? ", ..." : ""), datum));
+        }
+    }
+
     internal static object? LispToDotNetGeneric(LispObject arg)
     {
         return arg switch
@@ -2272,6 +2340,7 @@ public static partial class Runtime
             Ratio rt => RealToDoubleChecked(rt, rt),
             DoubleFloat df => df.Value,
             SingleFloat sf => sf.Value,
+            LispDecimal ld => ld.Value,
             LispString ls => ls.Value,
             // A character is System.Char, the same way a string is System.String:
             // the binder matches overloads on the runtime type of each argument,
@@ -2308,6 +2377,7 @@ public static partial class Runtime
             Bignum bn => bn.Value,
             DoubleFloat df => df.Value,
             SingleFloat sf => sf.Value,
+            LispDecimal ld => ld.Value,
             _ => null
         };
 
@@ -2406,8 +2476,8 @@ public static partial class Runtime
     }
 
     // null value = "this signature is not cacheable; always use InvokeMember".
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<InvokeKey, System.Reflection.MethodInfo?>
-        _invokeMethodCache = new();
+    private static System.Collections.Concurrent.ConcurrentDictionary<InvokeKey, System.Reflection.MethodInfo?>? _lz__invokeMethodCache;
+    private static System.Collections.Concurrent.ConcurrentDictionary<InvokeKey, System.Reflection.MethodInfo?> _invokeMethodCache => System.Threading.Volatile.Read(ref _lz__invokeMethodCache) ?? System.Threading.Interlocked.CompareExchange(ref _lz__invokeMethodCache, new(), null) ?? _lz__invokeMethodCache!;
 
     // (type, method name, argument count) -> "every overload with that shape
     // returns void". Used only by the reflective entry points: the compiled typed
@@ -2420,8 +2490,8 @@ public static partial class Runtime
     // void and non-void overloads, and only Monitor.TryEnter/2 and
     // SemaphoreSlim.Wait/1 stay mixed once the argument count is taken into
     // account. Those two keep returning a value.
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(Type, string, int), bool>
-        _voidReturnCache = new();
+    private static System.Collections.Concurrent.ConcurrentDictionary<(Type, string, int), bool>? _lz__voidReturnCache;
+    private static System.Collections.Concurrent.ConcurrentDictionary<(Type, string, int), bool> _voidReturnCache => System.Threading.Volatile.Read(ref _lz__voidReturnCache) ?? System.Threading.Interlocked.CompareExchange(ref _lz__voidReturnCache, new(), null) ?? _lz__voidReturnCache!;
 
     private static bool IsVoidReturningCall(Type type, string name, int argCount)
     {
@@ -2453,6 +2523,140 @@ public static partial class Runtime
     /// (caller falls back to InvokeMember) for anything not safe to cache. A
     /// TargetInvocationException from the invoked method propagates unchanged so the
     /// caller's existing handler wraps it identically.</summary>
+    /// <summary>The method a call with these argument types binds to when it is not a plain fixed-arity
+    /// method: a params method called in its expanded form (String.Format, Split, Path.Combine), a method
+    /// with optional parameters left out, or an overload set the binder must rank. The binder picks the
+    /// method once per argument-type shape; the plan says how to build the argument array for it.</summary>
+    private sealed class BoundPlan
+    {
+        internal System.Reflection.MethodInfo Method = null!;
+        internal int ParamCount;
+        internal int Fixed;            // arguments passed one for one
+        internal Type? PackElement;    // expanded params form: the rest go into a new array of this element type
+        internal object?[] Defaults = null!;   // values for omitted optional parameters, by parameter position
+        internal bool VoidResult;
+    }
+
+    private static System.Collections.Concurrent.ConcurrentDictionary<InvokeKey, BoundPlan?>? _lz__boundPlanCache;
+    private static System.Collections.Concurrent.ConcurrentDictionary<InvokeKey, BoundPlan?> _boundPlanCache => System.Threading.Volatile.Read(ref _lz__boundPlanCache) ?? System.Threading.Interlocked.CompareExchange(ref _lz__boundPlanCache, new(), null) ?? _lz__boundPlanCache!;
+
+    /// <summary>How many calls used a bound plan instead of the binder (read by tests).</summary>
+    internal static long BoundPlanHits;
+
+    private static BoundPlan? ResolveBoundPlan(Type type, string name, object?[] values, Type[] argTypes, bool isStatic)
+    {
+        var flags = System.Reflection.BindingFlags.Public
+            | (isStatic ? System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.FlattenHierarchy
+                        : System.Reflection.BindingFlags.Instance);
+        var candidates = type.GetMethods(flags)
+            .Where(m => m.Name == name && !m.IsGenericMethodDefinition
+                        && !CachedParameters(m).Any(p => p.ParameterType.IsByRef))
+            .Cast<System.Reflection.MethodBase>().ToArray();
+        if (candidates.Length == 0) return null;
+        var bound = (object?[])values.Clone();
+        System.Reflection.MethodBase? picked;
+        try
+        {
+            picked = Type.DefaultBinder.BindToMethod(flags, candidates, ref bound, null, null, null, out _);
+        }
+        catch (MissingMethodException) { return null; }
+        catch (System.Reflection.AmbiguousMatchException) { return null; }
+        catch (ArgumentException) { return null; }
+        if (picked is not System.Reflection.MethodInfo m1 || NeedsSpanStub(m1)) return null;
+        var ps = CachedParameters(m1);
+        bool hasParams = ps.Length > 0 && System.Attribute.IsDefined(ps[ps.Length - 1], typeof(ParamArrayAttribute));
+        var plan = new BoundPlan { Method = m1, ParamCount = ps.Length, Fixed = ps.Length,
+                                   Defaults = new object?[ps.Length],
+                                   VoidResult = m1.ReturnType == typeof(void) };
+        if (hasParams)
+        {
+            var arrayType = ps[ps.Length - 1].ParameterType;
+            bool asArray = argTypes.Length == ps.Length && arrayType.IsAssignableFrom(argTypes[argTypes.Length - 1]);
+            if (!asArray)
+            {
+                var elem = arrayType.GetElementType()!;
+                if (argTypes.Length < ps.Length - 1) return null;
+                for (int i = ps.Length - 1; i < argTypes.Length; i++)
+                    if (!elem.IsAssignableFrom(argTypes[i])) return null;
+                plan.Fixed = ps.Length - 1;
+                plan.PackElement = elem;
+            }
+        }
+        else
+        {
+            if (argTypes.Length > ps.Length) return null;
+            // A call that gives every parameter was ranked among same-arity overloads. The binder takes an
+            // integer for an object parameter where the general path would convert it to the pointer the
+            // sibling overload declares (Marshal.ReadIntPtr(IntPtr, int) against ReadIntPtr(object, int)): no
+            // plan when a same-arity sibling has an IntPtr / UIntPtr parameter where an integer is given.
+            if (argTypes.Length == ps.Length)
+                foreach (System.Reflection.MethodInfo sib in candidates)
+                {
+                    if (sib == m1) continue;
+                    var sps = CachedParameters(sib);
+                    if (sps.Length != ps.Length) continue;
+                    for (int i = 0; i < sps.Length; i++)
+                        if ((sps[i].ParameterType == typeof(IntPtr) || sps[i].ParameterType == typeof(UIntPtr))
+                            && (argTypes[i] == typeof(int) || argTypes[i] == typeof(long)))
+                            return null;
+                }
+            // Nor when the binder reached an object parameter only because it does not narrow or make a decimal of
+            // a number: a sibling that takes every argument in fewer object parameters is what the general path
+            // (TryInvokeMostSpecificOverload) picks, converting by value.
+            if (argTypes.Length == ps.Length && TypedSiblingTakesNumbers(m1, ps, candidates, argTypes))
+                return null;
+            for (int i = argTypes.Length; i < ps.Length; i++)
+            {
+                if (!ps[i].IsOptional) return null;
+                plan.Defaults[i] = ps[i].HasDefaultValue ? ps[i].DefaultValue : null;
+            }
+        }
+        // every argument given one for one must be assignable (or a primitive Invoke widens) to its parameter
+        for (int i = 0; i < Math.Min(plan.Fixed, argTypes.Length); i++)
+        {
+            var pt = ps[i].ParameterType;
+            if (!pt.IsAssignableFrom(argTypes[i]) && !(pt.IsPrimitive && argTypes[i].IsPrimitive) && !pt.IsEnum)
+                return null;
+        }
+        return plan;
+    }
+
+    private static bool TryInvokeBoundPlan(Type type, string name, object? target, object?[] callArgs, Type[] argTypes,
+        bool isStatic, out object? value, out bool voidResult)
+    {
+        value = null; voidResult = false;
+        var key = new InvokeKey(type, name, argTypes);
+        if (!_boundPlanCache.TryGetValue(key, out var plan))
+        {
+            plan = ResolveBoundPlan(type, name, callArgs, (Type[])argTypes.Clone(), isStatic);
+            _boundPlanCache[new InvokeKey(type, name, (Type[])argTypes.Clone())] = plan;
+        }
+        if (plan is null) return false;
+        var full = new object?[plan.ParamCount];
+        int given = Math.Min(plan.Fixed, callArgs.Length);
+        for (int i = 0; i < given; i++) full[i] = callArgs[i];
+        if (plan.PackElement is { } elem)
+        {
+            var rest = Array.CreateInstance(elem, callArgs.Length - plan.Fixed);
+            for (int i = plan.Fixed; i < callArgs.Length; i++) rest.SetValue(callArgs[i], i - plan.Fixed);
+            full[plan.ParamCount - 1] = rest;
+        }
+        else
+            for (int i = given; i < plan.ParamCount; i++) full[i] = plan.Defaults[i];
+        System.Threading.Interlocked.Increment(ref BoundPlanHits);
+        try
+        {
+            value = plan.Method.Invoke(plan.Method.IsStatic ? null : target, DoNotWrapExceptions, null, full, null);
+        }
+        catch (Exception e) when (!IsLispOriginatedException(e))
+        {
+            throw DotNetInvokeError(
+                isStatic ? $"DOTNET:STATIC {type.FullName ?? type.Name}.{name}" : $"DOTNET:INVOKE {type.Name}.{name}", e, e);
+        }
+        voidResult = plan.VoidResult && IsVoidReturningCall(type, name, callArgs.Length);
+        return true;
+    }
+
     private static bool TryCachedInvoke(
         Type type, string name, object? target, object?[] callArgs, bool isStatic, out object? result)
     {
@@ -2489,7 +2693,11 @@ public static partial class Runtime
             method = ResolveCacheableMethod(type, name, key.ArgTypes, isStatic);
             _invokeMethodCache[key] = method;
         }
-        if (method is null) return false;
+        if (method is null)
+        {
+            if (!TryInvokeBoundPlan(type, name, target, callArgs, key.ArgTypes, isStatic, out result, out _)) return false;
+            return true;
+        }
 
         // DoNotWrapExceptions, plus a FILTER that declines anything already Lisp:
         // both halves are about what a deep recursion through .NET callbacks costs.
@@ -2597,6 +2805,43 @@ public static partial class Runtime
         catch (System.Reflection.AmbiguousMatchException) { return null; }
     }
 
+    /// <summary>Whether a fixed-arity sibling of SELECTED has fewer object parameters and can take every argument,
+    /// a number or character in any numeric parameter.</summary>
+    private static bool TypedSiblingTakesNumbers(System.Reflection.MethodInfo selected,
+        System.Reflection.ParameterInfo[] ps, System.Reflection.MethodBase[] candidates, Type[] argTypes)
+    {
+        int selected_objects = ps.Count(p => p.ParameterType == typeof(object));
+        if (selected_objects == 0) return false;
+        foreach (System.Reflection.MethodInfo sib in candidates)
+        {
+            if (sib == selected) continue;
+            var sps = CachedParameters(sib);
+            if (sps.Length != ps.Length || sps.Count(p => p.ParameterType == typeof(object)) >= selected_objects
+                || sps.Any(p => System.Attribute.IsDefined(p, typeof(ParamArrayAttribute))))
+                continue;
+            bool takes = true;
+            for (int i = 0; takes && i < sps.Length; i++)
+                takes = sps[i].ParameterType.IsAssignableFrom(argTypes[i])
+                    || (IsNumericParameter(sps[i].ParameterType) || sps[i].ParameterType == typeof(System.Numerics.BigInteger))
+                       && (argTypes[i].IsPrimitive || argTypes[i] == typeof(decimal) || argTypes[i] == typeof(System.Numerics.BigInteger))
+                    || ConvertsFromLisp(sps[i].ParameterType, argTypes[i]);
+            if (takes) return true;
+        }
+        return false;
+    }
+
+    /// <summary>The conversions the general path makes from a Lisp value: a function to a delegate, a list or
+    /// vector to an array, a symbol or an integer to an enum.</summary>
+    private static bool ConvertsFromLisp(Type parameter, Type arg)
+    {
+        if (typeof(LispFunction).IsAssignableFrom(arg))
+            return typeof(Delegate).IsAssignableFrom(parameter)
+                && parameter != typeof(Delegate) && parameter != typeof(MulticastDelegate);
+        if (arg == typeof(Cons) || typeof(LispVector).IsAssignableFrom(arg)) return parameter.IsArray;
+        if (parameter.IsEnum) return arg == typeof(Symbol) || arg == typeof(int) || arg == typeof(long);
+        return false;
+    }
+
     private static bool IsNumericParameter(Type t)
         => t == typeof(sbyte) || t == typeof(byte) || t == typeof(short) || t == typeof(ushort)
         || t == typeof(int) || t == typeof(uint) || t == typeof(long) || t == typeof(ulong)
@@ -2691,6 +2936,8 @@ public static partial class Runtime
             Nil => "NIL",
             T => "T",
             LispString => "string",
+            LispChar => "character",
+            LispFunction => "function",
             Fixnum or Bignum => "integer",
             DoubleFloat => "double-float",
             SingleFloat => "single-float",
@@ -2714,7 +2961,7 @@ public static partial class Runtime
             if (named.Count > 6) sb.Append("; ...");
             sb.Append('.');
             if (named.Any(m => m.GetParameters().Any(p => p.ParameterType.IsByRef)
-                               && m.GetParameters().Count(p => !p.ParameterType.IsByRef) == lispArgs.Length))
+                               && m.GetParameters().Count(p => !p.IsOut) == lispArgs.Length))
                 sb.Append(" It has out/ref parameters: call it with dotnet:call-out, which returns them as extra values.");
             if (named.All(m => m.ReturnType.CustomAttributes.Any(a => a.AttributeType.FullName == "System.Runtime.CompilerServices.IsByRefLikeAttribute")))
                 sb.Append(" It returns a ref struct (Span<T> or similar), which a Lisp variable cannot hold: pass the array to the method that takes the span instead.");
@@ -2738,10 +2985,25 @@ public static partial class Runtime
                 sb.Clear();
                 sb.Append($"A Nullable<T> is boxed as its underlying T (here {type.Name}), and an empty Nullable<T> arrives as NIL; test for the empty case with (null x) instead of calling {name}.");
             }
+            else if (type.GetMethods(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.FlattenHierarchy
+                         | (isStatic ? System.Reflection.BindingFlags.Instance : System.Reflection.BindingFlags.Static))
+                     .Any(m => m.Name == name))
+                sb.Append(isStatic
+                    ? $" {type.Name} has no static method of that name, but it has an instance one: call it with dotnet:invoke."
+                    : $" {type.Name} has no instance method of that name, but it has a static one: call it with dotnet:static.");
+            else if (type.GetProperties(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.Static)
+                         .FirstOrDefault(p => p.Name == name && p.GetIndexParameters().Length == 0) is { } prop)
+                sb.Append($" {type.Name}.{name} is a property of type {prop.PropertyType.Name}, not a method, so it takes no arguments; its value can be indexed only when that type has an indexer.");
+            else if (!isStatic && ExtensionMethodsNamed(name) is { Length: > 0 } exts)
+                sb.Append($" {type.Name} has no instance method of that name; the extension methods of that name did not take these arguments"
+                          + " (a Lisp function is matched to a delegate by its number of required parameters): "
+                          + string.Join("; ", exts.Take(4).Select(m => m.DeclaringType!.Name + "." + Sig(m)))
+                          + (exts.Length > 4 ? "; ..." : "") + ".");
             else
                 sb.Append($" {type.Name} has no method of that name.");
             if (like.Count > 0) sb.Append($" Similar members: {string.Join(", ", like)}.");
-            if (type == typeof(System.Threading.Tasks.Task) && (name == "Result" || name == "get_Result"))
+            if (typeof(System.Threading.Tasks.Task).IsAssignableFrom(type) && !(type.IsGenericType && type.GetGenericTypeDefinition() == typeof(System.Threading.Tasks.Task<>))
+                && (name == "Result" || name == "get_Result"))
                 sb.Append(" This is a plain Task, not a Task<T> (Task.Run(lambda) binds to Run(Action)): use dotnet:static-generic with the result type, or dotnet:await.");
         }
         return new LispErrorException(new LispProgramError(sb.ToString())
@@ -2816,6 +3078,46 @@ public static partial class Runtime
         return new LispErrorException(first);
     }
 
+    /// <summary>The parameters of M's declaration that make every parameter from FROM on optional, or
+    /// null. M's own parameters when they do; else those of the declaration it overrides or implements,
+    /// since C# takes the defaults from the declaration the call is written against and an override
+    /// (ChannelReader&lt;T&gt;.ReadAsync(CancellationToken ct = default) in an internal subclass) repeats
+    /// none of them.</summary>
+    private static System.Reflection.ParameterInfo[]? OptionalDeclaration(
+        Type type, System.Reflection.MethodInfo m, int from)
+    {
+        static bool TailOptional(System.Reflection.ParameterInfo[] ps, int from)
+        {
+            for (int i = from; i < ps.Length; i++)
+                if (!ps[i].IsOptional) return false;
+            return true;
+        }
+        var own = m.GetParameters();
+        if (TailOptional(own, from)) return own;
+        if (m.IsStatic) return null;
+        try
+        {
+            var baseDef = m.GetBaseDefinition();
+            if (baseDef != m)
+            {
+                var bp = baseDef.GetParameters();
+                if (bp.Length == own.Length && TailOptional(bp, from)) return bp;
+            }
+            foreach (var iface in type.GetInterfaces())
+            {
+                var map = type.GetInterfaceMap(iface);
+                for (int k = 0; k < map.TargetMethods.Length; k++)
+                {
+                    if (map.TargetMethods[k] != m) continue;
+                    var ip = map.InterfaceMethods[k].GetParameters();
+                    if (ip.Length == own.Length && TailOptional(ip, from)) return ip;
+                }
+            }
+        }
+        catch (Exception) { }
+        return null;
+    }
+
     /// <summary>Fallback for dotnet:invoke / dotnet:static when InvokeMember finds no
     /// matching overload: locate a method NAME whose first parameters take the supplied
     /// args and whose remaining (trailing) parameters are all C# optional, then fill those
@@ -2833,10 +3135,7 @@ public static partial class Runtime
             if (m.Name != name || m.IsGenericMethodDefinition) continue;
             var ps = m.GetParameters();
             if (ps.Length <= lispArgs.Length) continue;           // need omitted optional params
-            bool tailOptional = true;
-            for (int i = lispArgs.Length; i < ps.Length; i++)
-                if (!ps[i].IsOptional) { tailOptional = false; break; }
-            if (!tailOptional) continue;
+            if (OptionalDeclaration(type, m, lispArgs.Length) == null) continue;
             candidates.Add(m);
         }
         if (candidates.Count == 0) return false;
@@ -2864,10 +3163,22 @@ public static partial class Runtime
             catch { ok = false; }   // supplied args not convertible to this overload
             finally { LispErrorException.QuietDepth--; }
             if (!ok) continue;
+            var dps = OptionalDeclaration(type, m, lispArgs.Length)!;
             for (int i = lispArgs.Length; i < bps.Length; i++)
-                full[i] = bps[i].HasDefaultValue ? bps[i].DefaultValue : Type.Missing;
+                full[i] = dps[i].HasDefaultValue ? dps[i].DefaultValue : Type.Missing;
 
-            try { result = InvokeMethod(m, target, full); return true; }
+            try
+            {
+                result = InvokeMethod(m, target, full);
+                if (PlainArgTypes(lispArgs, 0) is { } plainTypes && !type.IsCOMObject
+                    && !ValueCanPickAnother(candidates, m, lispArgs))
+                    _optionalDefaultsCache[new InvokeKey(type, name, plainTypes)] = new OptionalCall(
+                        m, bps.Select(p => p.ParameterType).ToArray(),
+                        Enumerable.Range(0, bps.Length)
+                            .Select(i => i < lispArgs.Length ? null : (dps[i].HasDefaultValue ? dps[i].DefaultValue : Type.Missing))
+                            .ToArray());
+                return true;
+            }
             catch (System.Reflection.TargetInvocationException tie)
             {
                 throw DotNetInvokeError($"DOTNET:{(isStatic ? "STATIC" : "INVOKE")} {type.Name}.{name}", tie);
@@ -3050,6 +3361,21 @@ public static partial class Runtime
     /// LispToDotNet, and invokes it. Purely additive: only runs after the binder
     /// has already failed. Prefers candidates with an array parameter so the
     /// list->T[] case is deterministic. Returns true and sets RESULT on success.</summary>
+    /// <summary>How many array parameters of M take the storage of the Lisp vector given for them as it is (the same element
+    /// type), less how many would take a converted copy.</summary>
+    private static int StorageMatchScore(System.Reflection.MethodInfo m, LispObject[] lispArgs)
+    {
+        var ps = CachedParameters(m);
+        int score = 0;
+        for (int i = 0; i < ps.Length && i < lispArgs.Length; i++)
+        {
+            if (!ps[i].ParameterType.IsArray || lispArgs[i] is not LispVector) continue;
+            if (VectorStorageArray(lispArgs[i]) is not { } storage) continue;
+            score += storage.GetType().GetElementType() == ps[i].ParameterType.GetElementType() ? 1 : -1;
+        }
+        return score;
+    }
+
     private static bool TryInvokeWithMarshalledArgs(
         Type type, string name, object? target, LispObject[] lispArgs, bool isStatic, out object? result)
     {
@@ -3095,6 +3421,11 @@ public static partial class Runtime
                     .CompareTo(NumericOverloadPreference(a, lispArgs));
                 if (byNumeric != 0) return byNumeric;
             }
+            // An array parameter whose element type is the storage type of the Lisp vector given for it takes the
+            // vector's own storage (a write by the callee reaches the vector); one of another element type would
+            // take a converted copy, which Marshal.Copy(byte-vector, 0, pointer, 3) would write three INTs of.
+            int byStorage = StorageMatchScore(b, lispArgs) - StorageMatchScore(a, lispArgs);
+            if (byStorage != 0) return byStorage;
             return (hasArrayParam(b) ? 1 : 0) - (hasArrayParam(a) ? 1 : 0);
         });
         candidates.AddRange(spanCandidates);
@@ -3130,9 +3461,120 @@ public static partial class Runtime
     /// <summary>(dotnet:static "Type" "Member" &rest args)
     /// Read-side entry point for static methods, properties, and fields.
     /// Type.InvokeMember dispatches based on member kind + arg count.</summary>
+    [ThreadStatic] private static Type[]?[]? _fastArgTypes;
+    /// <summary>An argument the cached-method fast paths take as it is: a number, string, character, T,
+    /// or a wrapped .NET object (not a cast one, which carries an interface to prefer). NIL, ratios,
+    /// bignums, lists, vectors and functions are marshalled by the declared parameter type, so they
+    /// take the general path.</summary>
+    private static bool IsPlainFastArg(LispObject a)
+        => a is Fixnum || a is DoubleFloat || a is SingleFloat || a is LispString || a is LispChar || a is T
+           || (a is LispDotNetObject d && a is not LispDotNetBoxed && d.Value is not null);
+
+
+    /// <summary>One entry of the direct-mapped table the plain fast paths of dotnet:invoke / dotnet:static
+    /// look in first. The key is the receiver type (or the type-name string of a static call) and the member
+    /// name string by reference (the call site's constant gives the same string every time), and the types of
+    /// the arguments: a hit needs no hashing of the name and no dictionary probe. The entry is immutable.</summary>
+    private sealed class FastCall
+    {
+        internal object Key = null!;
+        internal string Name = null!;
+        internal bool IsStatic;
+        internal Type[] ArgTypes = null!;
+        internal System.Reflection.MethodInfo Method = null!;
+        internal bool VoidCall;
+    }
+
+    private static readonly FastCall?[] _fastCalls = new FastCall?[2048];
+
+    /// <summary>How many calls the table answered (read by tests).</summary>
+    internal static long FastCallHits;
+
+    private static int FastCallSlot(object key, string name, bool isStatic)
+        => (System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(key) * 31
+            + System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(name) + (isStatic ? 1 : 0)) & 2047;
+
+    private static bool FastCallMatches(FastCall e, object key, string name, bool isStatic, Type[] argTypes)
+    {
+        if (!ReferenceEquals(e.Key, key) || !ReferenceEquals(e.Name, name) || e.IsStatic != isStatic
+            || e.ArgTypes.Length != argTypes.Length) return false;
+        for (int i = 0; i < argTypes.Length; i++)
+            if (!ReferenceEquals(e.ArgTypes[i], argTypes[i])) return false;
+        return true;
+    }
+
+    /// <summary>DOTNET:STATIC with plain arguments (fixnum, float, string; no NIL, list, ratio or
+    /// bignum, which the general path marshals by the declared parameter type) whose overload is
+    /// already in the method cache: look the method up with no allocation beyond the argument
+    /// array, invoke it, and answer. Anything else, or a first call, returns false and takes the
+    /// general path, which fills the cache.</summary>
+    private static bool TryStaticFastPath(LispObject[] args, out LispObject result)
+    {
+        result = null!;
+        int n = args.Length - 2;
+        if (!(args[0] is LispString || args[0] is Symbol) || !(args[1] is LispString || args[1] is Symbol)) return false;
+        for (int i = 2; i < args.Length; i++)
+            if (!IsPlainFastArg(args[i]))
+                return false;
+        string typeName = NameArg(args[0]), memberName = NameArg(args[1]);
+        var callArgs = new object?[n];
+        var scratch = (_fastArgTypes ??= new Type[]?[8])[n] ??= new Type[n];
+        for (int i = 0; i < n; i++)
+        {
+            var o = FastArgToDotNet(args[i + 2]);
+            if (o is null) return false;
+            callArgs[i] = o;
+            scratch[i] = o.GetType();
+        }
+        int slot = FastCallSlot(typeName, memberName, true);
+        var hit = _fastCalls[slot];
+        System.Reflection.MethodInfo? method;
+        bool voidCall;
+        Type? type = null;
+        if (hit != null && FastCallMatches(hit, typeName, memberName, true, scratch))
+        {
+            method = hit.Method; voidCall = hit.VoidCall;
+            FastCallHits++;
+        }
+        else
+        {
+            type = ResolveDotNetType(typeName);
+            if (type.IsCOMObject) return false;
+            if (!_invokeMethodCache.TryGetValue(new InvokeKey(type, memberName, scratch), out method))
+                return false;
+            if (method is null)
+            {
+                if (!TryInvokeBoundPlan(type, memberName, null, callArgs, scratch, true, out var planValue, out var planVoid)) return false;
+                result = planVoid ? MultipleValues.Values0() : MultipleValues.Primary(DotNetToLisp(planValue));
+                return true;
+            }
+            voidCall = method.ReturnType == typeof(void) && IsVoidReturningCall(type, memberName, n);
+            _fastCalls[slot] = new FastCall { Key = typeName, Name = memberName, IsStatic = true,
+                ArgTypes = (Type[])scratch.Clone(), Method = method, VoidCall = voidCall };
+        }
+        object? value;
+        try
+        {
+            value = method.Invoke(null, DoNotWrapExceptions, null, callArgs, null);
+        }
+        catch (Exception e) when (!IsLispOriginatedException(e))
+        {
+            type ??= ResolveDotNetType(typeName);
+            throw DotNetInvokeError($"DOTNET:STATIC {type.FullName ?? type.Name}.{memberName}", e, e);
+        }
+        result = voidCall ? MultipleValues.Values0() : MultipleValues.Primary(DotNetToLisp(value));
+        return true;
+    }
+
     /// <summary>DOTNET:STATIC. A void call produces no values; see DotNetInvoke.</summary>
     public static LispObject DotNetStatic(LispObject[] args)
     {
+        if (args.Length >= 2 && args.Length <= 6 && TryStaticFastPath(args, out var fast))
+            return fast;
+        if (args.Length >= 3 && TryGenericEnumerableFast(args, out var genericEnum))
+            return genericEnum;
+        if ((!_genericInferredCache.IsEmpty || !_optionalDefaultsCache.IsEmpty) && args.Length >= 2 && TryInferredGenericCached(args, true, out var gen))
+            return gen;
         var value = DotNetStaticImpl(args);
         try
         {
@@ -3154,6 +3596,13 @@ public static partial class Runtime
         string typeName = NameArg(args[0]);
         string memberName = NameArg(args[1]);
         var type = ResolveDotNetType(typeName);
+        // Task.Run(lambda): the generic inference below finds Run<TResult>'s TResult by calling the lambda
+        // with default arguments (once per candidate overload) before the real run, so a lambda with an effect
+        // ran three times. A Lisp function has no declared result type to find out anyway: run it once, as
+        // Func<object>, and wait for the Task it returns, if it returns one, as C# does for Run(Func<Task>).
+        if (type == typeof(System.Threading.Tasks.Task) && memberName == "Run"
+            && args.Length == 3 && args[2] is LispFunction runFn)
+            return DotNetToLisp(RunLispFunctionAsTask(runFn));
         RejectNilForValueTypes(type, memberName, args.Skip(2).ToArray(), isStatic: true);
         var callArgs = LispArgsToDotNetGeneric(args.Skip(2).ToArray());
 
@@ -3252,6 +3701,24 @@ public static partial class Runtime
         }
     }
 
+    private static System.Threading.Tasks.Task<object?> RunLispFunctionAsTask(LispFunction fn)
+    {
+        var del = (Func<object?>)CreateLispDelegate(fn, typeof(Func<object>));
+        return System.Threading.Tasks.Task.Run<object?>(() =>
+        {
+            var v = del();
+            if (v is System.Threading.Tasks.Task t)
+            {
+                t.GetAwaiter().GetResult();
+                var rt = t.GetType();
+                return rt.IsGenericType && rt.GetProperty("Result") is { } prop
+                       && prop.PropertyType.Name != "VoidTaskResult"
+                    ? prop.GetValue(t) : null;
+            }
+            return v;
+        });
+    }
+
     /// <summary>(dotnet:%set-static "Type" "Member" &rest indexer-args value)
     /// Write-side entry point. Last argument is the value to assign;
     /// preceding args (if any) are property indexer arguments.</summary>
@@ -3314,8 +3781,150 @@ public static partial class Runtime
     /// call may itself have been a void call: the count is thread state, so the
     /// zero published there would otherwise still be standing.
     /// </summary>
+    /// <summary>DOTNET:INVOKE of a method with plain arguments (fixnum, float, string) whose overload
+    /// is already in the method cache: no per-call LINQ, no marshalling checks, one argument array.
+    /// The first call of a shape, a NIL / list / ratio / bignum argument, an array or COM receiver,
+    /// and anything not in the cache return false and take the general path, which fills the cache.</summary>
+    /// <summary>LispToDotNetGeneric for the arguments the plain fast paths see most: the common sealed Lisp classes are
+    /// told apart by an exact class test, so a fixnum or a string does not first pass the class tests (LispDotNetBoxed,
+    /// LispDotNetObject) the general switch begins with, each of which is a call into the runtime's cast helper.</summary>
+    /// <summary>How many arguments the exact class tests answered (read by tests).</summary>
+    internal static long FastExactArgs;
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static object? FastArgToDotNet(LispObject a)
+    {
+        var t = a.GetType();
+        if (t == typeof(LispString)) { FastExactArgs++; return System.Runtime.CompilerServices.Unsafe.As<LispString>(a).Value; }
+        if (t == typeof(Fixnum))
+        {
+            FastExactArgs++;
+            long v = System.Runtime.CompilerServices.Unsafe.As<Fixnum>(a).Value;
+            return (v >= int.MinValue && v <= int.MaxValue) ? (object)(int)v : v;
+        }
+        return LispToDotNetGeneric(a);
+    }
+
+    /// <summary>The receiver of a plain fast-path call: a wrapped .NET object (the common case) by an exact class test,
+    /// anything else as InvocationReceiver does.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    private static object? FastReceiver(LispObject a)
+        => a.GetType() == typeof(LispDotNetObject)
+            ? System.Runtime.CompilerServices.Unsafe.As<LispDotNetObject>(a).Value
+            : InvocationReceiver(a);
+
+    private static bool TryInstanceFastPath(LispObject[] args, out LispObject result)
+    {
+        result = null!;
+        int n = args.Length - 2;
+        if (n < 0 || !(args[1] is LispString || args[1] is Symbol)) return false;
+        for (int i = 2; i < args.Length; i++)
+            if (!IsPlainFastArg(args[i]))
+                return false;
+        var target = FastReceiver(args[0]);
+        if (target is null || target is Array) return false;
+        var type = target.GetType();
+        string memberName = NameArg(args[1]);
+        var callArgs = n == 0 ? Array.Empty<object?>() : new object?[n];
+        var scratch = (_fastArgTypes ??= new Type[]?[8])[n] ??= new Type[n];
+        for (int i = 0; i < n; i++)
+        {
+            var o = FastArgToDotNet(args[i + 2]);
+            if (o is null) return false;
+            callArgs[i] = o;
+            scratch[i] = o.GetType();
+        }
+        int slot = FastCallSlot(type, memberName, false);
+        var hit = _fastCalls[slot];
+        System.Reflection.MethodInfo? method;
+        bool voidCall;
+        if (hit != null && FastCallMatches(hit, type, memberName, false, scratch))
+        {
+            method = hit.Method; voidCall = hit.VoidCall;
+            FastCallHits++;
+        }
+        else
+        {
+            if (type.IsCOMObject) return false;
+            if (!_invokeMethodCache.TryGetValue(new InvokeKey(type, memberName, scratch), out method))
+                return false;
+            if (method is null)
+            {
+                if (!TryInvokeBoundPlan(type, memberName, target, callArgs, scratch, false, out var planValue, out var planVoid)) return false;
+                result = planVoid ? MultipleValues.Values0() : MultipleValues.Primary(DotNetToLisp(planValue));
+                return true;
+            }
+            if (method.IsStatic) return false;
+            // A method that returns a value is not a void call: the other overloads of that name need no look.
+            voidCall = method.ReturnType == typeof(void) && IsVoidReturningCall(type, memberName, n);
+            _fastCalls[slot] = new FastCall { Key = type, Name = memberName, IsStatic = false,
+                ArgTypes = (Type[])scratch.Clone(), Method = method, VoidCall = voidCall };
+        }
+        object? value;
+        try
+        {
+            value = method.Invoke(target, DoNotWrapExceptions, null, callArgs, null);
+        }
+        catch (Exception e) when (!IsLispOriginatedException(e))
+        {
+            throw DotNetInvokeError($"DOTNET:INVOKE {type.Name}.{memberName}", e, e);
+        }
+        result = voidCall ? MultipleValues.Values0() : MultipleValues.Primary(DotNetToLisp(value));
+        return true;
+    }
+
+    private static System.Collections.Concurrent.ConcurrentDictionary<(Type, string), System.Reflection.PropertyInfo?>? _lz__propertyForIndexerCache;
+    private static System.Collections.Concurrent.ConcurrentDictionary<(Type, string), System.Reflection.PropertyInfo?> _propertyForIndexerCache => System.Threading.Volatile.Read(ref _lz__propertyForIndexerCache) ?? System.Threading.Interlocked.CompareExchange(ref _lz__propertyForIndexerCache, new(), null) ?? _lz__propertyForIndexerCache!;
+
+    /// <summary>How many calls took a property's value and indexed it (match.Groups[1]) without a failed method
+    /// lookup first (read by tests).</summary>
+    internal static long PropertyIndexerHits;
+
+    /// <summary>The readable, non-indexed instance property NAME of TYPE when TYPE has no public instance method of
+    /// that name (so a call with arguments can only mean "index the property's value"), else null.</summary>
+    private static System.Reflection.PropertyInfo? PropertyForIndexer(Type type, string name)
+        => _propertyForIndexerCache.GetOrAdd((type, name), static k =>
+        {
+            var (t, n) = k;
+            if (t.IsCOMObject) return null;
+            if (t.GetMethods(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance)
+                 .Any(m => m.Name == n && !m.IsSpecialName))
+                return null;
+            return t.GetProperties(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance)
+                    .FirstOrDefault(p => p.Name == n && p.CanRead && p.GetIndexParameters().Length == 0);
+        });
+
+    /// <summary>A property called with arguments is its value indexed, as in C# (match.Groups[1]): the indexer of the
+    /// value takes the arguments.</summary>
+    private static bool TryInvokePropertyIndexer(Type type, string memberName, object? target, LispObject[] args,
+        out LispObject result)
+    {
+        result = null!;
+        if (PropertyForIndexer(type, memberName) is not { } prop
+            || DotNetToLisp(prop.GetValue(target)) is not LispDotNetObject held)
+            return false;
+        var viaIndexer = new LispObject[args.Length];
+        viaIndexer[0] = held;
+        viaIndexer[1] = ItemName;
+        Array.Copy(args, 2, viaIndexer, 2, args.Length - 2);
+        System.Threading.Interlocked.Increment(ref PropertyIndexerHits);
+        result = DotNetInvoke(viaIndexer);
+        return true;
+    }
+
+    private static readonly LispString ItemName = new LispString("Item");
+
     public static LispObject DotNetInvoke(LispObject[] args)
     {
+        if (args.Length >= 2 && args.Length <= 7 && TryInstanceFastPath(args, out var fast))
+            return fast;
+        if ((args.Length == 3 || args.Length == 2) && TryClosedExtension(args, out var closedExt))
+            return closedExt;
+        if (args.Length > 2 && args[1] is LispString && FastReceiver(args[0]) is { } indexedTarget && !(indexedTarget is Array)
+            && TryInvokePropertyIndexer(indexedTarget.GetType(), NameArg(args[1]), indexedTarget, args, out var indexed))
+            return indexed;
+        if ((!_genericInferredCache.IsEmpty || !_optionalDefaultsCache.IsEmpty) && args.Length >= 2 && TryInferredGenericCached(args, false, out var gen))
+            return gen;
         var value = DotNetInvokeImpl(args);
         try
         {
@@ -3328,8 +3937,12 @@ public static partial class Runtime
         return MultipleValues.Primary(value);
     }
 
+    /// <summary>How many dotnet:invoke calls reached the general path (read by tests).</summary>
+    internal static long GeneralInvokeCalls;
+
     private static LispObject DotNetInvokeImpl(LispObject[] args)
     {
+        GeneralInvokeCalls++;
         InteropStackCheck();
         if (args.Length < 2)
             throw new LispErrorException(new LispProgramError(
@@ -3338,7 +3951,9 @@ public static partial class Runtime
         var target = InvocationReceiver(args[0]);
         if (target == null)
             throw new LispErrorException(new LispTypeError(
-                "DOTNET:INVOKE: first argument must be a .NET object, string, character or number",
+                args[0] is Nil
+                    ? $"DOTNET:INVOKE: the receiver of {NameArg(args[1])} is NIL, which is how a .NET null arrives (a method that found nothing, such as Type.GetMethod, or a property that is not set)"
+                    : "DOTNET:INVOKE: first argument must be a .NET object, string, character or number",
                 args[0]));
 
         string memberName = NameArg(args[1]);
@@ -3387,6 +4002,10 @@ public static partial class Runtime
             && TryInvokeSequenceAsEnumerable(type, memberName, target, false, args.Skip(2).ToArray(), out var viaSeq))
             return DotNetToLisp(viaSeq);
 
+        // A property called with arguments is its value indexed (match.Groups[1]); no failed lookup first.
+        if (args.Length > 2 && !(target is Array) && TryInvokePropertyIndexer(type, memberName, target, args, out var earlyIndexed))
+            return earlyIndexed;
+
         // A call InvokeMember has already failed to find goes straight to the
         // fallbacks instead of throwing MissingMethodException again.
         InvokeKey? missKey = InvokeKeyFor(type, memberName, callArgs);
@@ -3425,6 +4044,10 @@ public static partial class Runtime
                     return r;
             }
             catch (MissingMethodException) { }
+            // A property called with arguments is the property's value indexed, as in C# (match.Groups[1]):
+            // the indexer of the value takes the arguments.
+            if (args.Length > 2 && TryInvokePropertyIndexer(type, memberName, target, args, out var viaProperty))
+                return viaProperty;
             if (ArgumentRangeError(type, memberName, args.Skip(2).ToArray(), false) is { } rangeErr)
                 throw rangeErr;
             throw MemberNotFoundError(type, memberName, args.Skip(2).ToArray(), false, mme);
@@ -3450,8 +4073,8 @@ public static partial class Runtime
     // Keys (type, name, argument types) for which InvokeMember raised
     // MissingMethodException. A type's members do not change, so the answer does
     // not either.
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<InvokeKey, byte>
-        _invokeMemberMisses = new();
+    private static System.Collections.Concurrent.ConcurrentDictionary<InvokeKey, byte>? _lz__invokeMemberMisses;
+    private static System.Collections.Concurrent.ConcurrentDictionary<InvokeKey, byte> _invokeMemberMisses => System.Threading.Volatile.Read(ref _lz__invokeMemberMisses) ?? System.Threading.Interlocked.CompareExchange(ref _lz__invokeMemberMisses, new(), null) ?? _lz__invokeMemberMisses!;
 
     /// <summary>The ways DOTNET:INVOKE tries a member once InvokeMember has not
     /// found it, in order. False when none applies.</summary>
@@ -3819,6 +4442,9 @@ public static partial class Runtime
             if (callArgs[i] is Array a && a.GetType().GetElementType() is { IsValueType: true } et && a.Rank == 1)
             { elem = et; arrayAt = i; break; }
         if (elem == null) return false;
+        // The method an earlier call with this type, name, argument count, array position and element type chose.
+        var heldKey = (type, name, callArgs.Length, arrayAt, elem);
+        if (TryHeldGenericEnumerable(heldKey, callArgs, out result)) return true;
         foreach (var m in type.GetMethods(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static))
         {
             if (m.Name != name || !m.IsGenericMethodDefinition || m.GetGenericArguments().Length != 1) continue;
@@ -3839,11 +4465,63 @@ public static partial class Runtime
                 else ok = false;
             }
             if (!ok) continue;
+            _genericEnumerableCache[heldKey] = concrete;
             result = concrete.Invoke(null, full);
             return true;
         }
         return false;
     }
+
+    private static System.Collections.Concurrent.ConcurrentDictionary<(Type, string, int, int, Type), System.Reflection.MethodInfo>? _lz__genericEnumerableCache;
+    private static System.Collections.Concurrent.ConcurrentDictionary<(Type, string, int, int, Type), System.Reflection.MethodInfo> _genericEnumerableCache => System.Threading.Volatile.Read(ref _lz__genericEnumerableCache) ?? System.Threading.Interlocked.CompareExchange(ref _lz__genericEnumerableCache, new(), null) ?? _lz__genericEnumerableCache!;
+
+    private static bool TryHeldGenericEnumerable((Type, string, int, int, Type) heldKey, object?[] callArgs, out object? result)
+    {
+        result = null;
+        if (!_genericEnumerableCache.TryGetValue(heldKey, out var held)) return false;
+        var hps = CachedParameters(held);
+        var hfull = new object?[hps.Length];
+        for (int i = 0; i < hps.Length; i++)
+        {
+            if (callArgs[i] == null) { hfull[i] = null; continue; }
+            if (hps[i].ParameterType.IsInstanceOfType(callArgs[i])) hfull[i] = callArgs[i];
+            else return false;
+        }
+        GenericEnumerableHits++;
+        result = held.Invoke(null, hfull);
+        return true;
+    }
+
+    /// <summary>(dotnet:static "System.Linq.Enumerable" "Count" int-array) and the like, ahead of the general static path:
+    /// a value-type array whose generic-over-IEnumerable method an earlier call closed.</summary>
+    private static bool TryGenericEnumerableFast(LispObject[] args, out LispObject result)
+    {
+        result = null!;
+        int n = args.Length - 2;
+        if (_genericEnumerableCache.IsEmpty || n < 1 || n > 4 || args[0].GetType() != typeof(LispString) || !(args[1] is LispString || args[1] is Symbol))
+            return false;
+        var callArgs = new object?[n];
+        Type? elem = null; int arrayAt = -1;
+        for (int i = 0; i < n; i++)
+        {
+            var a = args[i + 2];
+            if (!IsPlainFastArg(a)) return false;
+            var o = FastArgToDotNet(a);
+            if (o is null) return false;
+            callArgs[i] = o;
+            if (arrayAt < 0 && o is Array arr && arr.Rank == 1 && arr.GetType().GetElementType() is { IsValueType: true } et)
+            { elem = et; arrayAt = i; }
+        }
+        if (elem == null) return false;
+        var type = ResolveDotNetType(NameArg(args[0]));
+        if (!TryHeldGenericEnumerable((type, NameArg(args[1]), n, arrayAt, elem), callArgs, out var value)) return false;
+        result = MultipleValues.Primary(DotNetToLisp(value));
+        return true;
+    }
+
+    /// <summary>How many calls of a generic method over IEnumerable&lt;T&gt; with a value-type array (Enumerable.Count(int[]))
+    /// took the closed method an earlier call had made (read by tests).</summary>
+    internal static long GenericEnumerableHits;
 
     /// <summary>True when TYPE has public instance methods NAME taking this many arguments, and
     /// none of them has a delegate parameter whose arity matches the Lisp function passed for
@@ -3928,6 +4606,12 @@ public static partial class Runtime
         }
         if (candidates.Count == 0) return false;
 
+        // An interface that re-declares a member of one it inherits hides it, as C# resolves
+        // a call made through the derived interface: IHeaderDictionary.Item over
+        // IDictionary<string, StringValues>.Item.
+        if (candidates.Count > 1)
+            candidates.RemoveAll(c => candidates.Any(d => d != c && c.IsAssignableFrom(d)));
+
         if (candidates.Count > 1)
         {
             var impls = new HashSet<System.Reflection.MethodInfo>();
@@ -3936,6 +4620,11 @@ public static partial class Runtime
                 var impl = InterfaceImplTarget(type, iface, memberName);
                 if (impl != null) impls.Add(impl);
             }
+            // A public method of that name that did not take the arguments is the answer: the arguments do
+            // not fit it, and the caller is told which overloads there are, not that two interfaces disagree.
+            if (impls.Count > 1 && type.GetMethods(System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Instance)
+                    .Any(m => m.Name == memberName && m.GetParameters().Length == callArgs.Length))
+                return false;
             if (impls.Count > 1)
                 throw new LispErrorException(new LispError(
                     $"DOTNET:INVOKE: {type.Name} implements {memberName} separately for "
@@ -4033,10 +4722,158 @@ public static partial class Runtime
         catch (Exception) { return null; }
     }
 
+    /// <summary>The extension method an earlier call closed over (Select&lt;int,int&gt; for an int[] and one Lisp function),
+    /// with the arguments it was called with: the delegate made from the function is reused, and the type
+    /// arguments that were inferred (by calling the function once) are not inferred again.</summary>
+    private sealed class ClosedExtension
+    {
+        internal System.Reflection.MethodInfo Concrete = null!;
+        internal object?[] Template = null!;
+        // The generic definition, when a type argument comes from what the function returns: each call
+        // infers it again and takes the closed method only when it comes out the same.
+        internal System.Reflection.MethodInfo? Infer;
+    }
+
+    /// <summary>True when M, an extension method taking the receiver and one function, has a type argument
+    /// that only the function's result gives: TResult of Select, TKey of GroupBy.</summary>
+    private static bool TypeArgFromResult(System.Reflection.MethodInfo m)
+    {
+        if (!m.IsGenericMethodDefinition) return false;
+        var ps = m.GetParameters();
+        if (ps.Length < 2 || ps[1].ParameterType.GetMethod("Invoke") is not { } invoke) return false;
+        int count = m.GetGenericArguments().Length;
+        var fromResult = new bool[count];
+        var fromReceiver = new bool[count];
+        MarkTypeParameters(invoke.ReturnType, fromResult);
+        MarkTypeParameters(ps[0].ParameterType, fromReceiver);
+        for (int i = 0; i < count; i++)
+            if (fromResult[i] && !fromReceiver[i]) return true;
+        return false;
+    }
+
+    /// <summary>False when a receiver of RECEIVER's type can never be passed as PARAMETER, an extension
+    /// method's first parameter, whatever its type arguments.</summary>
+    private static bool ReceiverMayFit(Type parameter, Type receiver)
+    {
+        if (parameter.IsGenericParameter) return true;
+        if (!parameter.ContainsGenericParameters) return parameter.IsAssignableFrom(receiver);
+        if (parameter.IsArray) return receiver.IsArray;
+        if (!parameter.IsGenericType) return true;
+        var definition = parameter.GetGenericTypeDefinition();
+        for (var t = receiver; t != null; t = t.BaseType)
+            if (t.IsGenericType && t.GetGenericTypeDefinition() == definition) return true;
+        return receiver.GetInterfaces().Any(i => i.IsGenericType && i.GetGenericTypeDefinition() == definition);
+    }
+
+    /// <summary>True when a method the search tries before CHOSEN could be the one for a function returning
+    /// something else, so the choice cannot be kept. One tried after it is reached only when CHOSEN no longer
+    /// fits, which the next call finds out by itself.</summary>
+    private static bool OtherMethodTakesTypeFromResult(Type recvType, string name,
+        System.Reflection.MethodInfo chosen, LispObject[] lispArgs)
+    {
+        foreach (var m in ExtensionMethodsNamed(name))
+        {
+            if (m.MetadataToken == chosen.MetadataToken && m.Module == chosen.Module)
+            {
+                if (chosen.GetParameters().Length == 2) break;
+                continue;   // chosen with optional arguments filled in: every exact one came first
+            }
+            var ps = m.GetParameters();
+            if (ps.Length < 2 || !ps.Skip(2).All(p => p.IsOptional)) continue;
+            if (TypeArgFromResult(m) && ReceiverMayFit(ps[0].ParameterType, recvType) && DelegateArgArityFits(ps, lispArgs))
+                return true;
+        }
+        return false;
+    }
+
+    private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<LispFunction,
+        System.Collections.Concurrent.ConcurrentDictionary<(Type, string), ClosedExtension>> _closedExtensions = new();
+
+    private static System.Collections.Concurrent.ConcurrentDictionary<(Type, string), ClosedExtension>? _lz__closedExtensionsNoArgs;
+    private static System.Collections.Concurrent.ConcurrentDictionary<(Type, string), ClosedExtension> _closedExtensionsNoArgs => System.Threading.Volatile.Read(ref _lz__closedExtensionsNoArgs) ?? System.Threading.Interlocked.CompareExchange(ref _lz__closedExtensionsNoArgs, new(), null) ?? _lz__closedExtensionsNoArgs!;
+
+    /// <summary>How many calls of an extension method took the closed method and delegate an earlier call with the same
+    /// receiver type and Lisp function had made (read by tests).</summary>
+    internal static long ClosedExtensionHits;
+
+    /// <summary>(dotnet:invoke receiver "Select" function): the receiver type, the name and the function object the call
+    /// was made with name the closed method and the delegate directly.</summary>
+    private static bool TryClosedExtension(LispObject[] args, out LispObject result)
+    {
+        result = null!;
+        if (!(args[1] is LispString || args[1] is Symbol)) return false;
+        ClosedExtension? closed;
+        object? target;
+        if (args.Length == 2)
+        {
+            if (_closedExtensionsNoArgs.IsEmpty) return false;
+            target = FastReceiver(args[0]);
+            if (target is null || !_closedExtensionsNoArgs.TryGetValue((target.GetType(), NameArg(args[1])), out closed)) return false;
+        }
+        else
+        {
+            if (args[2] is not LispFunction fn) return false;
+            if (!_closedExtensions.TryGetValue(fn, out var table)) return false;
+            target = FastReceiver(args[0]);
+            if (target is null) return false;
+            if (!table.TryGetValue((target.GetType(), NameArg(args[1])), out closed)) return false;
+            if (closed.Infer is { } open
+                && !(InferExtensionTypeArgs(open, target.GetType(), new LispObject[] { fn }) is { } now
+                     && SameTypes(now, closed.Concrete.GetGenericArguments())))
+                return false;
+        }
+        var callArgs = (object?[])closed.Template.Clone();
+        callArgs[0] = target;
+        ClosedExtensionHits++;
+        object? value;
+        try { value = closed.Concrete.Invoke(null, DoNotWrapExceptions, null, callArgs, null); }
+        catch (Exception e) when (!IsLispOriginatedException(e))
+        {
+            throw DotNetInvokeError($"DOTNET:INVOKE {target.GetType().Name}.{NameArg(args[1])}", e, e);
+        }
+        result = closed.Concrete.ReturnType == typeof(void)
+            ? MultipleValues.Values0()
+            : MultipleValues.Primary(DotNetToLisp(value));
+        return true;
+    }
+
     private static bool TryInvokeExtensionMethod(Type recvType, string methodName, object? target,
         LispObject[] lispArgs, out object? result, Type? onlyFrom = null)
     {
+        // What the search chose comes back in locals: the call it makes may run a Lisp function that
+        // makes an extension call of its own.
+        bool ok = TryInvokeExtensionMethodSearch(recvType, methodName, target, lispArgs, out result, onlyFrom,
+            out var chosen, out var chosenArgs);
+        if (ok && onlyFrom == null && lispArgs.Length == 0 && chosen is { } concrete0 && chosenArgs is { } used0
+            && !concrete0.ReturnType.IsByRef)
+        {
+            var template0 = (object?[])used0.Clone();
+            template0[0] = null;
+            _closedExtensionsNoArgs[(recvType, methodName)] = new ClosedExtension { Concrete = concrete0, Template = template0 };
+        }
+        if (ok && onlyFrom == null && lispArgs.Length == 1 && lispArgs[0] is LispFunction fn
+            && chosen is { } concrete && chosenArgs is { } used && !concrete.ReturnType.IsByRef)
+        {
+            var open = concrete.IsGenericMethod ? concrete.GetGenericMethodDefinition() : concrete;
+            if (!OtherMethodTakesTypeFromResult(recvType, methodName, open, lispArgs))
+            {
+                var template = (object?[])used.Clone();
+                template[0] = null;
+                _closedExtensions.GetOrCreateValue(fn)[(recvType, methodName)] = new ClosedExtension
+                    { Concrete = concrete, Template = template, Infer = TypeArgFromResult(open) ? open : null };
+            }
+            else if (_closedExtensions.TryGetValue(fn, out var table))
+                table.TryRemove((recvType, methodName), out _);
+        }
+        return ok;
+    }
+
+    private static bool TryInvokeExtensionMethodSearch(Type recvType, string methodName, object? target,
+        LispObject[] lispArgs, out object? result, Type? onlyFrom,
+        out System.Reflection.MethodInfo? chosen, out object?[]? chosenArgs)
+    {
         result = null;
+        chosen = null; chosenArgs = null;
         // Two passes over the candidates: an overload whose arity matches exactly
         // is taken before one that needs its optional parameters filled in, so
         // relaxing the arity test cannot change which overload an existing call
@@ -4101,6 +4938,7 @@ public static partial class Runtime
             if (!ok) continue;
             for (int i = effectiveArgs.Length + 1; i < ps.Length; i++)
                 callArgs[i] = ps[i].HasDefaultValue ? ps[i].DefaultValue : Type.Missing;
+            chosen = concrete; chosenArgs = callArgs;
             try { result = concrete.Invoke(null, callArgs); } // method's own throw -> TargetInvocationException
             catch (NotSupportedException)
             {
@@ -4149,6 +4987,214 @@ public static partial class Runtime
         return null;
     }
 
+    private static bool IsGenericCacheArg(LispObject a)
+        => a is Fixnum || a is DoubleFloat || a is SingleFloat || a is LispString || a is LispChar || a is T
+           || (a is LispDotNetObject d && a is not LispDotNetBoxed && d.Value is not null);
+
+    // (type, name, runtime argument types) -> the concrete generic method that dotnet:invoke / static
+    // reached by inferring its type arguments. Filled only for calls whose arguments are all plain
+    // (a number, string, character, T, wrapped .NET object), so the same key always means the same
+    // inference. A call that reaches it has already failed every earlier route for those types.
+    private static System.Collections.Concurrent.ConcurrentDictionary<InvokeKey, System.Reflection.MethodInfo>? _lz__genericInferredCache;
+    private static System.Collections.Concurrent.ConcurrentDictionary<InvokeKey, System.Reflection.MethodInfo> _genericInferredCache => System.Threading.Volatile.Read(ref _lz__genericInferredCache) ?? System.Threading.Interlocked.CompareExchange(ref _lz__genericInferredCache, new(), null) ?? _lz__genericInferredCache!;
+
+    // (type, name, type arguments, void, runtime argument types) -> the concrete method of a
+    // dotnet:static-generic call.
+    private static System.Collections.Concurrent.ConcurrentDictionary<InvokeKey, System.Reflection.MethodInfo>? _lz__staticGenericCache;
+    private static System.Collections.Concurrent.ConcurrentDictionary<InvokeKey, System.Reflection.MethodInfo> _staticGenericCache => System.Threading.Volatile.Read(ref _lz__staticGenericCache) ?? System.Threading.Interlocked.CompareExchange(ref _lz__staticGenericCache, new(), null) ?? _lz__staticGenericCache!;
+
+    private static Type[]? PlainArgTypes(LispObject[] lispArgs, int from, int extraLead = 0, Type[]? lead = null)
+    {
+        var types = new Type[lispArgs.Length - from + extraLead];
+        for (int i = 0; i < extraLead; i++) types[i] = lead![i];
+        for (int i = from; i < lispArgs.Length; i++)
+        {
+            if (!IsGenericCacheArg(lispArgs[i])) return null;
+            var o = LispToDotNetGeneric(lispArgs[i]);
+            if (o is null) return null;
+            types[extraLead + i - from] = o.GetType();
+        }
+        return types;
+    }
+
+    /// <summary>True when another of METHODS differs from CHOSEN in a parameter that takes only some values
+    /// of the argument's type (an enum, a narrow integer), so another value may mean another method and the
+    /// choice cannot be kept by argument types.</summary>
+    private static bool ValueCanPickAnother(IEnumerable<System.Reflection.MethodInfo> methods,
+        System.Reflection.MethodInfo chosen, LispObject[] lispArgs)
+    {
+        var mine = chosen.GetParameters();
+        foreach (var m in methods)
+        {
+            var ps = m.GetParameters();
+            for (int i = 0; i < lispArgs.Length && i < ps.Length && i < mine.Length; i++)
+            {
+                var theirs = ps[i].ParameterType;
+                var ours = mine[i].ParameterType;
+                if (theirs == ours) continue;
+                var sample = LispToDotNetGeneric(lispArgs[i]);
+                bool integer = sample is int or long or short or byte or sbyte or ushort or uint or ulong;
+                bool Restricted(Type parameter)
+                {
+                    var t = Nullable.GetUnderlyingType(parameter) ?? parameter;
+                    if (t.IsEnum) return integer || sample is string;
+                    return integer && (t == typeof(sbyte) || t == typeof(byte) || t == typeof(short) || t == typeof(ushort)
+                        || t == typeof(uint) || t == typeof(ulong) || t == typeof(char));
+                }
+                if (Restricted(theirs) || Restricted(ours)) return true;
+            }
+        }
+        return false;
+    }
+
+    private static void RememberInferredGeneric(Type type, string name, LispObject[] lispArgs,
+        System.Reflection.MethodInfo method)
+    {
+        if (type.IsCOMObject || PlainArgTypes(lispArgs, 0) is not { } types) return;
+        var open = method.GetGenericMethodDefinition();
+        if (ValueCanPickAnother(type.GetMethods().Where(m => m.Name == name && m.IsStatic == method.IsStatic
+                && m.IsGenericMethodDefinition && m.GetParameters().Length == lispArgs.Length
+                && m.MetadataToken != open.MetadataToken), method, lispArgs)) return;
+        _genericInferredCache[new InvokeKey(type, name, types)] = method;
+    }
+
+    private sealed record OptionalCall(System.Reflection.MethodInfo Method, Type[] ParamTypes, object?[] Defaults);
+
+    // (type, name, runtime argument types of the supplied arguments) -> the overload that
+    // TryInvokeWithOptionalDefaults filled in the omitted trailing arguments of, with the defaults.
+    // Plain arguments only (see IsGenericCacheArg).
+    private static System.Collections.Concurrent.ConcurrentDictionary<InvokeKey, OptionalCall>? _lz__optionalDefaultsCache;
+    private static System.Collections.Concurrent.ConcurrentDictionary<InvokeKey, OptionalCall> _optionalDefaultsCache => System.Threading.Volatile.Read(ref _lz__optionalDefaultsCache) ?? System.Threading.Interlocked.CompareExchange(ref _lz__optionalDefaultsCache, new(), null) ?? _lz__optionalDefaultsCache!;
+
+    private static bool TryOptionalDefaultsCached(OptionalCall oc, object? target, Type type, string name,
+        bool isStatic, LispObject[] lispArgs, out LispObject result)
+    {
+        result = null!;
+        int n = lispArgs.Length;
+        var full = (object?[])oc.Defaults.Clone();
+        LispErrorException.QuietDepth++;
+        try
+        {
+            for (int i = 0; i < n; i++)
+                full[i] = LispToDotNetParam(lispArgs[i], oc.ParamTypes[i]);
+        }
+        catch (LispErrorException) { return false; }
+        finally { LispErrorException.QuietDepth--; }
+        object? value;
+        try { value = InvokeMethod(oc.Method, target, full); }
+        catch (System.Reflection.TargetInvocationException tie)
+        {
+            throw DotNetInvokeError($"DOTNET:{(isStatic ? "STATIC" : "INVOKE")} {type.Name}.{name}", tie);
+        }
+        result = IsVoidReturningCall(type, name, n)
+            ? MultipleValues.Values0()
+            : MultipleValues.Primary(DotNetToLisp(value));
+        return true;
+    }
+
+    private static bool TryInferredGenericCached(LispObject[] args, bool isStatic, out LispObject result)
+    {
+        result = null!;
+        if (!(args[1] is LispString || args[1] is Symbol)) return false;
+        object? target = null;
+        Type type;
+        if (isStatic)
+        {
+            if (!(args[0] is LispString || args[0] is Symbol)) return false;
+            type = ResolveDotNetType(NameArg(args[0]));
+        }
+        else
+        {
+            target = InvocationReceiver(args[0]);
+            if (target is null || target is Array) return false;
+            type = target.GetType();
+        }
+        if (type.IsCOMObject) return false;
+        string name = NameArg(args[1]);
+        int n = args.Length - 2;
+        var lispArgs = new LispObject[n];
+        Array.Copy(args, 2, lispArgs, 0, n);
+        if (PlainArgTypes(lispArgs, 0) is not { } types) return false;
+        var key = new InvokeKey(type, name, types);
+        if (_optionalDefaultsCache.TryGetValue(key, out var optional) && optional.Method.IsStatic == isStatic)
+            return TryOptionalDefaultsCached(optional, target, type, name, isStatic, lispArgs, out result);
+        if (!_genericInferredCache.TryGetValue(key, out var method)
+            || method.IsStatic != isStatic)
+            return false;
+        var ps = method.GetParameters();
+        if (ps.Length != n) return false;
+        var callArgs = new object?[n];
+        bool ok = true;
+        LispErrorException.QuietDepth++;
+        try
+        {
+            for (int i = 0; i < n && ok; i++)
+            {
+                callArgs[i] = LispToDotNet(lispArgs[i], ps[i].ParameterType);
+                if (callArgs[i] != null && !ps[i].ParameterType.IsInstanceOfType(callArgs[i])) ok = false;
+            }
+        }
+        catch { ok = false; }
+        finally { LispErrorException.QuietDepth--; }
+        if (!ok) return false;
+        object? value;
+        try { value = method.Invoke(target, DoNotWrapExceptions, null, callArgs, null); }
+        catch (NotSupportedException) { return false; }
+        catch (Exception e) when (!IsLispOriginatedException(e))
+        {
+            throw DotNetInvokeError($"DOTNET:{(isStatic ? "STATIC" : "INVOKE")} {type.Name}.{name}", e, e);
+        }
+        result = IsVoidReturningCall(type, name, n)
+            ? MultipleValues.Values0()
+            : MultipleValues.Primary(DotNetToLisp(value));
+        return true;
+    }
+
+    private static void RememberStaticGeneric(Type type, string name, Type[] typeArgs, LispObject[] lispArgs,
+        System.Reflection.MethodInfo method)
+    {
+        if (type.IsCOMObject || PlainArgTypes(lispArgs, 0, typeArgs.Length + 1, StaticGenericLead(typeArgs)) is not { } key) return;
+        _staticGenericCache[new InvokeKey(type, name, key)] = method;
+    }
+
+    private static Type[] StaticGenericLead(Type[] typeArgs)
+    {
+        var lead = new Type[typeArgs.Length + 1];
+        Array.Copy(typeArgs, lead, typeArgs.Length);
+        lead[typeArgs.Length] = typeof(void);   // separates the type arguments from the argument types
+        return lead;
+    }
+
+    private static bool TryStaticGenericCached(Type type, string name, List<LispObject> typeArgForms,
+        LispObject[] lispArgs, out LispObject result)
+    {
+        result = null!;
+        if (_staticGenericCache.IsEmpty || type.IsCOMObject) return false;
+        Type[] typeArgs;
+        try { typeArgs = typeArgForms.Select(ResolveElementTypeArg).ToArray(); }
+        catch { return false; }
+        if (PlainArgTypes(lispArgs, 0, typeArgs.Length + 1, StaticGenericLead(typeArgs)) is not { } key) return false;
+        if (!_staticGenericCache.TryGetValue(new InvokeKey(type, name, key), out var method)) return false;
+        var ps = method.GetParameters();
+        var callArgs = new object?[ps.Length];
+        LispErrorException.QuietDepth++;
+        try
+        {
+            for (int i = 0; i < ps.Length; i++)
+                callArgs[i] = i < lispArgs.Length
+                    ? LispToDotNetParam(lispArgs[i], ps[i].ParameterType)
+                    : (ps[i].HasDefaultValue ? ps[i].DefaultValue : Type.Missing);
+        }
+        catch (LispErrorException) { return false; }
+        finally { LispErrorException.QuietDepth--; }
+        try { result = DotNetToLisp(InvokeMethod(method, null, callArgs)); }
+        catch (System.Reflection.TargetInvocationException tie)
+        {
+            throw DotNetInvokeError($"DOTNET:STATIC-GENERIC {type.FullName ?? type.Name}.{name}", tie);
+        }
+        return true;
+    }
+
     /// <summary>Infer a generic method's type arguments from the call; invoke it only when one overload fits.</summary>
     private static bool TryInvokeGenericInferred(Type type, string name, object? target,
         LispObject[] lispArgs, bool isStatic, out object? result)
@@ -4192,6 +5238,7 @@ public static partial class Runtime
         }
         if (applicable.Count != 1) return false;
         var (method, args) = applicable[0];
+        RememberInferredGeneric(type, name, lispArgs, method);
         // A ref struct return cannot be boxed: let the caller report it like any
         // other such method instead of surfacing reflection's NotSupportedException.
         try { result = method.Invoke(target, args); }
@@ -4206,6 +5253,53 @@ public static partial class Runtime
         LispObject[] lispArgs, out object? result)
         => TryInvokeGenericInferred(type, name, target, lispArgs, false, out result);
 
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, string>
+        _setterNames = new();
+
+    /// <summary>The property setter of a (setf (dotnet:invoke obj "Prop" indexers...) value) whose
+    /// arguments are plain (fixnum, float, string) and whose setter overload is already in the method
+    /// cache. Anything else, a first call, a field, a value the setter does not take as it is (a
+    /// string for a StringValues), returns false and takes the general path, which fills the cache.</summary>
+    private static bool TrySetterFastPath(LispObject[] args)
+    {
+        if (args[0] is not LispDotNetObject dno || !(args[1] is LispString || args[1] is Symbol)) return false;
+        int n = args.Length - 2;
+        if (n > 4) return false;
+        for (int i = 2; i < args.Length; i++)
+            if (!IsPlainFastArg(args[i]))
+                return false;
+        var target = dno.Value;
+        if (target is null || target is Array) return false;
+        var type = target.GetType();
+        if (type.IsCOMObject) return false;
+        string setter = _setterNames.GetOrAdd(NameArg(args[1]), static m => "set_" + m);
+        var callArgs = new object?[n];
+        var scratch = (_fastArgTypes ??= new Type[]?[8])[n] ??= new Type[n];
+        for (int i = 0; i < n; i++)
+        {
+            var o = FastArgToDotNet(args[i + 2]);
+            if (o is null) return false;
+            callArgs[i] = o;
+            scratch[i] = o.GetType();
+        }
+        if (!_invokeMethodCache.TryGetValue(new InvokeKey(type, setter, scratch), out var method))
+        {
+            var owned = (Type[])scratch.Clone();
+            method = ResolveCacheableMethod(type, setter, owned, false);
+            _invokeMethodCache[new InvokeKey(type, setter, owned)] = method;
+        }
+        if (method is null || method.IsStatic) return false;
+        try
+        {
+            method.Invoke(target, DoNotWrapExceptions, null, callArgs, null);
+        }
+        catch (Exception e) when (!IsLispOriginatedException(e))
+        {
+            throw DotNetInvokeError($"DOTNET:%SET-INVOKE {type.Name}.{NameArg(args[1])}", e, e);
+        }
+        return true;
+    }
+
     /// <summary>(dotnet:%set-invoke object "Member" &rest indexer-args value)
     /// Last arg is the value; preceding args are indexer arguments.</summary>
     public static LispObject DotNetSetInvoke(LispObject[] args)
@@ -4217,6 +5311,8 @@ public static partial class Runtime
         if (args[0] is not LispDotNetObject dno)
             throw new LispErrorException(new LispTypeError(
                 "DOTNET:%SET-INVOKE: first argument must be a .NET object", args[0]));
+
+        if (args.Length <= 6 && TrySetterFastPath(args)) return args[args.Length - 1];
 
         var target = dno.Value;
         string memberName = NameArg(args[1]);
@@ -4315,9 +5411,166 @@ public static partial class Runtime
     /// which publishes zero values; the instance is one value, so say so. Without
     /// this, (dotnet:invoke (dotnet:new C) "get_N") returned no values at all.
     /// </summary>
+    /// <summary>A constructor an earlier dotnet:new with the same type name string and argument types chose (the general
+    /// path keeps it in _constructorCache): the entry holds the constructor, its parameter types, and for each argument
+    /// whether the plain .NET value of the Lisp argument can be passed as it is.</summary>
+    private sealed class FastCtor
+    {
+        internal string Name = null!;
+        internal Type[] ArgTypes = null!;
+        internal System.Reflection.ConstructorInfo Ctor = null!;
+        internal Type[] ParamTypes = null!;
+        internal bool[] Direct = null!;
+        internal object?[] Defaults = null!;
+        internal Type Type = null!;
+    }
+
+    private static readonly FastCtor?[] _fastCtors = new FastCtor?[1024];
+
+    /// <summary>How many dotnet:new calls the table answered (read by tests).</summary>
+    internal static long FastNewHits;
+
+    private static bool TryFastNew(LispObject[] args, out LispObject result)
+    {
+        result = null!;
+        int n = args.Length - 1;
+        if (n > 6 || args[0].GetType() != typeof(LispString)) return false;
+        for (int i = 1; i < args.Length; i++)
+            if (!IsPlainFastArg(args[i])) return false;
+        string name = System.Runtime.CompilerServices.Unsafe.As<LispString>(args[0]).Value;
+        var callTypes = n == 0 ? Type.EmptyTypes : ((_fastArgTypes ??= new Type[]?[8])[n] ??= new Type[n]);
+        var values = n == 0 ? Array.Empty<object?>() : new object?[n];
+        for (int i = 0; i < n; i++)
+        {
+            var o = FastArgToDotNet(args[i + 1]);
+            if (o is null) return false;
+            values[i] = o;
+            callTypes[i] = o.GetType();
+        }
+        int slot = FastCallSlot(name, name, true) & 1023;
+        var e = _fastCtors[slot];
+        if (e == null || !ReferenceEquals(e.Name, name) || e.ArgTypes.Length != n || !SameTypes(e.ArgTypes, callTypes))
+        {
+            var type = ResolveDotNetType(name);
+            if (type.IsCOMObject) return false;
+            if (!_constructorCache.TryGetValue(new InvokeKey(type, ".ctor", callTypes), out var ctor)) return false;
+            var ps = CachedCtorParameters(ctor);
+            e = new FastCtor { Name = name, ArgTypes = (Type[])callTypes.Clone(), Ctor = ctor, Type = type,
+                               ParamTypes = new Type[ps.Length], Direct = new bool[ps.Length], Defaults = new object?[ps.Length] };
+            for (int i = 0; i < ps.Length; i++)
+            {
+                e.ParamTypes[i] = ps[i].ParameterType;
+                e.Direct[i] = i < n && ps[i].ParameterType.IsAssignableFrom(callTypes[i]);
+                e.Defaults[i] = i < n ? null : (ps[i].HasDefaultValue ? ps[i].DefaultValue : Type.Missing);
+            }
+            _fastCtors[slot] = e;
+        }
+        else
+            FastNewHits++;
+        var callArgs = new object?[e.ParamTypes.Length];
+        for (int i = 0; i < callArgs.Length; i++)
+        {
+            if (i < n)
+            {
+                // T is passed as LispToDotNetParam converts it, which is not the bool it has in the cache key
+                if (e.Direct[i] && args[i + 1] is not T) callArgs[i] = values[i];
+                else
+                {
+                    try { callArgs[i] = LispToDotNetParam(args[i + 1], e.ParamTypes[i]); }
+                    catch (LispErrorException) { return false; }
+                }
+            }
+            else callArgs[i] = e.Defaults[i];
+        }
+        object instance;
+        try { instance = e.Ctor.Invoke(callArgs)!; }
+        catch (System.Reflection.TargetInvocationException tie)
+        {
+            throw DotNetInvokeError($"DOTNET:NEW {e.Type.Name}", tie);
+        }
+        result = new LispDotNetObject(instance);
+        return true;
+    }
+
+    private static bool SameTypes(Type[] a, Type[] b)
+    {
+        for (int i = 0; i < a.Length; i++)
+            if (!ReferenceEquals(a[i], b[i])) return false;
+        return true;
+    }
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<System.Reflection.ConstructorInfo, System.Reflection.ParameterInfo[]>
+        _ctorParamsCache = new();
+
+    private static System.Reflection.ParameterInfo[] CachedCtorParameters(System.Reflection.ConstructorInfo c)
+        => _ctorParamsCache.GetOrAdd(c, static cc => cc.GetParameters());
+
     public static LispObject DotNetNew(LispObject[] args)
     {
+        if (args.Length >= 1 && TryFastNew(args, out var fastNew))
+            return MultipleValues.Primary(fastNew);
         return MultipleValues.Primary(DotNetNewImpl(args));
+    }
+
+    // (type, runtime argument types) -> the constructor dotnet:new chose. Only for plain arguments (see
+    // IsGenericCacheArg), whose class decides the choice; NIL, lists, vectors and functions are
+    // scored against the declared parameter types and never cached.
+    private static System.Collections.Concurrent.ConcurrentDictionary<InvokeKey, System.Reflection.ConstructorInfo>? _lz__constructorCache;
+    private static System.Collections.Concurrent.ConcurrentDictionary<InvokeKey, System.Reflection.ConstructorInfo> _constructorCache => System.Threading.Volatile.Read(ref _lz__constructorCache) ?? System.Threading.Interlocked.CompareExchange(ref _lz__constructorCache, new(), null) ?? _lz__constructorCache!;
+
+    private static InvokeKey? PlainConstructorKey(Type type, LispObject[] lispArgs)
+    {
+        if (type.IsCOMObject) return null;
+        var types = new Type[lispArgs.Length];
+        for (int i = 0; i < lispArgs.Length; i++)
+        {
+            if (!IsGenericCacheArg(lispArgs[i])) return null;
+            var o = LispToDotNetGeneric(lispArgs[i]);
+            if (o is null) return null;
+            types[i] = o.GetType();
+        }
+        return new InvokeKey(type, ".ctor", types);
+    }
+
+    private static bool TryCachedConstructor(Type type, LispObject[] args, out object instance)
+    {
+        instance = null!;
+        if (_constructorCache.IsEmpty) return false;
+        int n = args.Length - 1;
+        if (n == 0)
+        {
+            if (!_constructorCache.TryGetValue(new InvokeKey(type, ".ctor", Type.EmptyTypes), out var plain))
+                return false;
+            try { instance = plain.Invoke(null)!; }
+            catch (System.Reflection.TargetInvocationException tie)
+            {
+                throw DotNetInvokeError($"DOTNET:NEW {type.Name}", tie);
+            }
+            return true;
+        }
+        var lispArgs = new LispObject[n];
+        Array.Copy(args, 1, lispArgs, 0, n);
+        if (PlainConstructorKey(type, lispArgs) is not { } key
+            || !_constructorCache.TryGetValue(key, out var ctor))
+            return false;
+        var ps = ctor.GetParameters();
+        var callArgs = new object?[ps.Length];
+        LispErrorException.QuietDepth++;
+        try
+        {
+            for (int i = 0; i < ps.Length; i++)
+                callArgs[i] = i < n
+                    ? LispToDotNetParam(lispArgs[i], ps[i].ParameterType)
+                    : (ps[i].HasDefaultValue ? ps[i].DefaultValue : Type.Missing);
+        }
+        catch (LispErrorException) { return false; }
+        finally { LispErrorException.QuietDepth--; }
+        try { instance = ctor.Invoke(callArgs)!; }
+        catch (System.Reflection.TargetInvocationException tie)
+        {
+            throw DotNetInvokeError($"DOTNET:NEW {type.Name}", tie);
+        }
+        return true;
     }
 
     private static LispObject DotNetNewImpl(LispObject[] args)
@@ -4354,9 +5607,17 @@ public static partial class Runtime
         LispObject Wrap(object? instance)
             => instance is null ? Nil.Instance : new LispDotNetObject(instance);
 
+        if (TryCachedConstructor(type, args, out var cachedInstance))
+            return Wrap(cachedInstance);
+
         if (args.Length == 1)
         {
             // A true parameterless ctor (value types always have one).
+            if (!type.IsValueType && type.GetConstructor(Type.EmptyTypes) is { } parameterless)
+            {
+                _constructorCache[new InvokeKey(type, ".ctor", Type.EmptyTypes)] = parameterless;
+                return Wrap(Construct(() => parameterless.Invoke(null)));
+            }
             if (type.IsValueType || type.GetConstructor(Type.EmptyTypes) != null)
                 return Wrap(Construct(() => Activator.CreateInstance(type)));
             // Otherwise fall back to an all-optional ctor, supplying its defaults;
@@ -4440,6 +5701,8 @@ public static partial class Runtime
             convertedArgs[i] = paramTypes[i].HasDefaultValue ? paramTypes[i].DefaultValue : Type.Missing;
 
         var instance = Construct(() => ctor.Invoke(convertedArgs));
+        if (PlainConstructorKey(type, lispArgs) is { } ctorKey)
+            _constructorCache[ctorKey] = ctor;
         return Wrap(instance);
     }
 
@@ -6150,8 +7413,8 @@ public static partial class Runtime
 
 #if DOTCL_EMIT
     // Cache: (selfType, methodName, paramTypeSig) -> DynamicMethod for non-virtual base call.
-    private static readonly System.Collections.Concurrent.ConcurrentDictionary<(Type, string, string), System.Reflection.Emit.DynamicMethod>
-        _baseCallCache = new();
+    private static System.Collections.Concurrent.ConcurrentDictionary<(Type, string, string), System.Reflection.Emit.DynamicMethod>? _lz__baseCallCache;
+    private static System.Collections.Concurrent.ConcurrentDictionary<(Type, string, string), System.Reflection.Emit.DynamicMethod> _baseCallCache => System.Threading.Volatile.Read(ref _lz__baseCallCache) ?? System.Threading.Interlocked.CompareExchange(ref _lz__baseCallCache, new(), null) ?? _lz__baseCallCache!;
 #endif
 
     /// <summary>(dotnet:call-base self "Method" &rest args)
@@ -6588,7 +7851,8 @@ public static partial class Runtime
         {
             // Func<...,TResult>: marshal LispObject result -> TResult
             var lispToDotNet = typeof(Runtime)
-                .GetMethod(nameof(LispToDotNet), new[] { typeof(LispObject), typeof(Type) })!;
+                .GetMethod(nameof(LispToDotNetReturn), System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static,
+                           null, new[] { typeof(LispObject), typeof(Type) }, null)!;
             var converted = System.Linq.Expressions.Expression.Call(
                 lispToDotNet,
                 callFn,
@@ -6600,16 +7864,58 @@ public static partial class Runtime
             .Compile();
     }
 
+    /// <summary>The ERROR boundary of one callback into Lisp: the tag its handler throws, the handler
+    /// and the one-binding cluster. A callback used to build all of them on every call (about 280 bytes);
+    /// they are now kept per thread, one per nesting depth of live callbacks. Two boundaries live at once
+    /// are at different depths, so they still have different tags, which is all the tag has to do.</summary>
+    private sealed class CallbackBoundary
+    {
+        public readonly object Tag = new object();
+        public readonly HandlerBinding[] Cluster;
+        public CallbackBoundary(bool declineRaw)
+        {
+            var tag = Tag;
+            var handler = declineRaw
+                ? new LispFunction(
+                    hargs => hargs.Length > 0 && IsRawExceptionCondition(hargs[0])
+                        ? Nil.Instance
+                        : throw new HandlerCaseInvocationException(
+                            tag, 0, hargs.Length > 0 ? hargs[0] : Nil.Instance),
+                    "%FOREIGN-CALLBACK-BOUNDARY", -1)
+                : new LispFunction(
+                    h => throw new HandlerCaseInvocationException(tag, 0, h.Length > 0 ? h[0] : Nil.Instance),
+                    "%LIBRARY-BOUNDARY", -1);
+            Cluster = new[] { new HandlerBinding(Startup.Sym("ERROR"), handler) };
+        }
+    }
+
+    [ThreadStatic] private static CallbackBoundary?[]? t_foreignBoundaries;
+    [ThreadStatic] private static int t_foreignDepth;
+    [ThreadStatic] private static CallbackBoundary?[]? t_libraryBoundaries;
+    [ThreadStatic] private static int t_libraryDepth;
+
+    private static CallbackBoundary AcquireBoundary(bool declineRaw)
+    {
+        ref var pool = ref (declineRaw ? ref t_foreignBoundaries : ref t_libraryBoundaries);
+        ref var depth = ref (declineRaw ? ref t_foreignDepth : ref t_libraryDepth);
+        pool ??= new CallbackBoundary?[8];
+        if (depth == pool.Length) Array.Resize(ref pool, pool.Length * 2);
+        return pool[depth++] ??= new CallbackBoundary(declineRaw);
+    }
+
+    private static void ReleaseBoundary(bool declineRaw)
+    {
+        if (declineRaw) t_foreignDepth--; else t_libraryDepth--;
+    }
+
     /// <summary>Call FN from the C# side of a library: an ERROR it does not handle
     /// leaves as a LispErrorException carrying the condition, without entering the
     /// debugger, and the primary value is returned.</summary>
     public static LispObject InvokeLibraryCallback(LispObject fn, LispObject[] args)
     {
-        var tag = new object();
-        var handler = new LispFunction(
-            h => throw new HandlerCaseInvocationException(tag, 0, h.Length > 0 ? h[0] : Nil.Instance),
-            "%LIBRARY-BOUNDARY", -1);
-        HandlerClusterStack.PushCluster(new[] { new HandlerBinding(Startup.Sym("ERROR"), handler) });
+        var boundary = AcquireBoundary(false);
+        var tag = boundary.Tag;
+        HandlerClusterStack.PushCluster(boundary.Cluster);
         LispObject result;
         LispObject? failed = null;
         try { result = UnwrapMv(Funcall(fn, args)); }
@@ -6618,7 +7924,7 @@ public static partial class Runtime
             failed = ex.Condition;
             result = Nil.Instance;
         }
-        finally { HandlerClusterStack.PopCluster(); }
+        finally { HandlerClusterStack.PopCluster(); ReleaseBoundary(false); }
         // Constructed outside the handler: a LispErrorException signals its
         // condition, which would land back in the handler above.
         if (failed != null)
@@ -6640,8 +7946,49 @@ public static partial class Runtime
         for (int i = 0; i < args.Length; i++) lispArgs[i] = DotNetToLisp(args[i]);
         var result = propagate ? InvokeLibraryCallback(fn, lispArgs) : InvokeForeignCallback(fn, lispArgs);
         if (returnType == typeof(void)) return null;
-        return LispToDotNet(result, returnType);
+        return LispToDotNetReturn(result, returnType);
     }
+
+#endif
+    /// <summary>The value a Lisp function's result stands for as the return value of a delegate of return type
+    /// RT. A delegate that returns Task or Task&lt;T&gt; is what a .NET caller awaits, and null is not something it
+    /// can await (ASP.NET Core answers 500 for a null Task from a handler). A Lisp function has no Task of its own to
+    /// return unless it made one, so for those return types: a Task the function returned is the answer (a
+    /// Task&lt;LispObject&gt; from DOTCL:ASYNC is converted to the Task&lt;T&gt; asked for); any other value, NIL
+    /// included, is the result of an already completed task.</summary>
+    internal static object? LispToDotNetReturn(LispObject result, Type rt)
+    {
+        if (rt == typeof(System.Threading.Tasks.Task))
+            return (result as LispDotNetObject)?.Value is System.Threading.Tasks.Task t ? t : System.Threading.Tasks.Task.CompletedTask;
+        if (!rt.IsGenericType || rt.GetGenericTypeDefinition() != typeof(System.Threading.Tasks.Task<>))
+            return LispToDotNet(result, rt);
+        var arg = rt.GetGenericArguments()[0];
+        var raw = (result as LispDotNetObject)?.Value;
+        if (raw != null && rt.IsInstanceOfType(raw)) return raw;
+        if (raw is System.Threading.Tasks.Task<LispObject> lt)
+            return typeof(Runtime).GetMethod(nameof(ConvertLispTask), System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+                .MakeGenericMethod(arg).Invoke(null, new object[] { lt });
+        if (raw is System.Threading.Tasks.Task) return LispToDotNet(result, rt);
+        return typeof(System.Threading.Tasks.Task).GetMethod(nameof(System.Threading.Tasks.Task.FromResult))!
+            .MakeGenericMethod(arg).Invoke(null, new object?[] { LispToDotNet(result, arg) });
+    }
+
+    private static System.Threading.Tasks.Task<T> ConvertLispTask<T>(System.Threading.Tasks.Task<LispObject> source)
+    {
+        var tcs = new System.Threading.Tasks.TaskCompletionSource<T>();
+        source.ContinueWith(t =>
+        {
+            if (t.IsFaulted) tcs.SetException(t.Exception!.InnerExceptions);
+            else if (t.IsCanceled) tcs.SetCanceled();
+            else
+            {
+                try { tcs.SetResult((T)LispToDotNet(t.Result, typeof(T))!); }
+                catch (Exception e) { tcs.SetException(e); }
+            }
+        }, System.Threading.Tasks.TaskContinuationOptions.ExecuteSynchronously);
+        return tcs.Task;
+    }
+#if DOTCL_EMIT
 
     public class LispDelegateHolder
     {
@@ -6790,15 +8137,10 @@ public static partial class Runtime
         // is typically a non-interactive loop (a 60fps Game.Run, an event handler);
         // entering the debugger there would hang. The handler unwinds to the catch
         // below carrying the ORIGINAL condition.
-        var tag = new object();
         // A raw .NET exception is left to propagate to the .NET caller.
-        var handler = new LispFunction(
-            hargs => hargs.Length > 0 && IsRawExceptionCondition(hargs[0])
-                ? Nil.Instance
-                : throw new HandlerCaseInvocationException(
-                    tag, 0, hargs.Length > 0 ? hargs[0] : Nil.Instance),
-            "%FOREIGN-CALLBACK-BOUNDARY", -1);
-        HandlerClusterStack.PushCluster(new[] { new HandlerBinding(Startup.Sym("ERROR"), handler) });
+        var boundary = AcquireBoundary(true);
+        var tag = boundary.Tag;
+        HandlerClusterStack.PushCluster(boundary.Cluster);
         // Set when dotcl:*foreign-callback-propagate* asks for the caller to see the
         // error. It is re-signalled AFTER the try, because signalling inside the catch
         // would hit this boundary's own ERROR handler, still on the cluster stack until
@@ -6836,6 +8178,7 @@ public static partial class Runtime
         finally
         {
             HandlerClusterStack.PopCluster();
+            ReleaseBoundary(true);
         }
         throw new LispErrorException(propagate);
     }
@@ -6880,7 +8223,8 @@ public static partial class Runtime
                 "DOTNET:CALL-OUT: requires type-or-obj method-name &rest in-args"));
 
         string memberName = NameArg(args[1]);
-        var lispInArgs   = args.Skip(2).ToArray();
+        var lispInArgs   = new LispObject[args.Length - 2];
+        Array.Copy(args, 2, lispInArgs, 0, lispInArgs.Length);
 
         List<System.Reflection.MethodInfo> methods;
         object? target;
@@ -6918,9 +8262,11 @@ public static partial class Runtime
                          $"with {lispInArgs.Length} in-parameter(s)"));
         }
 
-        var method = methods.FirstOrDefault(m => PlausibleOverload(m, lispInArgs, outAware: true)) ?? methods[0];
+        var method = methods.Count == 1
+            ? methods[0]
+            : methods.FirstOrDefault(m => PlausibleOverload(m, lispInArgs, outAware: true)) ?? methods[0];
+        var paramInfos = CachedParameters(method);
         var callArgs = CallOutArgs(method, lispInArgs);
-        var paramInfos = method.GetParameters();
 
         object? returnVal;
         try
@@ -6932,14 +8278,18 @@ public static partial class Runtime
             throw DotNetInvokeError($"DOTNET:CALL-OUT {type.Name}.{memberName}", tie);
         }
 
-        var mvVals = new System.Collections.Generic.List<LispObject>();
-        mvVals.Add(method.ReturnType == typeof(void) ? T.Instance : DotNetToLisp(returnVal));
+        int outs = 0;
+        for (int i = 0; i < paramInfos.Length; i++)
+            if (paramInfos[i].IsOut || paramInfos[i].ParameterType.IsByRef) outs++;
+        var mvVals = new LispObject[outs + 1];
+        mvVals[0] = method.ReturnType == typeof(void) ? T.Instance : DotNetToLisp(returnVal);
+        int next = 1;
         for (int i = 0; i < paramInfos.Length; i++)
         {
             if (paramInfos[i].IsOut || paramInfos[i].ParameterType.IsByRef)
-                mvVals.Add(DotNetToLisp(callArgs[i]));
+                mvVals[next++] = DotNetToLisp(callArgs[i]);
         }
-        return MultipleValues.Values(mvVals.ToArray());
+        return MultipleValues.Values(mvVals);
     }
 
     /// <summary>An interface member: the one a dotnet:cast named first, else any
@@ -6995,7 +8345,7 @@ public static partial class Runtime
 
     private static object?[] CallOutArgs(System.Reflection.MethodInfo method, LispObject[] lispInArgs)
     {
-        var paramInfos = method.GetParameters();
+        var paramInfos = CachedParameters(method);
         var callArgs   = new object?[paramInfos.Length];
         int inIdx = 0;
         for (int i = 0; i < paramInfos.Length; i++)
@@ -7075,7 +8425,11 @@ public static partial class Runtime
                     : (ps[i].HasDefaultValue ? ps[i].DefaultValue : Type.Missing);
             return true;
         }
-        catch (LispErrorException) { return false; }
+        // An argument that does not fit this overload may fail in the .NET conversion (a delegate for an
+        // IComparer<T> parameter: Convert.ChangeType throws InvalidCastException) instead of as a Lisp
+        // error; that is also "not this overload", and the next candidate is tried.
+        catch (Exception ex) when (ex is LispErrorException or InvalidCastException or FormatException
+                                      or OverflowException or ArgumentException) { return false; }
         finally { LispErrorException.QuietDepth--; }
     }
 
@@ -7093,13 +8447,37 @@ public static partial class Runtime
 
     /// <summary>Every NAME overload taking INARGCOUNT in-args, in declaration order,
     /// ordered by SpanOverloadRank.</summary>
+    private static System.Collections.Concurrent.ConcurrentDictionary<(Type, string, int, System.Reflection.BindingFlags), List<System.Reflection.MethodInfo>>? _lz__outMethodsCache;
+    private static System.Collections.Concurrent.ConcurrentDictionary<(Type, string, int, System.Reflection.BindingFlags), List<System.Reflection.MethodInfo>> _outMethodsCache => System.Threading.Volatile.Read(ref _lz__outMethodsCache) ?? System.Threading.Interlocked.CompareExchange(ref _lz__outMethodsCache, new(), null) ?? _lz__outMethodsCache!;
+
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<System.Reflection.MethodInfo, System.Reflection.ParameterInfo[]>
+        _methodParamsCache = new();
+
+    /// <summary>How many times dotnet:call-out found its methods and parameter list in the caches (read by tests).</summary>
+    internal static long CallOutPlanHits;
+
+    /// <summary>The parameters of M, held: GetParameters copies the array on every call.</summary>
+    private static System.Reflection.ParameterInfo[] CachedParameters(System.Reflection.MethodInfo m)
+        => _methodParamsCache.GetOrAdd(m, static mm => mm.GetParameters());
+
     private static List<System.Reflection.MethodInfo> FindOutMethods(
         Type type, string name, int inArgCount, System.Reflection.BindingFlags flags)
-        => type.GetMethods(flags)
+    {
+        var key = (type, name, inArgCount, flags);
+        if (_outMethodsCache.TryGetValue(key, out var held) && held.Count > 0)
+        {
+            System.Threading.Interlocked.Increment(ref CallOutPlanHits);
+            return held;
+        }
+        var found = type.GetMethods(flags)
             .Where(m => m.Name == name && !m.IsGenericMethodDefinition
-                        && m.GetParameters().Count(p => !p.IsOut) == inArgCount)
+                        && CachedParameters(m).Count(p => !p.IsOut) == inArgCount)
             .OrderBy(SpanOverloadRank)
             .ToList();
+        // An empty answer is not kept: the caller adds the interface method it finds to that list.
+        if (found.Count > 0) _outMethodsCache[key] = found;
+        return found;
+    }
 
     private static System.Reflection.MethodInfo? FindOutMethod(
         Type type, string name, int inArgCount, System.Reflection.BindingFlags flags)
@@ -7231,6 +8609,9 @@ public static partial class Runtime
         }
         int typeArgCount = typeArgForms.Count;
 
+        if (TryStaticGenericCached(type, memberName, typeArgForms, lispArgs, out var cachedResult))
+            return cachedResult;
+
         // Find the generic method definition matching name + arity
         var methodDefs = type.GetMethods(
                 System.Reflection.BindingFlags.Public | System.Reflection.BindingFlags.Static)
@@ -7247,6 +8628,7 @@ public static partial class Runtime
         var concreteTypes  = typeArgForms.Select(ResolveElementTypeArg).ToArray();
         var (concreteMethod, callArgs) = SelectGenericOverload(methodDefs, concreteTypes, lispArgs, false,
             $"DOTNET:STATIC-GENERIC {typeName}.{memberName}");
+        RememberStaticGeneric(type, memberName, concreteTypes, lispArgs, concreteMethod);
 
         try
         {

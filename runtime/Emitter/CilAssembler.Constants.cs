@@ -393,7 +393,7 @@ public partial class CilAssembler
         if (_inlineDepth == 0 && _sharedMemo == null && _faslMode
             && _faslStructMap?.UninternedTypeBuilder != null)
         {
-            var shared = CollectSharedLiteralNodes(val);
+            var shared = CollectSharedLiteralNodes(val, KeyedInstance);
             if (shared.Count > 0) { _sharedMemo = new SharedLiteralMemo(val, shared); ownsMemo = true; }
         }
         try
@@ -448,13 +448,20 @@ public partial class CilAssembler
     private static bool HasLiteralIdentity(LispObject o) =>
         o is Cons or LispVector or LispPathname or LispHashTable or LispStruct or LispInstance;
 
+    /// <summary>Whether the fasl being written already holds a load-time key for this
+    /// instance (it is created, or being created, as a top-level make-load-form
+    /// instance).</summary>
+    private bool KeyedInstance(LispObject o) =>
+        _faslStructMap != null && _faslStructMap.TryGetInstanceKey(o, out _);
+
     /// <summary>The identity-carrying nodes reachable more than once from
     /// <paramref name="root"/>. Walks everything the inline emitter walks
     /// (conses, vectors, structure slots, hash table entries, instance slots),
     /// iteratively. Over-approximating is harmless: a node listed here that the
     /// emitter reaches only once is built once and stored in a field nobody
     /// reads.</summary>
-    private static HashSet<LispObject> CollectSharedLiteralNodes(LispObject root)
+    private static HashSet<LispObject> CollectSharedLiteralNodes(LispObject root,
+        Func<LispObject, bool>? opaque = null)
     {
         var shared = new HashSet<LispObject>(ReferenceEqualityComparer.Instance);
         if (!HasLiteralIdentity(root)) return shared;
@@ -465,6 +472,7 @@ public partial class CilAssembler
         {
             var node = st.Pop();
             if (!HasLiteralIdentity(node)) continue;
+            SharedLiteralVisits++;
             if (!seen.Add(node)) { shared.Add(node); continue; }
             switch (node)
             {
@@ -474,12 +482,18 @@ public partial class CilAssembler
                         for (int i = v.Length - 1; i >= 0; i--) st.Push(v.ElementAt(i));
                     break;
                 case LispStruct ls:
+                    // A structure the registry made, with its load-time key, is a lookup too.
+                    if (opaque != null && opaque(ls)) break;
                     foreach (var s in ls.SlotsSnapshot()) if (s is LispObject so) st.Push(so);
                     break;
                 case LispHashTable ht:
                     foreach (var kv in ht.Entries) { st.Push(kv.Value); st.Push(kv.Key); }
                     break;
                 case LispInstance li:
+                    // An instance that already has its load-time key is emitted as a lookup of
+                    // that key: its slots are not part of this literal, and walking them made
+                    // a chain of N linked instances cost N * N.
+                    if (opaque != null && opaque(li)) break;
                     foreach (var s in li.Slots) if (s is LispObject so) st.Push(so);
                     break;
             }
@@ -790,6 +804,15 @@ public partial class CilAssembler
                 _il.Emit(OpCodes.Call, typeof(Ratio).GetMethod("Make")!);
                 _il.Emit(OpCodes.Castclass, typeof(LispObject));
                 break;
+            case LispDecimal dec:
+            {
+                // The four words of GetBits carry the scale; written inline, the literal
+                // survives a fasl loaded by another process.
+                var bits = decimal.GetBits(dec.Value);
+                for (int bi = 0; bi < 4; bi++) _il.Emit(OpCodes.Ldc_I4, bits[bi]);
+                _il.Emit(OpCodes.Call, typeof(LispDecimal).GetMethod("FromBits")!);
+                break;
+            }
             case LispComplex cx:
                 // Reconstruct from real/imag parts through LispComplex.Of, which
                 // picks the representation. The parts are themselves constants
@@ -1175,6 +1198,7 @@ public partial class CilAssembler
                 case Ratio:
                 case SingleFloat:
                 case DoubleFloat:
+                case LispDecimal:
                 case LispChar:
                 case LispString:
                     continue;

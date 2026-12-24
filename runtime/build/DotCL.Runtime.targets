@@ -38,6 +38,98 @@
     </None>
   </ItemGroup>
 
+  <!-- Every entry of the package is dated 1980-01-01, so the files of another
+       version never look newer than the copies an earlier build or publish left,
+       and PreserveNewest keeps them. When the dotcl.core of a directory is not the
+       package's, delete the copies there so that all are made again. When it is,
+       these targets write nothing, so a running program's files are left alone.
+       They hang on the copying targets themselves: BeforeTargets on a target that
+       only collects others runs after those others. -->
+  <Target Name="_DotCLDropOtherVersionFromOutput"
+          BeforeTargets="_CopyFilesMarkedCopyLocal;_CopyOutOfDateSourceItemsToOutputDirectory;_CopyOutOfDateSourceItemsToOutputDirectoryAlways;_CopyDifferingSourceItemsToOutputDirectory"
+          Condition="'$(_DotCLIsAndroid)' != 'true' and Exists('$(_DotCLRuntimeAssets)dotcl.core')">
+    <PropertyGroup>
+      <_DotCLDest>$([MSBuild]::EnsureTrailingSlash($([System.IO.Path]::Combine('$(MSBuildProjectDirectory)', '$(OutDir)'))))</_DotCLDest>
+    </PropertyGroup>
+    <GetFileHash Files="$(_DotCLRuntimeAssets)dotcl.core">
+      <Output TaskParameter="Hash" PropertyName="_DotCLPackageHash" />
+    </GetFileHash>
+    <PropertyGroup>
+      <_DotCLDestHash></_DotCLDestHash>
+    </PropertyGroup>
+    <GetFileHash Files="$(_DotCLDest)dotcl.core" Condition="Exists('$(_DotCLDest)dotcl.core')">
+      <Output TaskParameter="Hash" PropertyName="_DotCLDestHash" />
+    </GetFileHash>
+    <ItemGroup Condition="'$(_DotCLDestHash)' != '$(_DotCLPackageHash)'">
+      <_DotCLPackaged Include="$(_DotCLRuntimeAssets)contrib/**/*" />
+      <_DotCLOld Include="$(_DotCLDest)dotcl.core;$(_DotCLDest)dotcl-fasl/dotcl.core" />
+      <_DotCLOld Include="@(_DotCLPackaged->'$(_DotCLDest)contrib/%(RecursiveDir)%(Filename)%(Extension)')" />
+    </ItemGroup>
+    <Delete Files="@(_DotCLOld)" />
+    <ItemGroup>
+      <_DotCLHeld Include="@(_DotCLOld)" Condition="Exists('%(Identity)')" />
+    </ItemGroup>
+    <Error Condition="'@(_DotCLHeld)' != ''"
+           Text="dotcl: cannot replace files of another DotCL.Runtime version: @(_DotCLHeld). Stop the program that holds them and build again." />
+  </Target>
+
+  <Target Name="_DotCLDropOtherVersionFromPublish"
+          BeforeTargets="_CopyResolvedFilesToPublishPreserveNewest;_CopyResolvedFilesToPublishAlways;_CopyResolvedFilesToPublishIfDifferent"
+          Condition="'$(_DotCLIsAndroid)' != 'true' and Exists('$(_DotCLRuntimeAssets)dotcl.core')">
+    <PropertyGroup>
+      <_DotCLDest>$([MSBuild]::EnsureTrailingSlash($([System.IO.Path]::Combine('$(MSBuildProjectDirectory)', '$(PublishDir)'))))</_DotCLDest>
+    </PropertyGroup>
+    <!-- Compare with the files this publish copies, not the package's: a
+         ReadyToRun or trimmed publish copies images that differ from those. The
+         runtime assembly is checked too, since the SDK also keeps an older one
+         (same 1980 date). In a single-file publish it is not in the directory. -->
+    <ItemGroup>
+      <_DotCLPublishedCore Include="@(ResolvedFileToPublish)"
+                           Condition="'%(ResolvedFileToPublish.RelativePath)' == 'dotcl.core'" />
+      <_DotCLPublishedRuntime Include="@(ResolvedFileToPublish)"
+                              Condition="'%(ResolvedFileToPublish.RelativePath)' == 'DotCL.Runtime.dll'" />
+    </ItemGroup>
+    <PropertyGroup>
+      <_DotCLSourceCore>@(_DotCLPublishedCore->'%(FullPath)')</_DotCLSourceCore>
+      <_DotCLSourceRuntime>@(_DotCLPublishedRuntime->'%(FullPath)')</_DotCLSourceRuntime>
+      <_DotCLPackageHash></_DotCLPackageHash>
+      <_DotCLDestHash></_DotCLDestHash>
+      <_DotCLRuntimeHash></_DotCLRuntimeHash>
+      <_DotCLDestRuntimeHash></_DotCLDestRuntimeHash>
+    </PropertyGroup>
+    <GetFileHash Files="$(_DotCLSourceCore)" Condition="'$(_DotCLSourceCore)' != ''">
+      <Output TaskParameter="Hash" PropertyName="_DotCLPackageHash" />
+    </GetFileHash>
+    <GetFileHash Files="$(_DotCLDest)dotcl.core" Condition="Exists('$(_DotCLDest)dotcl.core')">
+      <Output TaskParameter="Hash" PropertyName="_DotCLDestHash" />
+    </GetFileHash>
+    <GetFileHash Files="$(_DotCLSourceRuntime)"
+                 Condition="'$(_DotCLSourceRuntime)' != '' and Exists('$(_DotCLDest)DotCL.Runtime.dll')">
+      <Output TaskParameter="Hash" PropertyName="_DotCLRuntimeHash" />
+    </GetFileHash>
+    <GetFileHash Files="$(_DotCLDest)DotCL.Runtime.dll"
+                 Condition="'$(_DotCLSourceRuntime)' != '' and Exists('$(_DotCLDest)DotCL.Runtime.dll')">
+      <Output TaskParameter="Hash" PropertyName="_DotCLDestRuntimeHash" />
+    </GetFileHash>
+    <PropertyGroup>
+      <_DotCLStale Condition="'$(_DotCLSourceCore)' != '' and '$(_DotCLDestHash)' != '$(_DotCLPackageHash)'">true</_DotCLStale>
+      <_DotCLStale Condition="'$(_DotCLDestRuntimeHash)' != '$(_DotCLRuntimeHash)'">true</_DotCLStale>
+    </PropertyGroup>
+    <ItemGroup Condition="'$(_DotCLStale)' == 'true'">
+      <_DotCLPackaged Include="$(_DotCLRuntimeAssets)contrib/**/*" />
+      <_DotCLOld Include="$(_DotCLDest)dotcl.core;$(_DotCLDest)dotcl-fasl/dotcl.core" />
+      <_DotCLOld Include="$(_DotCLDest)DotCL.Runtime.dll;$(_DotCLDest)DotCL.Runtime.pdb" />
+      <_DotCLOld Include="@(_DotCLPackaged->'$(_DotCLDest)contrib/%(RecursiveDir)%(Filename)%(Extension)')" />
+    </ItemGroup>
+    <Delete Files="@(_DotCLOld)" />
+    <ItemGroup>
+      <_DotCLHeld Include="@(_DotCLOld)" Condition="Exists('%(Identity)')" />
+    </ItemGroup>
+    <Error Condition="'@(_DotCLHeld)' != ''"
+           Text="dotcl: cannot replace files of another DotCL.Runtime version: @(_DotCLHeld). Stop the program that holds them and build again." />
+  </Target>
+
+
   <!-- Android: embed into the APK as AndroidAsset (assets/dotcl/...). At runtime
        DotclHost.FindCore() extracts them from the asset manager to a writable dir
        and opens by path. The "dotcl/" asset subdir keeps them namespaced. -->

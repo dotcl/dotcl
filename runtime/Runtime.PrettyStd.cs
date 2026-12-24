@@ -347,6 +347,7 @@ public static partial class Runtime
 
         private void StartBlock(string prefix, string suffix)
         {
+            Runtime.PprintStructureCount++;
             Text(prefix);
             Add(new PpOpRec { Op = PpBlockStart, Str = suffix });
             _open.Add(_ops.Count - 1);
@@ -368,6 +369,26 @@ public static partial class Runtime
         /// <summary>Queue OBJ as output-object would print it.</summary>
         public void Obj(LispObject obj, bool checkCircle = true)
         {
+            // An object whose label is already out is a back-reference, whatever entry of the dispatch table would
+            // otherwise print it: the function of an entry prints the object, not the reference to it.
+            if (checkCircle && _circleTable != null && _table.Entries.Count > 0
+                && (obj is Cons || IsStdPprintVector(obj) || IsStdPprintStruct(obj) || IsStdPprintArray(obj))
+                && _circleTable.TryGetValue(obj, out int backState) && backState < 0)
+            {
+                AddText($"#{-backState}#", PpAtom);
+                return;
+            }
+            // The first print of a shared object that is not a cons, claimed by an entry: its label goes out ahead of
+            // the entry's text (for a cons the entry's own logical block puts it out).
+            if (checkCircle && _circleTable != null && _table.Entries.Count > 0 && obj is not Cons
+                && (IsStdPprintVector(obj) || IsStdPprintStruct(obj) || IsStdPprintArray(obj))
+                && _circleTable.TryGetValue(obj, out int firstState) && firstState == 0
+                && UserPprintEntryMatches(obj, _table))
+            {
+                int label = ++_circleLabelCounter;
+                _circleTable[obj] = -label;
+                Text($"#{label}=");
+            }
             if (obj is Cons cons)
             {
                 if (_table.Entries.Count > 0)
@@ -423,7 +444,14 @@ public static partial class Runtime
                 snap = new Dictionary<object, int>(_circleTable, ReferenceEqualityComparer.Instance);
                 snapCounter = _circleLabelCounter;
             }
-            AddObjectText(FormatAtom(obj, _escape), obj, snap, snapCounter);
+            int structures0 = Runtime.PprintStructureCount;
+            var objText = FormatAtom(obj, _escape);
+            // Text that used no logical block of its own has only the newlines its method wrote:
+            // literal ones, at the depth of the block it is printed in, with no indentation.
+            if (Runtime.PprintStructureCount == structures0 && objText.IndexOf('\n') >= 0)
+                AddText(objText, PpAtom);
+            else
+                AddObjectText(objText, obj, snap, snapCounter);
         }
 
         private int _group;
@@ -447,18 +475,18 @@ public static partial class Runtime
                     col += ("#" + (snapCounter + 1) + "=").Length;
             }
             var suspended = PprintSuspend();
-            int savedCol = _printStartColumn, savedDepth = _formatConsDepth;
+            int savedCol = _printStartColumn, savedDepth = _formatConsDepth, savedUserDepth = _userMethodDepth;
             var savedDest = _printStartDest; var savedSb = _printStartFormatSb;
             try
             {
                 _printStartColumn = col; _printStartDest = null; _printStartFormatSb = null;
-                _formatConsDepth = 0;
+                _formatConsDepth = 0; _userMethodDepth = 0;
                 return FormatObject(obj, _escape);
             }
             finally
             {
                 _printStartColumn = savedCol; _printStartDest = savedDest; _printStartFormatSb = savedSb;
-                _formatConsDepth = savedDepth;
+                _formatConsDepth = savedDepth; _userMethodDepth = savedUserDepth;
                 if (after != null && _circleTable != null) { _circleTable.Clear(); foreach (var kv in after) _circleTable[kv.Key] = kv.Value; _circleLabelCounter = afterCounter; }
                 PprintResume(suspended);
             }
@@ -535,7 +563,7 @@ public static partial class Runtime
             if (dimIdx > 0)
             {
                 var level = GetPrintLevel();
-                if (level.HasValue && _formatConsDepth >= level.Value) { AddText("#", PpAtom); return; }
+                if (level.HasValue && PrintLevelDepth >= level.Value) { AddText("#", PpAtom); return; }
             }
             StartBlock(prefix, ")");
             _formatConsDepth++;
@@ -586,7 +614,7 @@ public static partial class Runtime
                 }
             }
             var level = GetPrintLevel();
-            if (level.HasValue && _formatConsDepth >= level.Value) { AddText("#", PpAtom); return false; }
+            if (level.HasValue && PrintLevelDepth >= level.Value) { AddText("#", PpAtom); return false; }
             if (_formatConsDepth >= MaxFormatConsDepth) { AddText(DepthGuardForm("(...)", obj), PpAtom); return false; }
             return true;
         }
@@ -775,7 +803,7 @@ public static partial class Runtime
         {
             if (list.Car is Symbol head)
             {
-                if (StdForms.TryGetValue(head, out var form))
+                if (!_table.RemovedHeads.Contains(head) && StdForms.TryGetValue(head, out var form))
                 {
                     PrintStdForm(list, head, form);
                     return;

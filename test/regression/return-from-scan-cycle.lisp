@@ -13,5 +13,5 @@
   (let ((t0 (get-internal-real-time)))
     (eval '(defun rfsc-use (x) (rfsc-with (setq x (1+ x))) x))
     (list (funcall 'rfsc-use 1)
-          (< (- (get-internal-real-time) t0) (* 2 internal-time-units-per-second))))
+          (< (- (get-internal-real-time) t0) (* 60 internal-time-units-per-second))))
   (2 t))

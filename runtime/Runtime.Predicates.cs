@@ -73,8 +73,8 @@ public static partial class Runtime
             && BitConverter.DoubleToInt64Bits(da.Value) == BitConverter.DoubleToInt64Bits(db.Value)) return T.Instance;
         if (a is Bignum ba && b is Bignum bb && ba.Value == bb.Value) return T.Instance;
         if (a is Ratio ra && b is Ratio rb && ra.Numerator == rb.Numerator && ra.Denominator == rb.Denominator) return T.Instance;
-        // Decimals are eql when representation-identical (value AND scale): (eql #m1.0 #m1.0)=T
-        // but (eql #m1.0 #m1.00)=NIL, while = compares them equal via the rational value.
+        // Decimals are eql when representation-identical (value AND scale): (eql 1.0m0 1.0m0)=T
+        // but (eql 1.0m0 1.00m0)=NIL, while = compares them equal via the rational value.
         if (a is LispDecimal lda && b is LispDecimal ldb && lda.Equals(ldb)) return T.Instance;
         if (a is LispComplex xa && b is LispComplex xb)
             return IsTrueEql(xa.Real, xb.Real) && IsTrueEql(xa.Imaginary, xb.Imaginary)
@@ -132,6 +132,8 @@ public static partial class Runtime
 
     public static LispObject Equal(LispObject a, LispObject b)
     {
+        if (a is Symbol symA0 && b is Symbol symB0)
+            return ReferenceEquals(symA0, symB0) ? T.Instance : Nil.Instance;
         a = Primary(a); b = Primary(b);
         // Loop (not recurse) along the cons spine so a long list can't overflow, and so the
         // dotted-pair tail re-runs the eql/string/... checks below: the tail of a cons must
@@ -140,6 +142,9 @@ public static partial class Runtime
         // the final "return NIL", so this terminates.
         while (true)
         {
+            // Symbols compare by identity, the common case for pattern atoms.
+            if (a is Symbol symA && b is Symbol symB)
+                return ReferenceEquals(symA, symB) ? T.Instance : Nil.Instance;
             // Two conses first: the common case of a list or a tree, which would otherwise run through
             // the string, pathname and bit-vector tests before reaching the cons branch below. The
             // elements are compared here when they are the same object or both fixnums.
@@ -162,19 +167,21 @@ public static partial class Runtime
                 a = ca0.Cdr; b = cb0.Cdr;
                 continue;
             }
-            if (IsTrueEql(a, b)) return T.Instance;
-            // Two strings: compare the characters where they are, without
-            // building a System.String of a char-array backed one.
+            // Two strings first (the commonest EQUAL on atoms): compare the characters where they are,
+            // without building a System.String of a char-array backed one.
             if (a is LispString ls1 && b is LispString ls2)
-                return ls1.Chars.SequenceEqual(ls2.Chars) ? T.Instance : Nil.Instance;
+                return ReferenceEquals(ls1, ls2) || ls1.Chars.SequenceEqual(ls2.Chars) ? T.Instance : Nil.Instance;
+            if (IsTrueEql(a, b)) return T.Instance;
             // String comparison: LispString or char-vector: compare by content
             bool aIsStr = a is LispString || (a is LispVector av && av.IsCharVector);
             bool bIsStr = b is LispString || (b is LispVector bv && bv.IsCharVector);
             if (aIsStr && bIsStr)
             {
-                string sa = a is LispString las ? las.Value : ((LispVector)a).ToCharString();
-                string sb = b is LispString lbs ? lbs.Value : ((LispVector)b).ToCharString();
-                return sa == sb ? T.Instance : Nil.Instance;
+                // The characters where they are: a string with a fill pointer is not copied into a System.String
+                // to be compared.
+                var sa = a is LispString las ? las.Chars : ((LispVector)a).CharSpan;
+                var sb = b is LispString lbs ? lbs.Chars : ((LispVector)b).CharSpan;
+                return sa.SequenceEqual(sb) ? T.Instance : Nil.Instance;
             }
             // Pathname: compare component-by-component per CLHS
             if (a is LispPathname pa && b is LispPathname pb)
@@ -251,14 +258,27 @@ public static partial class Runtime
     public static LispObject Floatp(LispObject obj)
     { obj = Primary(obj); return (obj is SingleFloat || obj is DoubleFloat) ? T.Instance : Nil.Instance; }
 
+    // The direct tests of TYPEP against these numeric type names (the same classes as the table
+    // of ClNamePredicate), for the compiler to call without the type-name lookup.
+    public static LispObject Fixnump(LispObject obj) => Primary(obj) is Fixnum ? T.Instance : Nil.Instance;
+    public static LispObject Bignump(LispObject obj) => Primary(obj) is Bignum ? T.Instance : Nil.Instance;
+    public static LispObject Ratiop(LispObject obj) => Primary(obj) is Ratio ? T.Instance : Nil.Instance;
+    public static LispObject SingleFloatp(LispObject obj) => Primary(obj) is SingleFloat ? T.Instance : Nil.Instance;
+    public static LispObject DoubleFloatp(LispObject obj) => Primary(obj) is DoubleFloat ? T.Instance : Nil.Instance;
+    public static bool IsTrueFixnump(LispObject obj) => Primary(obj) is Fixnum;
+    public static bool IsTrueBignump(LispObject obj) => Primary(obj) is Bignum;
+    public static bool IsTrueRatiop(LispObject obj) => Primary(obj) is Ratio;
+    public static bool IsTrueSingleFloatp(LispObject obj) => Primary(obj) is SingleFloat;
+    public static bool IsTrueDoubleFloatp(LispObject obj) => Primary(obj) is DoubleFloat;
+
     public static LispObject Complexp(LispObject obj) => Primary(obj) is LispComplex ? T.Instance : Nil.Instance;
 
     public static LispObject Complex(LispObject[] args)
     {
         if (args.Length < 1 || args.Length > 2)
             throw new LispErrorException(new LispProgramError("COMPLEX: requires 1 or 2 arguments"));
-        var real = AsNumber("COMPLEX", args[0]);
-        var imag = args.Length == 2 ? AsNumber("COMPLEX", args[1]) : Fixnum.Make(0);
+        var real = RealPartArg(args[0]);
+        var imag = args.Length == 2 ? RealPartArg(args[1]) : Fixnum.Make(0);
         return Arithmetic.MakeComplexPublic(real, imag);
     }
 
@@ -274,11 +294,14 @@ public static partial class Runtime
         // A fixed +0.0 would make (eql (imagpart -1.5) (* 0 -1.5)) mismatch (IMAGPART.4).
         return obj switch
         {
-            SingleFloat sf => new SingleFloat(0f * sf.Value),
-            DoubleFloat df => new DoubleFloat(0.0 * df.Value),
+            SingleFloat sf => new SingleFloat(ImagZero(0f * sf.Value)),
+            DoubleFloat df => new DoubleFloat(ImagZero(0.0 * df.Value)),
             _ => Fixnum.Make(0)
         };
     }
+    // (* 0 x) is NaN for an infinite or NaN x, which is no float zero: the imaginary part of a real is a zero of the format.
+    private static float ImagZero(float z) => float.IsNaN(z) ? 0f : z;
+    private static double ImagZero(double z) => double.IsNaN(z) ? 0.0 : z;
     public static LispObject Symbolp(LispObject obj)
     { obj = Primary(obj); return (obj is Symbol || obj is Nil || obj is T) ? T.Instance : Nil.Instance; }
 
@@ -309,12 +332,49 @@ public static partial class Runtime
     public static bool IsTrueSymbolp(LispObject obj) { obj = Primary(obj); return obj is Symbol || obj is T || obj is Nil; }
     public static bool IsTrueStringp(LispObject obj) { obj = Primary(obj); return obj is LispString || (obj is LispVector v && v.IsCharVector && v.Rank == 1); }
     public static bool IsTrueCharacterp(LispObject obj) => Primary(obj) is LispChar;
-    public static bool IsTrueFunctionp(LispObject obj) => Primary(obj) is LispFunction;
+    public static bool IsTrueFunctionp(LispObject obj)
+    {
+        // Most values tested are fixnums, conses or NIL: say no without the class-hierarchy walk
+        // that IS LispFunction (a class with subclasses) costs.
+        if (obj is Fixnum || obj is Cons || obj is Nil) return false;
+        return Primary(obj) is LispFunction;
+    }
+    /// <summary>(TYPEP OBJ 'SIMPLE-STRING), as CheckSimpleType answers it.</summary>
+    public static bool IsTrueSimpleStringp(LispObject obj)
+    {
+        obj = Primary(obj);
+        return obj is LispString || (obj is LispVector v && v.IsCharVector && v.IsSimple && v.Rank == 1);
+    }
+    /// <summary>(TYPEP OBJ '(SIMPLE-VECTOR N)), as Typep answers it: a one-dimensional simple vector of
+    /// element type T whose dimension is N.</summary>
+    public static bool IsSimpleVectorLength(LispObject obj, LispObject n)
+    {
+        obj = Primary(obj);
+        return obj is LispVector sv && sv.Rank == 1 && !sv.IsCharVector && !sv.IsBitVector && sv.IsSimple
+               && sv.ElementTypeName == "T" && n is Fixnum f && sv.Length == f.Value;
+    }
+    /// <summary>(TYPEP OBJ 'STRUCTURE-OBJECT): an instance of a DEFSTRUCT type.</summary>
+    public static bool IsTrueStructureObjectp(LispObject obj) => LispStruct.TryAs(Primary(obj), out _);
+    /// <summary>(TYPEP OBJ 'CONDITION): a condition object answers at once; anything else is
+    /// left to the general TYPEP (an instance of a user class that is a condition).</summary>
+    public static bool IsTrueConditionp(LispObject obj)
+        => Primary(obj) is LispCondition || Typep(obj, Startup.Sym("CONDITION")) is not Nil;
     public static LispObject Vectorp(LispObject obj)
     { obj = Primary(obj); return (obj is LispVector vp && vp.Rank == 1) || obj is LispString ? T.Instance : Nil.Instance; }
     public static LispObject BitVectorp(LispObject obj) => Primary(obj) is LispVector v && v.IsBitVector && v.Rank == 1 ? T.Instance : Nil.Instance;
     public static bool IsTrueSimpleVectorp(LispObject obj) =>
         Primary(obj) is LispVector sv && sv.Rank == 1 && !sv.IsCharVector && !sv.IsBitVector && sv.IsSimple && sv.IsGeneralElement;
+    /// <summary>(TYPEP OBJ (SIMPLE-ARRAY et (*))) for the element type name EN: a string is a simple vector
+    /// of CHARACTER, any other vector must be simple, one-dimensional and report EN.</summary>
+    public static LispObject SimpleArray1Typep(LispObject obj, string en)
+    {
+        if (obj is LispString) return en == "CHARACTER" ? T.Instance : Nil.Instance;
+        if (obj is LispVector v && v._dimensions == null && v.IsSimple
+            && (ReferenceEquals(v.ElementTypeName, en) || SameElementTypeName(v.ElementTypeName, en)))
+            return T.Instance;
+        return Nil.Instance;
+    }
+
     public static LispObject SimpleVectorp(LispObject obj) =>
         Primary(obj) is LispVector sv && sv.Rank == 1 && !sv.IsCharVector && !sv.IsBitVector && sv.IsSimple && sv.IsGeneralElement ? T.Instance : Nil.Instance;
     public static LispObject SimpleBitVectorp(LispObject obj) =>
@@ -335,6 +395,7 @@ public static partial class Runtime
     /// comparison (0 &lt; 1 &lt;= 2 &gt; 3 &gt;= 4 = 5 /=) plus 8 when the second
     /// operand is subtracted. (&lt; (1+ i) end) with I the largest fixnum is false,
     /// not a wrapped true.</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     public static bool CmpSum(long a, long b, long c, int code)
     {
         long s;
@@ -373,16 +434,57 @@ public static partial class Runtime
     /// <summary>The type an array whose storage is named ET reports as its element
     /// type. Shared with UPGRADED-ARRAY-ELEMENT-TYPE, which has to answer with the
     /// same type an array built from the same specifier would report.</summary>
+    // What ElementTypeNameToType answers, by storage name, with the pieces of a compound answer kept apart: ATOM is the
+    // whole answer when HEAD is null (symbols and NIL are shared); otherwise the answer is the list (HEAD ATOM) or, for
+    // a signed / unsigned byte type (N >= 0), (HEAD N), and a fresh list is made per call so a caller may change it.
+    private static readonly System.Collections.Concurrent.ConcurrentDictionary<string, (LispObject Atom, Symbol? Head, long N)>
+        s_elementTypeInfo = new();
+
+    /// <summary>Counts the answers of ELEMENT-TYPE-NAME-TO-TYPE taken from the table; a test reads it.</summary>
+    [ThreadStatic] public static long ElementTypeCacheHits;
+
+    // A small direct-mapped front for the table, keyed by the identity of the name string (a vector keeps one
+    // string for its whole life, and most share the name they were made with): a hit costs an identity hash and a
+    // reference compare instead of hashing the characters.
+    private sealed class ElementTypeSlot
+    {
+        public readonly string Name;
+        public readonly (LispObject Atom, Symbol? Head, long N) Info;
+        public ElementTypeSlot(string name, (LispObject, Symbol?, long) info) { Name = name; Info = info; }
+    }
+    private static readonly ElementTypeSlot?[] s_elementTypeFront = new ElementTypeSlot?[64];
+
     internal static LispObject ElementTypeNameToType(string et)
     {
-        if (et == "NIL") return Nil.Instance;
+        int h = System.Runtime.CompilerServices.RuntimeHelpers.GetHashCode(et) & 63;
+        var slot = s_elementTypeFront[h];
+        (LispObject Atom, Symbol? Head, long N) info;
+        if (slot != null && ReferenceEquals(slot.Name, et)) { info = slot.Info; ElementTypeCacheHits++; }
+        else
+        {
+            if (!s_elementTypeInfo.TryGetValue(et, out info))
+            {
+                info = ElementTypeInfo(et);
+                s_elementTypeInfo[et] = info;
+            }
+            s_elementTypeFront[h] = new ElementTypeSlot(et, info);
+        }
+        if (info.Head == null) return info.Atom;
+        return info.N >= 0
+            ? new Cons(info.Head, new Cons(Fixnum.Make(info.N), Nil.Instance))
+            : new Cons(info.Head, new Cons(info.Atom, Nil.Instance));
+    }
+
+    private static (LispObject Atom, Symbol? Head, long N) ElementTypeInfo(string et)
+    {
+        if (et == "NIL") return (Nil.Instance, null, 0);
         // Compound types stored as "UNSIGNED-BYTE-8", "SIGNED-BYTE-16", etc.;
         // reconstruct the list form (UNSIGNED-BYTE 8).
         if (et.StartsWith("UNSIGNED-BYTE-", System.StringComparison.Ordinal) || et.StartsWith("SIGNED-BYTE-", System.StringComparison.Ordinal))
         {
             int dash = et.LastIndexOf('-');
             if (int.TryParse(et.Substring(dash + 1), System.Globalization.NumberStyles.Integer, System.Globalization.CultureInfo.InvariantCulture, out int n))
-                return new Cons(Startup.Sym(et[..dash]), new Cons(Fixnum.Make(n), Nil.Instance));
+                return (Nil.Instance, Startup.Sym(et[..dash]), n);
         }
         // (complex X) is stored as "COMPLEX-X". Only the two float part types
         // are reported as themselves, as SBCL does; every other complex element
@@ -391,11 +493,11 @@ public static partial class Runtime
         if (et == "COMPLEX" || et.StartsWith("COMPLEX-", System.StringComparison.Ordinal))
             return ComplexElementPartClass(et) switch
             {
-                'S' => Runtime.List(Startup.Sym("COMPLEX"), Startup.Sym("SINGLE-FLOAT")),
-                'D' => Runtime.List(Startup.Sym("COMPLEX"), Startup.Sym("DOUBLE-FLOAT")),
-                _ => T.Instance
+                'S' => (Startup.Sym("SINGLE-FLOAT"), Startup.Sym("COMPLEX"), -1),
+                'D' => (Startup.Sym("DOUBLE-FLOAT"), Startup.Sym("COMPLEX"), -1),
+                _ => (T.Instance, null, 0)
             };
-        return Startup.SymValue(et);
+        return (Startup.SymValue(et), null, 0);
     }
 
     /// <summary>Which complex array an element type name stands for: 'S' for
@@ -537,7 +639,8 @@ public static partial class Runtime
                 throw new LispErrorException(new LispTypeError("DIGIT-CHAR: radix is not an integer in 2..36", args[1],
                     Runtime.List(Startup.Sym("INTEGER"), Fixnum.Make(2), Fixnum.Make(36))));
             int radix = args.Length >= 2 && args[1] is Fixnum rf ? (int)rf.Value : 10;
-            if (radix < 2 || radix > 36) throw new LispErrorException(new LispTypeError("DIGIT-CHAR: radix out of range", args.Length >= 2 ? args[1] : Nil.Instance));
+            if (radix < 2 || radix > 36) throw new LispErrorException(new LispTypeError("DIGIT-CHAR: radix out of range", args.Length >= 2 ? args[1] : Nil.Instance,
+                Runtime.List(Startup.Sym("INTEGER"), Fixnum.Make(2), Fixnum.Make(36))));
             if (weight < 0 || weight >= radix) return Nil.Instance;
             char c = weight < 10 ? (char)('0' + weight) : (char)('A' + weight - 10);
             return LispChar.Make(c);
